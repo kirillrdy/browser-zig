@@ -1,0 +1,434 @@
+//! Selector parsing and matching.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Node = @import("../dom.zig").Node;
+const scanTo = @import("parser.zig").scanTo;
+const trim = @import("parser.zig").trim;
+
+pub const Selector = struct {
+    /// Rightmost (subject) compound first.
+    compounds: []const Compound,
+    specificity: Specificity,
+};
+
+/// Ids, then classes/attributes/pseudo-classes, then types.
+pub const Specificity = packed struct(u32) {
+    types: u10 = 0,
+    classes: u11 = 0,
+    ids: u11 = 0,
+
+    fn add(a: Specificity, b: Specificity) Specificity {
+        return .{ .types = a.types +| b.types, .classes = a.classes +| b.classes, .ids = a.ids +| b.ids };
+    }
+};
+
+pub const Compound = struct {
+    parts: []const Simple,
+    /// How this compound relates to the next one in the list (to its left).
+    combinator: Combinator = .descendant,
+};
+
+pub const Combinator = enum { descendant, child, adjacent, sibling };
+
+pub const Simple = union(enum) {
+    universal,
+    type: []const u8,
+    id: []const u8,
+    class: []const u8,
+    attribute: Attribute,
+    nth: Nth,
+    root,
+    empty,
+    link,
+    checked,
+    disabled,
+    enabled,
+    not: []const Selector,
+    is: []const Selector,
+    /// States that never hold in a static page (`:hover`), and pseudo-elements.
+    never,
+};
+
+pub const Attribute = struct {
+    name: []const u8,
+    op: Op,
+    value: []const u8,
+    ignore_case: bool,
+
+    pub const Op = enum { exists, equals, word, dash, prefix, suffix, contains };
+};
+
+/// Matches position a*n+b among siblings.
+pub const Nth = struct { a: i32, b: i32, from_end: bool = false, of_type: bool = false };
+
+const ParseError = Allocator.Error || error{Invalid};
+
+/// Returns null if any selector is invalid, which invalidates the whole rule.
+pub fn parseList(arena: Allocator, text: []const u8) Allocator.Error!?[]const Selector {
+    return parseListDepth(arena, text, 0) catch |err| switch (err) {
+        error.Invalid => null,
+        error.OutOfMemory => |e| e,
+    };
+}
+
+fn parseListDepth(arena: Allocator, text: []const u8, depth: usize) ParseError![]const Selector {
+    if (depth > 8) return error.Invalid;
+    var out: std.ArrayList(Selector) = .empty;
+    var pos: usize = 0;
+    while (true) {
+        const end = scanTo(text, pos, ",");
+        var p: Parser = .{ .arena = arena, .text = trim(text[pos..end]), .depth = depth };
+        try out.append(arena, try p.complex());
+        if (end >= text.len) return out.items;
+        pos = end + 1;
+    }
+}
+
+const Parser = struct {
+    arena: Allocator,
+    text: []const u8,
+    pos: usize = 0,
+    depth: usize,
+    specificity: Specificity = .{},
+
+    fn peek(p: *Parser) u8 {
+        return if (p.pos < p.text.len) p.text[p.pos] else 0;
+    }
+
+    fn complex(p: *Parser) ParseError!Selector {
+        var compounds: std.ArrayList(Compound) = .empty;
+        var combinator: Combinator = .descendant;
+        while (true) {
+            const parts = try p.compound();
+            // Stored on this compound: how it relates to the one before it.
+            try compounds.append(p.arena, .{ .parts = parts, .combinator = combinator });
+            const before = p.pos;
+            p.skipWhitespace();
+            if (p.pos >= p.text.len) break;
+            combinator = switch (p.peek()) {
+                '>' => .child,
+                '+' => .adjacent,
+                '~' => .sibling,
+                else => {
+                    if (p.pos == before) return error.Invalid;
+                    combinator = .descendant;
+                    continue;
+                },
+            };
+            p.pos += 1;
+            p.skipWhitespace();
+        }
+        std.mem.reverse(Compound, compounds.items);
+        return .{ .compounds = compounds.items, .specificity = p.specificity };
+    }
+
+    fn skipWhitespace(p: *Parser) void {
+        while (p.pos < p.text.len and std.ascii.isWhitespace(p.text[p.pos])) p.pos += 1;
+    }
+
+    fn compound(p: *Parser) ParseError![]const Simple {
+        var parts: std.ArrayList(Simple) = .empty;
+        while (p.pos < p.text.len) {
+            const part: Simple = switch (p.peek()) {
+                '*' => blk: {
+                    p.pos += 1;
+                    break :blk .universal;
+                },
+                '#' => blk: {
+                    p.pos += 1;
+                    p.specificity.ids +|= 1;
+                    break :blk .{ .id = try p.identifier() };
+                },
+                '.' => blk: {
+                    p.pos += 1;
+                    p.specificity.classes +|= 1;
+                    break :blk .{ .class = try p.identifier() };
+                },
+                '[' => try p.attribute(),
+                ':' => try p.pseudo(),
+                else => |c| blk: {
+                    if (parts.items.len > 0) break;
+                    if (!isIdentifierByte(c)) return error.Invalid;
+                    p.specificity.types +|= 1;
+                    break :blk .{ .type = try std.ascii.allocLowerString(p.arena, try p.identifier()) };
+                },
+            };
+            try parts.append(p.arena, part);
+        }
+        if (parts.items.len == 0) return error.Invalid;
+        return parts.items;
+    }
+
+    fn isIdentifierByte(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '\\' or c >= 0x80;
+    }
+
+    fn identifier(p: *Parser) ParseError![]const u8 {
+        const start = p.pos;
+        var escaped = false;
+        while (p.pos < p.text.len and isIdentifierByte(p.text[p.pos])) : (p.pos += 1) {
+            if (p.text[p.pos] == '\\') {
+                escaped = true;
+                p.pos += 1;
+            }
+        }
+        p.pos = @min(p.pos, p.text.len);
+        const raw = p.text[start..p.pos];
+        if (raw.len == 0) return error.Invalid;
+        if (!escaped) return raw;
+        // Only single-character escapes (".md\:flex"); hex escapes are rare.
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < raw.len) : (i += 1) {
+            if (raw[i] == '\\' and i + 1 < raw.len) i += 1;
+            try out.append(p.arena, raw[i]);
+        }
+        return out.items;
+    }
+
+    fn attribute(p: *Parser) ParseError!Simple {
+        const end = scanTo(p.text, p.pos + 1, "]");
+        if (end >= p.text.len) return error.Invalid;
+        const inner = trim(p.text[p.pos + 1 .. end]);
+        p.pos = end + 1;
+        p.specificity.classes +|= 1;
+        const eq = std.mem.findScalar(u8, inner, '=') orelse return .{ .attribute = .{
+            .name = try std.ascii.allocLowerString(p.arena, inner),
+            .op = .exists,
+            .value = "",
+            .ignore_case = false,
+        } };
+        if (eq == 0) return error.Invalid;
+        const op: Attribute.Op, const name_end = switch (inner[eq - 1]) {
+            '~' => .{ .word, eq - 1 },
+            '|' => .{ .dash, eq - 1 },
+            '^' => .{ .prefix, eq - 1 },
+            '$' => .{ .suffix, eq - 1 },
+            '*' => .{ .contains, eq - 1 },
+            else => .{ .equals, eq },
+        };
+        var value = trim(inner[eq + 1 ..]);
+        var ignore_case = false;
+        if (value.len > 0 and (value[0] == '"' or value[0] == '\'')) {
+            const close = std.mem.findScalarPos(u8, value, 1, value[0]) orelse return error.Invalid;
+            ignore_case = std.ascii.eqlIgnoreCase(trim(value[close + 1 ..]), "i");
+            value = value[1..close];
+        } else if (std.mem.findAny(u8, value, " \t\r\n")) |space| {
+            ignore_case = std.ascii.eqlIgnoreCase(trim(value[space..]), "i");
+            value = value[0..space];
+        }
+        return .{ .attribute = .{
+            .name = try std.ascii.allocLowerString(p.arena, trim(inner[0..name_end])),
+            .op = op,
+            .value = value,
+            .ignore_case = ignore_case,
+        } };
+    }
+
+    fn pseudo(p: *Parser) ParseError!Simple {
+        p.pos += 1;
+        const is_element = p.peek() == ':';
+        if (is_element) p.pos += 1;
+        const name = try std.ascii.allocLowerString(p.arena, try p.identifier());
+        var argument: ?[]const u8 = null;
+        if (p.peek() == '(') {
+            const end = scanTo(p.text, p.pos + 1, ")");
+            if (end >= p.text.len) return error.Invalid;
+            argument = trim(p.text[p.pos + 1 .. end]);
+            p.pos = end + 1;
+        }
+        if (is_element) {
+            p.specificity.types +|= 1;
+            return .never;
+        }
+
+        const Kind = enum {
+            root, empty, link, @"any-link", checked, disabled, enabled, @"first-child", @"last-child",
+            @"only-child", @"first-of-type", @"last-of-type", @"nth-child", @"nth-last-child",
+            @"nth-of-type", @"nth-last-of-type", not, is, where, matches,
+            hover, active, focus, @"focus-visible", @"focus-within", visited, target,
+            before, after, @"first-line", @"first-letter",
+        };
+        const kind = std.meta.stringToEnum(Kind, name) orelse return error.Invalid;
+        switch (kind) {
+            .not, .is, .where, .matches => {
+                const list = try parseListDepth(p.arena, argument orelse return error.Invalid, p.depth + 1);
+                if (kind != .where) {
+                    var max: Specificity = .{};
+                    for (list) |s| {
+                        if (@as(u32, @bitCast(s.specificity)) > @as(u32, @bitCast(max))) max = s.specificity;
+                    }
+                    p.specificity = p.specificity.add(max);
+                }
+                return if (kind == .not) .{ .not = list } else .{ .is = list };
+            },
+            else => p.specificity.classes +|= 1,
+        }
+        return switch (kind) {
+            .root => .root,
+            .empty => .empty,
+            .link, .@"any-link" => .link,
+            .checked => .checked,
+            .disabled => .disabled,
+            .enabled => .enabled,
+            .@"first-child" => .{ .nth = .{ .a = 0, .b = 1 } },
+            .@"last-child" => .{ .nth = .{ .a = 0, .b = 1, .from_end = true } },
+            .@"first-of-type" => .{ .nth = .{ .a = 0, .b = 1, .of_type = true } },
+            .@"last-of-type" => .{ .nth = .{ .a = 0, .b = 1, .from_end = true, .of_type = true } },
+            .@"only-child" => .{ .is = try parseListDepth(p.arena, ":first-child:last-child", p.depth + 1) },
+            .@"nth-child", .@"nth-last-child", .@"nth-of-type", .@"nth-last-of-type" => blk: {
+                var nth = try parseNth(argument orelse return error.Invalid);
+                nth.from_end = kind == .@"nth-last-child" or kind == .@"nth-last-of-type";
+                nth.of_type = kind == .@"nth-of-type" or kind == .@"nth-last-of-type";
+                break :blk .{ .nth = nth };
+            },
+            else => .never,
+        };
+    }
+};
+
+fn parseNth(text: []const u8) error{Invalid}!Nth {
+    if (std.ascii.eqlIgnoreCase(text, "odd")) return .{ .a = 2, .b = 1 };
+    if (std.ascii.eqlIgnoreCase(text, "even")) return .{ .a = 2, .b = 0 };
+    var buf: [32]u8 = undefined;
+    var len: usize = 0;
+    for (text) |c| {
+        if (std.ascii.isWhitespace(c)) continue;
+        if (len == buf.len) return error.Invalid;
+        buf[len] = std.ascii.toLower(c);
+        len += 1;
+    }
+    const compact = buf[0..len];
+    const n = std.mem.findScalar(u8, compact, 'n') orelse
+        return .{ .a = 0, .b = std.fmt.parseInt(i16, compact, 10) catch return error.Invalid };
+    const a_text = compact[0..n];
+    const b_text = compact[n + 1 ..];
+    const a: i32 = if (a_text.len == 0 or std.mem.eql(u8, a_text, "+")) 1 else if (std.mem.eql(u8, a_text, "-")) -1 else std.fmt.parseInt(i16, a_text, 10) catch return error.Invalid;
+    const b: i32 = if (b_text.len == 0) 0 else std.fmt.parseInt(i16, b_text, 10) catch return error.Invalid;
+    return .{ .a = a, .b = b };
+}
+
+pub fn matches(selector: *const Selector, node: *const Node) bool {
+    return matchFrom(selector.compounds, node);
+}
+
+fn matchFrom(compounds: []const Compound, node: *const Node) bool {
+    for (compounds[0].parts) |*part| if (!matchSimple(part, node)) return false;
+    const rest = compounds[1..];
+    if (rest.len == 0) return true;
+    switch (compounds[0].combinator) {
+        .child => return matchFrom(rest, parentElement(node) orelse return false),
+        .adjacent => return matchFrom(rest, node.prevElement() orelse return false),
+        .descendant => {
+            var it = parentElement(node);
+            while (it) |n| : (it = parentElement(n)) if (matchFrom(rest, n)) return true;
+            return false;
+        },
+        .sibling => {
+            var it = node.prevElement();
+            while (it) |n| : (it = n.prevElement()) if (matchFrom(rest, n)) return true;
+            return false;
+        },
+    }
+}
+
+fn parentElement(node: *const Node) ?*const Node {
+    const p = node.parent orelse return null;
+    return if (p.data == .element) p else null;
+}
+
+fn matchSimple(simple: *const Simple, node: *const Node) bool {
+    const e = node.element().?;
+    return switch (simple.*) {
+        .universal => true,
+        .never => false,
+        .type => |name| std.mem.eql(u8, name, e.name),
+        .id => |id| std.mem.eql(u8, node.attr("id") orelse return false, id),
+        .class => |class| hasWord(node.attr("class") orelse return false, class),
+        .attribute => |*a| matchAttribute(a, node.attr(a.name) orelse return false),
+        .root => parentElement(node) == null,
+        .empty => node.first_child == null,
+        .link => (e.tag == .a or e.tag == .area) and node.attr("href") != null,
+        .checked => node.attr("checked") != null or node.attr("selected") != null,
+        .disabled => node.attr("disabled") != null,
+        .enabled => (e.tag == .input or e.tag == .button or e.tag == .select or e.tag == .textarea) and node.attr("disabled") == null,
+        .not => |list| !matchesAny(list, node),
+        .is => |list| matchesAny(list, node),
+        .nth => |nth| matchNth(nth, node),
+    };
+}
+
+fn matchesAny(list: []const Selector, node: *const Node) bool {
+    for (list) |*s| if (matches(s, node)) return true;
+    return false;
+}
+
+fn hasWord(text: []const u8, word: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n\x0c");
+    while (it.next()) |w| if (std.mem.eql(u8, w, word)) return true;
+    return false;
+}
+
+fn matchAttribute(a: *const Attribute, value: []const u8) bool {
+    if (a.op == .exists) return true;
+    if (a.ignore_case) return switch (a.op) {
+        .prefix => a.value.len > 0 and std.ascii.startsWithIgnoreCase(value, a.value),
+        .suffix => a.value.len > 0 and std.ascii.endsWithIgnoreCase(value, a.value),
+        .contains => a.value.len > 0 and std.ascii.findIgnoreCase(value, a.value) != null,
+        else => std.ascii.eqlIgnoreCase(value, a.value),
+    };
+    return switch (a.op) {
+        .exists => unreachable,
+        .equals => std.mem.eql(u8, value, a.value),
+        .word => hasWord(value, a.value),
+        .dash => std.mem.startsWith(u8, value, a.value) and (value.len == a.value.len or value[a.value.len] == '-'),
+        .prefix => a.value.len > 0 and std.mem.startsWith(u8, value, a.value),
+        .suffix => a.value.len > 0 and std.mem.endsWith(u8, value, a.value),
+        .contains => a.value.len > 0 and std.mem.find(u8, value, a.value) != null,
+    };
+}
+
+fn matchNth(nth: Nth, node: *const Node) bool {
+    const name = node.element().?.name;
+    var index: i32 = 1;
+    var it = if (nth.from_end) node.nextElement() else node.prevElement();
+    while (it) |n| : (it = if (nth.from_end) n.nextElement() else n.prevElement()) {
+        if (!nth.of_type or std.mem.eql(u8, n.element().?.name, name)) index += 1;
+    }
+    const offset = index - nth.b;
+    if (nth.a == 0) return offset == 0;
+    return @rem(offset, nth.a) == 0 and @divTrunc(offset, nth.a) >= 0;
+}
+
+test "matching" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const doc = try @import("../html/TreeBuilder.zig").parse(arena,
+        \\<div id=top class="a b"><p>1<p lang=en-US>2<p>3<a href=x.PDF id=l>k</a></div><span></span>
+    );
+    const link = doc.findFragment("l").?;
+    const p3 = link.parent.?;
+    const Case = struct { []const u8, *const Node, bool };
+    for ([_]Case{
+        .{ "a", link, true },              .{ "#top a", link, true },           .{ "div > a", link, false },
+        .{ "div.a.b > P > a:link", link, true }, .{ "p + p a", link, true },    .{ "p:first-child ~ p", p3, true },
+        .{ "p:first-child + p", p3, false }, .{ ":nth-child(2n+1)", p3, true }, .{ ":nth-child(even)", p3, false },
+        .{ "p:last-child", p3, true },     .{ ":not(.x, div)", p3, true },      .{ ":is(p, a)", p3, true },
+        .{ "a[href$=pdf i]", link, true }, .{ "a[href$=pdf]", link, false },  .{ "a[href$='pdf' i]", link, true }, .{ "[lang|=en] + p", p3, true },
+        .{ "a:hover", link, false },       .{ "a::before", link, false },       .{ "html:root a", link, true },
+        .{ "p:nth-child(-n+2)", p3, false }, .{ "p:nth-last-of-type(1)", p3, true },
+    }) |case| {
+        const list = (try parseList(arena, case[0])) orelse return error.TestUnexpectedResult;
+        std.testing.expectEqual(case[2], matches(&list[0], case[1])) catch |err| {
+            std.debug.print("selector: {s}\n", .{case[0]});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(null, try parseList(arena, "a, :bogus"));
+    try std.testing.expectEqual(null, try parseList(arena, "a >"));
+    try std.testing.expectEqual(null, try parseList(arena, ""));
+    const spec = (try parseList(arena, "#a .b[c] d:not(#e)")).?[0].specificity;
+    try std.testing.expectEqual(Specificity{ .ids = 2, .classes = 2, .types = 1 }, spec);
+}

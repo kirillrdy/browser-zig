@@ -1,0 +1,72 @@
+/* Default styles, after the "Rendering" section of the HTML standard. */
+
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style,
+template, title, audio, video, canvas, svg, iframe, object, embed, dialog:not([open]),
+input[type=hidden i], [hidden] { display: none }
+
+address, article, aside, blockquote, body, center, dd, details, dialog, dir, div, dl, dt, fieldset,
+figcaption, figure, footer, form, frameset, h1, h2, h3, h4, h5, h6, header, hgroup, hr, html, legend,
+listing, main, menu, nav, ol, optgroup, option, p, plaintext, pre, search, section, summary, ul, xmp,
+caption, table, tbody, td, tfoot, th, thead, tr { display: block }
+
+body { margin: 8px }
+p, dl, menu, dir, ol, ul { margin: 1em 0 }
+blockquote, figure { margin: 1em 40px }
+ul, ol, menu, dir { padding-left: 40px }
+ul, menu, dir { list-style-type: disc }
+ol { list-style-type: decimal }
+:is(ul, ol, menu, dir) ul { list-style-type: circle }
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) ul { list-style-type: square }
+:is(ul, ol, menu, dir, dl) :is(ul, ol, menu, dir, dl) { margin-top: 0; margin-bottom: 0 }
+ol[type="a"] { list-style-type: lower-alpha }
+ol[type="A"] { list-style-type: upper-alpha }
+ol[type="i"] { list-style-type: lower-roman }
+ol[type="I"] { list-style-type: upper-roman }
+li { display: list-item }
+dd { margin-left: 40px }
+
+h1 { font-size: 2em; margin: 0.67em 0 }
+h2 { font-size: 1.5em; margin: 0.83em 0 }
+h3 { font-size: 1.17em; margin: 1em 0 }
+h4 { margin: 1.33em 0 }
+h5 { font-size: 0.83em; margin: 1.67em 0 }
+h6 { font-size: 0.67em; margin: 2.33em 0 }
+h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
+
+i, cite, em, var, dfn, address { font-style: italic }
+code, kbd, samp, tt, pre, listing, plaintext, xmp { font-family: monospace; font-size: 0.8125em }
+:is(pre, code) :is(code, kbd, samp, tt) { font-size: inherit }
+pre, listing, plaintext, xmp { white-space: pre; margin: 1em 0 }
+big { font-size: larger }
+small, sub, sup { font-size: smaller }
+sub { vertical-align: sub }
+sup { vertical-align: super }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+mark { background: yellow; color: black }
+nobr { white-space: nowrap }
+q { display: inline }
+
+a:link { color: #0000ee; text-decoration: underline }
+
+hr { margin: 0.5em auto; border: 1px solid gray; color: gray }
+center, caption, th { text-align: center }
+table { font-size: inherit; text-indent: 0 }
+td, th { padding: 1px }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0 }
+legend { padding: 0 2px }
+summary { display: list-item; list-style-type: disc }
+details:not([open]) > :not(summary) { display: none }
+
+input, select, button, textarea {
+  display: inline-block; font: 13.333px sans-serif; color: black; background: white;
+  border: 1px solid #767676; padding: 1px 4px; white-space: pre; text-align: left;
+  text-indent: 0; text-transform: none; letter-spacing: 0; box-sizing: border-box;
+}
+input { width: 170px }
+textarea { width: 300px; min-height: 40px; white-space: pre-wrap; font-family: monospace }
+button, input:is([type=submit i], [type=button i], [type=reset i]) {
+  width: auto; padding: 1px 6px; background: #efefef; text-align: center;
+}
+input:is([type=checkbox i], [type=radio i]) { width: auto; border: none; padding: 0; background: transparent }
+input[type=image i], input[type=file i] { width: auto }

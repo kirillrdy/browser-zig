@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><title>Feature sampler</title>
+<style>
+  :root { --accent: #7a2; }
+  body { max-width: 640px; margin: 20px auto; background: #fbfaf5 }
+  .card { border: 2px solid var(--accent); padding: 10px 16px; margin: 1em 0; background: rgba(120, 170, 40, .12) }
+  .card > h2 { margin-top: 0; color: var(--accent) }
+  .center { text-align: center } .right { text-align: right }
+  .box { display: inline-block; width: 80px; padding: 8px; border: 1px dashed #c33; text-align: center }
+  .narrow { width: 200px; margin-left: auto; margin-right: auto; background: #def }
+  code { background: #eee; padding: 1px 4px }
+  .up { text-transform: uppercase; letter-spacing: 2px }
+</style></head>
+<body>
+<h1>Heading <em>one</em> &amp; friends</h1>
+<p>Plain text with <b>bold</b>, <i>italic</i>, <b><i>both</i></b>, <u>underline</u>, <s>struck</s>, <code>inline code</code>,
+   a <a href="#end">link</a>, x<sup>2</sup> + H<sub>2</sub>O, and <small>small</small> <big>big</big>. Enough words follow to wrap over several lines
+   so that line breaking can be checked, including hyphen-ated-words-that-are-quite-long-indeed in here.</p>
+<div class="card"><h2>Card</h2><p>Borders, custom properties and alpha.</p></div>
+<p class="center">Centered</p><p class="right">Right aligned</p>
+<p>Inline blocks: <span class="box">one</span> <span class="box">two<br>lines</span> after.</p>
+<div class="narrow">A narrow box that is centered with auto margins.</div>
+<ul><li>First<li>Second<ol><li>Nested one<li>Nested two</ol><li>Third</ul>
+<ol start="9" type="i"><li>nine<li>ten</ol>
+<pre>pre  formatted
+	tabbed   text</pre>
+<blockquote>A quotation.</blockquote>
+<hr>
+<p class="up">Transformed text</p>
+<p>Unicode: caf&eacute; &mdash; &ldquo;quotes&rdquo; Ελληνικά Кириллица → ∑ ✓</p>
+<form><input value="text"> <input type="checkbox" checked> <select><option>A<option selected>Bee</select> <button>Press me</button></form>
+<table border=1><tr><td>cell 1<td>cell 2</table>
+<details><summary>More</summary><p>Hidden until opened.</p></details>
+<p id="end">The end.</p>
+</body></html>
