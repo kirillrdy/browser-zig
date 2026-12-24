@@ -20,6 +20,7 @@ const Sheet = @import("declarations.zig").Sheet;
 const Engine = @import("Engine.zig");
 const Resource = Engine.Resource;
 const events = @import("events.zig");
+const media = @import("media.zig");
 
 pub const Loader = struct {
     phase: enum { waiting, parsing, deferred, loading, complete } = .waiting,
@@ -201,7 +202,7 @@ fn inserted(context: *anyopaque, node: *Node) Allocator.Error!void {
             page.base_url = net.resolve(page.arena.allocator(), page.url, href) catch page.url;
             page.images.base_url = page.base_url;
         },
-        .link, .iframe, .img => elementConnected(page, node, true) catch return error.OutOfMemory,
+        .link, .iframe, .img, .video, .audio, .source => elementConnected(page, node, true) catch return error.OutOfMemory,
         .style => page.sheetsChanged(),
         else => if (std.mem.findScalar(u8, e.name, '-') != null and page.definitions.contains(e.name)) {
             try page.engine.reactions.append(page.engine.gpa, .{ .node = node, .kind = .upgrade });
@@ -881,6 +882,8 @@ pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void 
         },
         .link => try startSheet(page, node, from_parser),
         .img => try updateImage(page, node),
+        .video, .audio => if (node.attr("src") != null) try media.sourceAdded(page, node),
+        .source => if (node.parent) |parent| if (parent.isTag(.video) or parent.isTag(.audio)) try media.sourceAdded(page, parent),
         .iframe => {
             const child = try replaceFrame(page, node);
             child.loader.builder = .init(child.document, "");
@@ -957,6 +960,7 @@ pub fn attributeChanged(page: *Page, node: *Node, name: []const u8, value: ?[]co
                 try child.show("about:srcdoc", value.?);
             }
         },
+        .video, .audio => if (eql(u8, name, "src") and value != null) try media.sourceChanged(page, node),
         .canvas => if (eql(u8, name, "width") or eql(u8, name, "height")) if (canvas.contextOf(node)) |c| try c.resize(),
         else => {},
     }

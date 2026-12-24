@@ -372,7 +372,7 @@ fn connectTree(page: *Page, root: *Node) Error!void {
             }
         }
         switch (e.tag) {
-            .script, .style, .link, .iframe, .img, .canvas => try page.elementConnected(n),
+            .script, .style, .link, .iframe, .img, .canvas, .video, .audio, .source => try page.elementConnected(n),
             else => {},
         }
         if (n.shadow) |s| try connectTree(page, s);

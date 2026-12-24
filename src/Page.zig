@@ -23,6 +23,7 @@ const forms = @import("web/forms.zig");
 const geometry = @import("web/geometry.zig");
 const interfaces = @import("web/interfaces.zig");
 const loading = @import("web/loading.zig");
+const media = @import("web/media.zig");
 const range = @import("web/range.zig");
 const tree_ops = @import("web/tree.zig");
 const url_parser = @import("web/url.zig");
@@ -74,6 +75,7 @@ selection: ?*range.Range = null,
 selection_backward: bool = false,
 selection_object: ?*Object = null,
 contexts: std.ArrayList(*canvas.Context) = .empty,
+players: std.ArrayList(*media.Media) = .empty,
 frame_callbacks: std.ArrayList(FrameCallback) = .empty,
 frame_id: i32 = 0,
 geometry_observer: Value = .undefined,
@@ -87,6 +89,8 @@ needs_rules: bool = true,
 needs_style: bool = true,
 needs_layout: bool = true,
 needs_paint: bool = true,
+/// Videos have changed, and nothing else.
+has_new_frame: bool = false,
 rebuild: bool = true,
 title_changed: bool = false,
 generation: u32 = 0,
@@ -143,6 +147,7 @@ pub fn create(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.View
     try page.entries.append(gpa, .{ .url = page.url, .state = .null });
     try interfaces.install(vm, page);
     try w.setPrototypeRaw(&vm.heap, page.prototype(.Window));
+    page.notify_observers = .object(try vm.newNative(vm.name(.empty), tree_ops.notifyObservers, .{}));
     const code = engine.prelude orelse blk: {
         const code = try vm.compileScript(@embedFile("web/prelude.js"), .{ .url = "browser:prelude" });
         engine.prelude = code;
@@ -166,6 +171,7 @@ fn setDocument(page: *Page, url: []const u8) Allocator.Error!void {
 pub fn deinit(page: *Page) void {
     const gpa = page.gpa;
     for (page.contexts.items) |c| c.deinit();
+    for (page.players.items) |m| m.deinit();
     for (page.listened.items) |l| l.items.deinit(gpa);
     page.listeners.items.deinit(gpa);
     page.loader.deinit(page);
@@ -194,6 +200,7 @@ pub fn detach(page: *Page) void {
         };
     }
     page.frame_callbacks.clearRetainingCapacity();
+    for (page.players.items) |m| m.stop();
     page.engine.forget(page);
 }
 
@@ -220,6 +227,7 @@ pub fn trace(page: *Page, h: *Heap) void {
     if (page.selection) |r| h.markOptional(r.object);
     h.markOptional(page.selection_object);
     for (page.contexts.items) |c| c.trace(h);
+    for (page.players.items) |m| h.markCell(m.object);
     for (page.frame_callbacks.items) |f| h.mark(f.callback);
     for (page.entries.items) |e| h.mark(e.state);
     if (page.parent) |p| h.markOptional(p.window);

@@ -16,6 +16,8 @@ const Vm = js.Vm;
 const Error = Vm.Error;
 const Code = js.bytecode.Code;
 const events = @import("events.zig");
+const media = @import("media.zig");
+const Player = @import("../media/Player.zig");
 const tree = @import("tree.zig");
 const url_parser = @import("url.zig");
 
@@ -64,6 +66,7 @@ graph_mark: u32 = 0,
 last_error: f64 = 0,
 quit: bool = false,
 full_layout: bool = false,
+sound: ?*const Player.Sound = null,
 
 pub const Navigation = union(enum) { url: []const u8, replace: []const u8, reload, traverse: i32 };
 
@@ -657,6 +660,7 @@ pub fn turn(e: *Engine) Error!void {
         try e.runTask(t);
     }
     try e.runTimers();
+    try media.update(e);
     if (e.rejections.items.len > 0) if (e.top) |page| {
         e.enter(page);
         try e.checkpoint();
@@ -747,6 +751,7 @@ pub fn timeout(e: *const Engine) ?f64 {
     var at: ?f64 = null;
     if (e.earliest()) |i| at = e.timers.items[i].at;
     if (e.wantsFrame()) at = @min(at orelse e.next_frame, e.next_frame);
+    if (media.nextUpdate(e)) |t| at = @min(at orelse t, t);
     return @max(0, (at orelse return null) - e.now());
 }
 

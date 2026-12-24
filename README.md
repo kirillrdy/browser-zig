@@ -22,17 +22,19 @@ compositor and Zig 0.17.1.
 | Parse style sheets, match selectors, cascade | `css/` |
 | Build boxes, break lines, assign positions | `layout.zig`, `layout/` |
 | Decode PNG, JPEG and SVG images | `Image.zig`, `image/` |
+| Read WebM, decode VP9 and Opus, keep picture and sound in time | `media/`, `web/media.zig` |
 | Parse fonts, fit glyphs to the pixel grid | `font/` |
 | Turn strokes into shapes, and shapes into antialiased masks | `Path.zig`, `Stroker.zig`, `EdgeClipper.zig`, `Rasterizer.zig` |
 | Draw backgrounds, borders, images and text | `paint.zig`, `Canvas.zig` |
 | Window and input over the Wayland socket | `wayland.zig`, `keys.zig` |
+| Sound over the PulseAudio socket, which PipeWire has too | `media/PulseAudio.zig` |
 | Mouse and keyboard to DOM events and their default actions | `web/input.zig` |
 | Toolbar, history, scrolling | `Browser.zig` |
 
-Requests run on background tasks; everything else runs on the main thread, in `Engine.turn`: finished
-loads, queued tasks, timers, then at most 60 times a second animation frames, styles and layout.
-Styles are only recomputed for elements a change can affect, and boxes whose contents did not change
-keep their layout.
+Requests and the decoding of video and audio run on background tasks; everything else runs on the
+main thread, in `Engine.turn`: finished loads, queued tasks, timers, then at most 60 times a second
+animation frames, styles and layout. Styles are only recomputed for elements a change can affect,
+and boxes whose contents did not change keep their layout.
 
 The JavaScript engine compiles to register bytecode and interprets it; there is no JIT. Values are
 NaN-boxed, objects have shapes with inline caches, and the garbage collector is mark and sweep.
@@ -64,7 +66,9 @@ those files. Text on an ordinary page depends on the installed fonts.
 - In JavaScript: a JIT, `Intl` beyond basic English formatting, and about 2.6% of the test262 tests that apply
 - In WebAssembly: SIMD, threads, 64-bit and multiple memories, exceptions, garbage collection, tail calls
 - Multi-column layout
-- WebP, GIF and AVIF images; audio, video, WebGL, workers and web sockets
+- WebP, GIF and AVIF images; WebGL, workers and web sockets
+- Audio and video other than 8-bit VP9 and Opus in WebM, the controls of media elements, `MediaSource` in sequence mode
+- YouTube past about the first minute of a video: its servers do not trust this browser and stop sending, and the player gives up
 - The system clipboard (copy and paste work inside the browser), tabs, sending cookies, a cache on disk
 - OpenType fonts with `CFF` outlines (`CFF2` works), stroke hints in `CFF2`, complex scripts, right-to-left text
 - Keyboard layouts other than US

@@ -13,6 +13,7 @@ const Painter = @import("paint.zig").Painter;
 const keys = @import("keys.zig");
 const net = @import("net.zig");
 const wayland = @import("wayland.zig");
+const Player = @import("media/Player.zig");
 const Engine = @import("web/Engine.zig");
 const Input = @import("web/input.zig");
 const forms = @import("web/forms.zig");
@@ -36,6 +37,9 @@ shown_url: []const u8 = "",
 
 zoom: f32 = 1,
 needs_paint: bool = true,
+/// Counts what the window has shown, except for frames of videos.
+content: u32 = 0,
+video_area: Canvas.Rect = .empty,
 quit: bool = false,
 
 address: TextField = .{},
@@ -65,13 +69,14 @@ const Navigation = union(enum) {
 
 const Target = enum { back, forward, reload, address, scrollbar, content, menu };
 
-pub fn run(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, window: *wayland.Window, url: []const u8) !void {
+pub fn run(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, url: []const u8) !void {
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
     const wake: posix.fd_t = @intCast(rc);
     defer _ = linux.close(wake);
     const engine = try Engine.create(gpa, io, client, lib, wake);
     defer engine.destroy();
+    engine.sound = sound;
     var b: Browser = .{ .gpa = gpa, .io = io, .lib = lib, .window = window, .wake = wake, .engine = engine, .input = .{ .engine = engine } };
     defer b.deinit();
     try b.navigate(url, .push);
@@ -94,10 +99,18 @@ fn step(b: *Browser) !void {
     if (b.current()) |page| if (page.needs_paint and page.loader.canRender()) {
         b.needs_paint = true;
     };
-    if (b.needs_paint) if (try b.window.acquire()) |buffer| {
+    const has_new_frame = if (b.current()) |page| page.has_new_frame else false;
+    if (b.needs_paint or has_new_frame) if (try b.window.acquire()) |buffer| {
+        if (b.needs_paint) b.content +%= 1;
+        const everything: Canvas.Rect = .{ .left = 0, .top = 0, .right = @intCast(buffer.width), .bottom = @intCast(buffer.height) };
+        const area = if (buffer.content == b.content) b.video_area else everything;
         b.needs_paint = false;
-        try b.paint(buffer);
-        try b.window.present(buffer);
+        if (b.current()) |page| page.has_new_frame = false;
+        if (!area.isEmpty()) {
+            try b.paint(buffer, area);
+            buffer.content = b.content;
+            try b.window.present(buffer, area);
+        }
     };
     try b.window.flush();
 
@@ -575,9 +588,9 @@ const TextField = struct {
     }
 };
 
-fn paint(b: *Browser, buffer: *wayland.Buffer) !void {
+fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
     var canvas: Canvas = .init(buffer.pixels(), buffer.width, buffer.height);
-    const everything = canvas.clip;
+    b.video_area = .empty;
     const ui: Ui = .{ .canvas = &canvas, .lib = b.lib, .scale = @floatFromInt(b.window.scale) };
     const width: f32 = @floatFromInt(b.window.width);
     const height: f32 = @floatFromInt(b.window.height);
@@ -594,6 +607,7 @@ fn paint(b: *Browser, buffer: *wayland.Buffer) !void {
             .x = @round(-page.scroll[0] * factor),
             .y = @round(toolbar_height * ui.scale - page.scroll[1] * factor),
             .scroll = page.scroll,
+            .video_area = &b.video_area,
         };
         try painter.document(page.tree);
         try painter.selection(page);

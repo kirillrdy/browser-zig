@@ -52,6 +52,16 @@ const Harness = struct {
         return error.NeverLoaded;
     }
 
+    fn playUntilEnd(h: *Harness) !void {
+        for (0..2000) |_| {
+            try h.engine.turn();
+            if (std.mem.eql(u8, try h.eval("String(v.ended || v.error?.message)"), "true")) return h.settle();
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        std.debug.print("{s}\n", .{try h.eval("[log.join(), v.currentTime, v.readyState, v.error?.message].join(' ')")});
+        return error.NeverEnded;
+    }
+
     fn settle(h: *Harness) !void {
         for (0..4) |_| {
             try h.engine.turn();
@@ -413,7 +423,7 @@ test "damaged WebAssembly modules are refused or compile" {
     try std.testing.expect(compiled > 1000);
 }
 
-test "media elements report that they cannot play anything" {
+test "media elements report formats that they cannot play" {
     const h = try Harness.init();
     defer h.deinit();
     _ = try h.open(
@@ -425,7 +435,78 @@ test "media elements report that they cannot play anything" {
     , 400, 300);
     try h.settle();
     try h.expect("log.sort().join()", "IndexSizeError,NotSupportedError,error 4,volume 0.5");
-    try h.expect("[a.canPlayType('audio/mpeg') === '', a.paused, a.duration, a.networkState, v.networkState, v.muted, v.loop, v.error, v.buffered.length, new Audio('y.mp3').getAttribute('src')].join()", "true,true,NaN,3,0,true,true,,0,y.mp3");
+    try h.expect("[a.canPlayType('audio/mpeg') === '', a.paused, a.duration, a.networkState, v.networkState, v.muted, v.loop, v.error, v.buffered.length, new Audio('y.mp3').getAttribute('src')].join()", "true,false,NaN,3,0,true,true,,0,y.mp3");
+}
+
+const clip = "const clip = Uint8Array.from(atob('" ++ encoded_clip ++ "'), c => c.charCodeAt(0));";
+const encoded_clip = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const file = @embedFile("../media/test.webm");
+    var out: [std.base64.standard.Encoder.calcSize(file.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&out, file);
+    const text = out;
+    break :blk &text;
+};
+
+test "a video plays from a file" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const page = try h.open("<!doctype html>" ++ rects ++ "<video id=v></video><script>var log = [];" ++ clip ++
+        \\for (const n of ["loadedmetadata", "loadeddata", "canplaythrough", "play", "playing", "seeking", "seeked", "pause", "ended", "error"]) v.addEventListener(n, () => log.push(n));
+        \\v.src = URL.createObjectURL(new Blob([clip], { type: "video/webm" }));
+        \\v.addEventListener("canplaythrough", () => { v.currentTime = 0.65; v.playbackRate = 2; v.play().then(() => log.push("resolved")); }, { once: true });</script>
+    , 400, 300);
+    try h.playUntilEnd();
+    try h.expect("log.join()", "loadedmetadata,loadeddata,canplaythrough,seeking,play,seeked,playing,resolved,canplaythrough,pause,ended");
+    try h.expect("[v.videoWidth, v.videoHeight, v.paused, v.currentTime === v.duration, v.duration > 0.9 && v.duration < 1.1, v.played.start(0)].join()", "96,64,true,true,true,0.65");
+    try h.expect("rect('v')", "0,0,96,64");
+
+    try page.ensureLayout();
+    const pixels = try gpa.alloc(u32, 96 * 64);
+    defer gpa.free(pixels);
+    var canvas: Canvas = .init(pixels, 96, 64);
+    var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 1 };
+    try painter.document(page.tree);
+    // The test picture starts with a black bar at the bottom left and red to the right of it.
+    try std.testing.expect(pixels[60 * 96 + 4] & 0xF0F0F0 == 0);
+}
+
+test "a video plays what a script appends" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html><video id=v muted autoplay></video><script>var log = [];" ++ clip ++
+        \\const types = ['video/webm; codecs="vp9,opus"', 'video/webm; codecs="vp09.00.10.08"', 'audio/webm; codecs="opus"', 'video/webm; codecs="vp09.02.10.10"', 'video/mp4; codecs="avc1.4d401f"', 'video/webm; codecs="vp9"; width=99999'];
+        \\log.push(types.map(t => +MediaSource.isTypeSupported(t)).join(""));
+        \\const s = new MediaSource(); v.src = URL.createObjectURL(s);
+        \\for (const n of ["loadedmetadata", "playing", "ended", "error"]) v.addEventListener(n, () => log.push(n));
+        \\s.addEventListener("sourceopen", async () => {
+        \\  const b = s.addSourceBuffer(types[0]);
+        \\  const add = (d) => new Promise(r => { b.addEventListener("updateend", r, { once: true }); b.appendBuffer(d); });
+        \\  for (let i = 0; i < clip.length; i += 1000) await add(clip.subarray(i, i + 1000));
+        \\  try { b.appendBuffer(clip); s.endOfStream(); } catch (e) { log.push(e.name); }
+        \\  await new Promise(r => b.addEventListener("updateend", r, { once: true }));
+        \\  b.remove(0.5, 1); await new Promise(r => b.addEventListener("updateend", r, { once: true }));
+        \\  log.push(b.buffered.length + " " + Math.round(b.buffered.end(0) * 10)); await add(clip);
+        \\  s.endOfStream(); log.push(s.readyState + " " + b.buffered.length);
+        \\}, { once: true });</script>
+    , 400, 300);
+    try h.playUntilEnd();
+    try h.expect("log.filter(x => x !== 'loadedmetadata' && x !== 'playing').join()", "111000,InvalidStateError,1 5,ended 1,ended");
+    try h.expect("v.getVideoPlaybackQuality().totalVideoFrames >= 9", "true");
+}
+
+test "mutation observers hear about changes" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<div id=d></div><script>var log = [];
+        \\const o = new MutationObserver((list, self) => log.push(list.map(r => r.type + " " + (r.attributeName ?? r.addedNodes.length)).join("+"), self === o));
+        \\o.observe(d, { childList: true, attributes: true });
+        \\d.append("a", "b"); d.id = "e"; log.push("sync");
+        \\setTimeout(() => { e.title = "x"; setTimeout(() => { o.disconnect(); e.title = "y"; }); });</script>
+    , 400, 300);
+    try h.settle();
+    try h.expect("log.join()", "sync,childList 2+attributes id,true,attributes title,true");
 }
 
 test "custom elements stay asleep in templates and run in parsed markup" {
@@ -504,4 +585,33 @@ test "random documents survive scripts, layout and painting" {
             try painter.document(page.tree);
         }
     }
+}
+
+test "fetch ignores redefined properties of a request" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<script>var log = [], q = new Request("data:application/json;base64,eyJhIjoxfQ==");
+        \\Object.defineProperty(q, "url", { get: () => "http://127.0.0.1:1/" });
+        \\Object.defineProperty(q, "method", { get: () => "POST" });
+        \\fetch(q).then(async r => log.push(r.status, r.headers.get("content-type"), (await r.json()).a), e => log.push(e.message));
+        \\const p = new Request(new Request("http://a.test/x", { method: "post", body: "b", headers: { a: "c" } }));
+        \\p.text().then(t => log.push(p.method, t, p.headers.get("a")));</script>
+    , 400, 300);
+    try h.settle();
+    try h.expect("log.sort().join()", "1,200,POST,application/json,b,c");
+}
+
+test "history methods act on the history they are called on" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<iframe id=f></iframe><script>
+        \\const replace = f.contentWindow.history.replaceState.bind(history), before = history.length;
+        \\replace({ a: 1 }, "", "#b");
+        \\var log = [location.hash, history.state.a, f.contentWindow.history.state, history.length - before];
+        \\try { History.prototype.back.call({}); } catch (e) { log.push(e.name); }</script>
+    , 400, 300);
+    try h.settle();
+    try h.expect("log.join()", "#b,1,,0,TypeError");
 }

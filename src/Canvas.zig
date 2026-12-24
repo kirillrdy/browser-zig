@@ -29,6 +29,19 @@ pub const Rect = struct {
         };
     }
 
+    pub const empty: Rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+
+    pub fn unite(a: Rect, b: Rect) Rect {
+        if (a.isEmpty()) return b;
+        if (b.isEmpty()) return a;
+        return .{
+            .left = @min(a.left, b.left),
+            .top = @min(a.top, b.top),
+            .right = @max(a.right, b.right),
+            .bottom = @max(a.bottom, b.bottom),
+        };
+    }
+
     pub fn isEmpty(r: Rect) bool {
         return r.left >= r.right or r.top >= r.bottom;
     }

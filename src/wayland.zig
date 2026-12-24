@@ -1,4 +1,5 @@
 const std = @import("std");
+const Canvas = @import("Canvas.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
@@ -28,6 +29,8 @@ pub const Buffer = struct {
     width: u32,
     height: u32,
     busy: bool = false,
+    /// Which state of the window it shows.
+    content: u32 = 0,
 
     pub fn pixels(b: *Buffer) []u32 {
         return @ptrCast(b.memory);
@@ -201,11 +204,16 @@ pub const Window = struct {
         return b;
     }
 
-    pub fn present(w: *Window, b: *Buffer) !void {
+    /// Shows a buffer, in which only an area is new, given in pixels.
+    pub fn present(w: *Window, b: *Buffer, area: Canvas.Rect) !void {
         b.busy = true;
         if (w.compositor_version >= 3) try w.request(w.surface, 8, .{w.scale});
         try w.request(w.surface, 1, .{ b.id, @as(u32, 0), @as(u32, 0) });
-        try w.request(w.surface, 2, .{ @as(u32, 0), @as(u32, 0), w.width, w.height });
+        const left = @as(u32, @intCast(area.left)) / w.scale;
+        const top = @as(u32, @intCast(area.top)) / w.scale;
+        const right = std.math.divCeil(u32, @intCast(area.right), w.scale) catch unreachable;
+        const bottom = std.math.divCeil(u32, @intCast(area.bottom), w.scale) catch unreachable;
+        try w.request(w.surface, 2, .{ left, top, right - left, bottom - top });
         w.frame_callback = try w.newId();
         try w.request(w.surface, 3, .{w.frame_callback});
         try w.request(w.surface, 6, .{});

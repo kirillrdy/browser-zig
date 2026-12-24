@@ -74,7 +74,8 @@ pub fn send(arena: Allocator, client: *std.http.Client, options: Request) !Respo
         .extra_headers = try std.mem.concat(arena, std.http.Header, &.{ &accept, options.headers }),
     });
     defer request.deinit();
-    if (options.body) |body| try request.sendBodyComplete(try arena.dupe(u8, body)) else try request.sendBodiless();
+    const none: ?[]const u8 = if (method.requestHasBody()) "" else null;
+    if (options.body orelse none) |body| try request.sendBodyComplete(try arena.dupe(u8, body)) else try request.sendBodiless();
     var response = try request.receiveHead(try arena.alloc(u8, 16 * 1024));
 
     const status: u16 = @backingInt(response.head.status);

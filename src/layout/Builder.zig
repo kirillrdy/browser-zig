@@ -243,6 +243,7 @@ fn replaced(b: *Builder, node: *Node, style: *const Style) Allocator.Error!?Repl
             const height: f32 = @floatFromInt(size[1]);
             return .{ .natural = .{ .width = width, .height = height, .ratio = if (height > 0) width / height else null }, .content = .{ .canvas = node } };
         },
+        .video => return .{ .natural = @import("../web/media.zig").naturalSize(node), .content = .{ .video = node } },
         .iframe => return .{ .natural = .{ .width = attributeSize(node, "width") orelse 300, .height = attributeSize(node, "height") orelse 150 }, .content = .{ .frame = node } },
         .progress, .meter => {
             if (style.appearance_none) return null;

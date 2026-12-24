@@ -134,7 +134,7 @@ pub const Marker = union(enum) { disc, circle, square, text: []const u8 };
 
 pub const Replaced = struct {
     natural: svg.Size,
-    content: union(enum) { image: *const Image, svg: Image.Vector, canvas: *Node, frame: *Node, gauge: *Node, check: *Node, range: *Node, missing },
+    content: union(enum) { image: *const Image, svg: Image.Vector, canvas: *Node, video: *Node, frame: *Node, gauge: *Node, check: *Node, range: *Node, missing },
 };
 
 pub const Inline = union(enum) {

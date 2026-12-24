@@ -698,14 +698,16 @@ fn setHandler(vm: *Vm, c: *const Call) Error!Value {
 }
 
 const shared_handlers = [_][]const u8{
-    "abort",          "auxclick",    "beforeinput",  "blur",          "cancel",             "canplay",           "change",           "click",        "close",
-    "contextmenu",    "copy",        "cut",          "dblclick",      "drag",               "dragend",           "dragenter",        "dragleave",    "dragover",
-    "dragstart",      "drop",        "error",        "focus",         "input",              "invalid",           "keydown",          "keypress",     "keyup",
-    "load",           "loadstart",   "mousedown",    "mouseenter",    "mouseleave",         "mousemove",         "mouseout",         "mouseover",    "mouseup",
-    "paste",          "pointerdown", "pointerenter", "pointerleave",  "pointermove",        "pointerout",        "pointerover",      "pointerup",    "pointercancel",
-    "reset",          "resize",      "scroll",       "select",        "selectstart",        "selectionchange",   "submit",           "toggle",       "touchcancel",
-    "touchend",       "touchmove",   "touchstart",   "transitionend", "transitionrun",      "transitionstart",   "transitioncancel", "animationend", "animationiteration",
-    "animationstart", "wheel",       "progress",     "slotchange",    "lostpointercapture", "gotpointercapture", "ended",            "pause",        "play",
+    "abort",          "auxclick",       "beforeinput",  "blur",          "cancel",             "canplay",           "change",           "click",        "close",
+    "contextmenu",    "copy",           "cut",          "dblclick",      "drag",               "dragend",           "dragenter",        "dragleave",    "dragover",
+    "dragstart",      "drop",           "error",        "focus",         "input",              "invalid",           "keydown",          "keypress",     "keyup",
+    "load",           "loadstart",      "mousedown",    "mouseenter",    "mouseleave",         "mousemove",         "mouseout",         "mouseover",    "mouseup",
+    "paste",          "pointerdown",    "pointerenter", "pointerleave",  "pointermove",        "pointerout",        "pointerover",      "pointerup",    "pointercancel",
+    "reset",          "resize",         "scroll",       "select",        "selectstart",        "selectionchange",   "submit",           "toggle",       "touchcancel",
+    "touchend",       "touchmove",      "touchstart",   "transitionend", "transitionrun",      "transitionstart",   "transitioncancel", "animationend", "animationiteration",
+    "animationstart", "wheel",          "progress",     "slotchange",    "lostpointercapture", "gotpointercapture", "ended",            "pause",        "play",
+    "canplaythrough", "durationchange", "emptied",      "loadeddata",    "loadedmetadata",     "playing",           "ratechange",       "seeked",       "seeking",
+    "stalled",        "suspend",        "timeupdate",   "volumechange",  "waiting",
 };
 const window_handlers = [_][]const u8{ "beforeunload", "hashchange", "message", "messageerror", "offline", "online", "pagehide", "pageshow", "popstate", "storage", "unhandledrejection", "rejectionhandled", "unload", "languagechange" };
 

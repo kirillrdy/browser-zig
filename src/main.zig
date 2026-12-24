@@ -7,6 +7,7 @@ const Canvas = @import("Canvas.zig");
 const Library = @import("font/Library.zig");
 const Engine = @import("web/Engine.zig");
 const css = @import("css/style.zig");
+const Player = @import("media/Player.zig");
 const Painter = @import("paint.zig").Painter;
 
 const usage = "Usage: browser [--screenshot FILE] [url or file]\n";
@@ -52,7 +53,9 @@ pub fn main(init: std.process.Init) !void {
         else => |e| return e,
     };
     defer window.close();
-    try Browser.run(gpa, io, &client, lib, window, url);
+    var path_buffer: [Io.net.UnixAddress.max_len]u8 = undefined;
+    const sound = Player.Sound.find(io, init.environ_map, &path_buffer);
+    try Browser.run(gpa, io, &client, lib, window, if (sound) |*s| s else null, url);
 }
 
 fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, url: []const u8, path: []const u8) !void {
@@ -106,6 +109,10 @@ test {
     _ = @import("css/style.zig");
     _ = @import("css/cascade.zig");
     _ = @import("image/jpeg.zig");
+    _ = @import("media/Track.zig");
+    _ = @import("media/WebM.zig");
+    _ = @import("media/stretch.zig");
+    _ = @import("web/media.zig");
     _ = @import("js/js.zig");
     _ = @import("web/url.zig");
     _ = @import("web/test.zig");

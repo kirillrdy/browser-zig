@@ -217,37 +217,59 @@ fn navigate(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
-fn reload(vm: *Vm, _: *const Call) Error!Value {
-    try b.pageOf(vm).reload();
+fn reload(vm: *Vm, c: *const Call) Error!Value {
+    const page = if (c.args.len > 0) try pageOfHistory(vm, c.arg(0)) else b.pageOf(vm);
+    try page.reload();
     return .undefined;
 }
 
+/// The page that a history object is of, which need not be the one the calling function is of.
+fn pageOfHistory(vm: *Vm, history: Value) Error!*Page {
+    const current = b.pageOf(vm);
+    if (try hasHistory(vm, current, history)) return current;
+    var top = current;
+    while (top.parent) |parent| top = parent;
+    return try findHistory(vm, top, history) orelse vm.throwType("Illegal invocation", .{});
+}
+
+fn findHistory(vm: *Vm, page: *Page, history: Value) Error!?*Page {
+    if (try hasHistory(vm, page, history)) return page;
+    for (page.children.items) |child| if (try findHistory(vm, child, history)) |found| return found;
+    return null;
+}
+
+fn hasHistory(vm: *Vm, page: *Page, history: Value) Error!bool {
+    if (!history.isObject() or !page.prelude.isObject()) return false;
+    const own = try vm.getNamed(page.prelude, "history");
+    return own.isObject() and own.asObject() == history.asObject();
+}
+
 fn historyPush(vm: *Vm, c: *const Call) Error!Value {
-    const page = b.pageOf(vm);
+    const page = try pageOfHistory(vm, c.arg(0));
     var target: []const u8 = page.url;
-    if (!c.arg(1).isNullish()) {
-        const u = (try url_parser.parse(b.scratch(vm), try b.string(vm, c.arg(1)), page.base_url)) orelse return b.throwDom(vm, "SecurityError", "A history state object with this URL cannot be created.", .{});
+    if (!c.arg(2).isNullish()) {
+        const u = (try url_parser.parse(b.scratch(vm), try b.string(vm, c.arg(2)), page.base_url)) orelse return b.throwDom(vm, "SecurityError", "A history state object with this URL cannot be created.", .{});
         target = try u.format(b.scratch(vm));
         const old = (try url_parser.parse(b.scratch(vm), page.url, null)) orelse u;
         if (!std.mem.eql(u8, u.scheme, old.scheme) or !std.mem.eql(u8, u.host, old.host) or !std.mem.eql(u8, u.port, old.port)) {
             return b.throwDom(vm, "SecurityError", "A history state object with URL '{s}' cannot be created in a document with origin '{s}'.", .{ target, try old.origin(b.scratch(vm)) });
         }
     }
-    try page.pushEntry(try page.keep(target), c.arg(0), c.arg(2).truthy());
+    try page.pushEntry(try page.keep(target), c.arg(1), c.arg(3).truthy());
     return .undefined;
 }
 
-fn historyState(vm: *Vm, _: *const Call) Error!Value {
-    const page = b.pageOf(vm);
+fn historyState(vm: *Vm, c: *const Call) Error!Value {
+    const page = try pageOfHistory(vm, c.arg(0));
     return page.entries.items[page.entry].state;
 }
 
-fn historyLength(vm: *Vm, _: *const Call) Error!Value {
-    return .int(@intCast(b.pageOf(vm).entries.items.len));
+fn historyLength(vm: *Vm, c: *const Call) Error!Value {
+    return .int(@intCast((try pageOfHistory(vm, c.arg(0))).entries.items.len));
 }
 
 fn historyGo(vm: *Vm, c: *const Call) Error!Value {
-    try b.pageOf(vm).traverse(try vm.toInt32(c.arg(0)));
+    try (try pageOfHistory(vm, c.arg(0))).traverse(try vm.toInt32(c.arg(1)));
     return .undefined;
 }
 
@@ -449,6 +471,7 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "localStorage", .{ .magic = 0 }, getStorage },
         .{ "sessionStorage", .{ .magic = 1 }, getStorage },
         .{ "submitForm", .{}, formEntries },
+        .{ "media", .{}, @import("media.zig").create },
     });
     return o;
 }

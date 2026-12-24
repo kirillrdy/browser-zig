@@ -155,6 +155,7 @@ pub const State = struct {
     scroll: [2]f32 = .{ 0, 0 },
     frame: ?*anyopaque = null,
     canvas: ?*anyopaque = null,
+    media: ?*anyopaque = null,
     sheet: ?*anyopaque = null,
     adopted: ?*anyopaque = null,
     load: ?*anyopaque = null,

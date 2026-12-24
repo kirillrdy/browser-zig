@@ -9,6 +9,8 @@ const layout = @import("layout.zig");
 const Box = layout.Box;
 const Page = @import("Page.zig");
 const canvas_element = @import("web/canvas.zig");
+const media = @import("web/media.zig");
+const picture = @import("media/picture.zig");
 const dom = @import("dom.zig");
 const elements = @import("web/elements.zig");
 const forms = @import("web/forms.zig");
@@ -25,6 +27,8 @@ pub const Painter = struct {
     y: f32 = 0,
     invert: bool = false,
     scroll: [2]f32 = .{ 0, 0 },
+    /// Grows to the area that videos cover.
+    video_area: ?*Canvas.Rect = null,
 
     pub fn document(p: *Painter, tree: layout.Tree) Allocator.Error!void {
         p.canvas.tiles = .{ .top = Canvas.snap(p.y), .width = @intCast(p.canvas.width) };
@@ -197,6 +201,8 @@ pub const Painter = struct {
             inner.canvas = &target;
             inner.x = margin;
             inner.y = margin;
+            var video_area: Canvas.Rect = .empty;
+            inner.video_area = &video_area;
             try inner.stack(b, 0, 0, how);
             const place: Path.Transform = .{ .a = scale, .d = scale, .e = x * scale + p.x, .f = y * scale + p.y };
             const back: Path.Transform = .{ .a = 1 / scale, .d = 1 / scale, .e = -margin / scale, .f = -margin / scale };
@@ -209,6 +215,10 @@ pub const Painter = struct {
             try corners.moveTo(.{ 0, 0 });
             for ([_]Path.Point{ .{ w, 0 }, .{ w, h }, .{ 0, h } }) |c| try corners.lineTo(c);
             p.canvas.drawTransformed(.{ .width = width, .height = height, .pixels = pixels }, inverse, corners.extent(), s.opacity);
+            // The videos are somewhere in what the layer may cover.
+            if (!video_area.isEmpty()) if (p.video_area) |total| {
+                total.* = total.unite(outer.clip);
+            };
             return;
         }
         const area = outer.clip;
@@ -222,7 +232,12 @@ pub const Painter = struct {
         inner.canvas = &target;
         inner.x -= @floatFromInt(area.left);
         inner.y -= @floatFromInt(area.top);
+        var video_area: Canvas.Rect = .empty;
+        inner.video_area = &video_area;
         try inner.stack(b, x, y, how);
+        if (!video_area.isEmpty()) if (p.video_area) |total| {
+            total.* = total.unite(area);
+        };
         p.canvas.drawLayer(.{ .width = width, .height = height, .pixels = pixels }, .{ @floatFromInt(area.left), @floatFromInt(area.top), @floatFromInt(width), @floatFromInt(height) }, s.opacity);
     }
 
@@ -416,7 +431,7 @@ pub const Painter = struct {
         var x = box_x + left;
         var y = box_y + top;
         if (width <= 0 or height <= 0) return;
-        if (r.content == .image and s.object_fit != .fill) if (r.natural.ratio) |ratio| {
+        if ((r.content == .image or r.content == .video) and s.object_fit != .fill) if (r.natural.ratio) |ratio| {
             const by_width: [2]f32 = .{ width, layout.snap(width / ratio) };
             const by_height: [2]f32 = .{ layout.snap(height * ratio), height };
             const contained = if (by_width[1] <= height) by_width else by_height;
@@ -444,9 +459,14 @@ pub const Painter = struct {
                 const at = p.deviceRect(x, y, width, height);
                 p.canvas.drawLayer(.{ .width = c.width, .height = c.height, .pixels = c.pixels }, .{ @floatFromInt(at.left), @floatFromInt(at.top), @floatFromInt(at.right - at.left), @floatFromInt(at.bottom - at.top) }, 1);
             },
+            .video => |n| if (media.frameOf(n)) |frame| {
+                const at = p.deviceRect(x, y, width, height);
+                if (p.video_area) |total| total.* = total.unite(at.intersect(p.canvas.clip));
+                picture.draw(p.lib.io, p.canvas, frame, at, p.invert);
+            },
             .frame => |n| if (Page.childOf(n)) |page| {
                 const at = p.deviceRect(x, y, width, height);
-                var inner: Painter = .{ .canvas = p.canvas, .lib = p.lib, .scale = p.scale, .x = @as(f32, @floatFromInt(at.left)) - page.scroll[0] * p.scale, .y = @as(f32, @floatFromInt(at.top)) - page.scroll[1] * p.scale, .invert = p.invert, .scroll = page.scroll };
+                var inner: Painter = .{ .canvas = p.canvas, .lib = p.lib, .scale = p.scale, .x = @as(f32, @floatFromInt(at.left)) - page.scroll[0] * p.scale, .y = @as(f32, @floatFromInt(at.top)) - page.scroll[1] * p.scale, .invert = p.invert, .scroll = page.scroll, .video_area = p.video_area };
                 try inner.contents(page.tree);
                 try inner.selection(page);
             },
