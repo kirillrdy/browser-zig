@@ -326,33 +326,6 @@ pub const Document = struct {
     }
 };
 
-/// Writes the tree in the indented format used by html5lib's tests.
-pub fn dump(root: *const Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    var child = root.first_child;
-    while (child) |c| : (child = c.next) try dumpNode(c, w, 0);
-}
-
-fn dumpNode(node: *const Node, w: *std.Io.Writer, depth: usize) std.Io.Writer.Error!void {
-    try w.writeAll("| ");
-    try w.splatByteAll(' ', depth * 2);
-    switch (node.data) {
-        .document => {},
-        .doctype => |name| try w.print("<!DOCTYPE {s}>\n", .{name}),
-        .comment => |text| try w.print("<!-- {s} -->\n", .{text}),
-        .text => |text| try w.print("\"{s}\"\n", .{text.items}),
-        .element => |e| {
-            try w.print("<{s}>\n", .{e.name});
-            for (e.attributes.items) |a| {
-                try w.writeAll("| ");
-                try w.splatByteAll(' ', depth * 2 + 2);
-                try w.print("{s}=\"{s}\"\n", .{ a.name, a.value });
-            }
-        },
-    }
-    var child = node.first_child;
-    while (child) |c| : (child = c.next) try dumpNode(c, w, depth + 1);
-}
-
 test "insert, move and remove keep links consistent" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

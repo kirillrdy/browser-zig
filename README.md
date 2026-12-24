@@ -5,9 +5,9 @@ windowing toolkit, no font or parsing libraries. Needs Linux, a Wayland composit
 
     zig build run -Doptimize=safe -- https://example.com
     zig build test
-    zig build run -- --screenshot page.png --full testdata/features.html
+    zig build run -- --screenshot page.png testdata/features.html
 
-`--help` lists all options.
+`--screenshot` renders the whole page, 1000 pixels wide, to a PNG instead of opening a window.
 
 ## How a page gets on screen
 
