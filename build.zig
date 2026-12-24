@@ -13,6 +13,14 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "browser", .root_module = mod });
     b.installArtifact(exe);
 
+    const pixels = b.addExecutable(.{ .name = "pixels", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/pixels.zig"),
+        .target = target,
+        .optimize = .fast,
+        .imports = &.{.{ .name = "browser", .module = b.createModule(.{ .root_source_file = b.path("src/pixels.zig"), .target = target, .optimize = .fast }) }},
+    }) });
+    b.step("pixels", "Build the screenshot comparison tool").dependOn(&b.addInstallArtifact(pixels, .{}).step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

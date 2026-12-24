@@ -93,11 +93,11 @@ test matches {
     const v: Viewport = .{ .width = 800, .height = 600 };
     const Case = struct { []const u8, bool };
     for ([_]Case{
-        .{ "screen", true },                    .{ "print", false },
-        .{ "print, all", true },                .{ "not print", true },
-        .{ "only screen and (min-width: 50em)", true }, .{ "(min-width:801px)", false },
-        .{ "(width >= 800px)", true },          .{ "(400px < width < 800px)", false },
-        .{ "(prefers-color-scheme: dark)", false }, .{ "not all and (min-width: 1px)", false },
+        .{ "screen", true },                                       .{ "print", false },
+        .{ "print, all", true },                                   .{ "not print", true },
+        .{ "only screen and (min-width: 50em)", true },            .{ "(min-width:801px)", false },
+        .{ "(width >= 800px)", true },                             .{ "(400px < width < 800px)", false },
+        .{ "(prefers-color-scheme: dark)", false },                .{ "not all and (min-width: 1px)", false },
         .{ "(max-width: 1px) or (orientation: landscape)", true }, .{ "", true },
     }) |case| {
         std.testing.expectEqual(case[1], matches(case[0], v)) catch |err| {

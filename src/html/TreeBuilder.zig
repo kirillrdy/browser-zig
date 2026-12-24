@@ -234,9 +234,7 @@ fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Erro
 
         .caption, .colgroup, .col, .tbody, .thead, .tfoot, .tr, .td, .th => return b.tableStartTag(token, tag),
 
-        .address, .article, .aside, .blockquote, .center, .details, .dialog, .dir, .div, .dl,
-        .fieldset, .figcaption, .figure, .footer, .header, .hgroup, .main, .menu, .nav, .ol,
-        .p, .search, .section, .summary, .ul => {
+        .address, .article, .aside, .blockquote, .center, .details, .dialog, .dir, .div, .dl, .fieldset, .figcaption, .figure, .footer, .header, .hgroup, .main, .menu, .nav, .ol, .p, .search, .section, .summary, .ul => {
             b.closeParagraph();
         },
         .h1, .h2, .h3, .h4, .h5, .h6 => {
@@ -333,9 +331,7 @@ fn bodyEndTag(b: *TreeBuilder, name: []const u8) Allocator.Error!void {
             b.popThrough(tag);
             b.clearFormattingToMarker();
         },
-        .address, .article, .aside, .blockquote, .button, .center, .dd, .details, .dialog, .dir,
-        .div, .dl, .dt, .fieldset, .figcaption, .figure, .footer, .form, .header, .hgroup,
-        .listing, .main, .menu, .nav, .ol, .pre, .search, .section, .summary, .ul => {
+        .address, .article, .aside, .blockquote, .button, .center, .dd, .details, .dialog, .dir, .div, .dl, .dt, .fieldset, .figcaption, .figure, .footer, .form, .header, .hgroup, .listing, .main, .menu, .nav, .ol, .pre, .search, .section, .summary, .ul => {
             if (b.inScope(tag, &.{})) b.popThrough(tag);
         },
         else => b.closeOrdinary(name),
@@ -526,8 +522,7 @@ fn isHeading(tag: ?Tag) bool {
 
 fn isSpecial(tag: Tag) bool {
     return switch (tag) {
-        .unknown, .a, .b, .big, .code, .dialog, .em, .font, .i, .nobr, .optgroup, .option,
-        .s, .small, .strike, .strong, .sub, .sup, .svg, .tt, .u => false,
+        .unknown, .a, .b, .big, .code, .dialog, .em, .font, .i, .nobr, .optgroup, .option, .s, .small, .strike, .strong, .sub, .sup, .svg, .tt, .u => false,
         else => true,
     };
 }
@@ -738,10 +733,10 @@ test "random tag soup keeps the tree sound" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const parts = [_][]const u8{
-        "<b>", "</b>", "<p>", "</p>", "<table>", "</table>", "<tr>", "<td>", "</td>", "<a>", "</a>", "<div>", "</div>",
-        "<i>", "</i>", "<li>", "<ul>", "</ul>", "x", " ", "<title>", "</title>", "<head>", "</head>", "<body>", "<html>",
-        "<caption>", "<col>", "<object>", "</object>", "<style>", "</style>", "<button>", "<!--c-->", "<h1>", "</h2>",
-        "<select>", "<option>", "<template>", "</template>", "<form>", "</form>", "<svg>", "<path/>", "<nobr>", "<br>", "</tr>",
+        "<b>",         "</b>",   "<p>",      "</p>",      "<table>", "</table>", "<tr>",     "<td>",     "</td>",    "<a>",    "</a>",     "<div>",    "</div>",
+        "<i>",         "</i>",   "<li>",     "<ul>",      "</ul>",   "x",        " ",        "<title>",  "</title>", "<head>", "</head>",  "<body>",   "<html>",
+        "<caption>",   "<col>",  "<object>", "</object>", "<style>", "</style>", "<button>", "<!--c-->", "<h1>",     "</h2>",  "<select>", "<option>", "<template>",
+        "</template>", "<form>", "</form>",  "<svg>",     "<path/>", "<nobr>",   "<br>",     "</tr>",
     };
     var prng: std.Random.DefaultPrng = .init(7);
     for (0..3000) |_| {

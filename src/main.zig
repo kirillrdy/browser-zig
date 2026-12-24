@@ -7,6 +7,7 @@ const wayland = @import("wayland.zig");
 const Canvas = @import("Canvas.zig");
 const Library = @import("font/Library.zig");
 const Page = @import("Page.zig");
+const css = @import("css/style.zig");
 const Painter = @import("paint.zig").Painter;
 
 const usage =
@@ -17,6 +18,7 @@ const usage =
     \\  --scale N          Device pixels per CSS pixel for screenshots (default 1)
     \\  --full             Make the screenshot as tall as the page
     \\  --dump-dom         Print the parsed document tree
+    \\  --dump-layout      Print the position and size of every box
     \\  --timings          Report how long each stage of a screenshot took
     \\  --help             Show this text
     \\
@@ -30,7 +32,12 @@ const Options = struct {
     scale: f32 = 1,
     full: bool = false,
     dump_dom: bool = false,
+    dump_layout: bool = false,
     timings: bool = false,
+
+    fn viewport(o: Options) css.Viewport {
+        return .{ .width = @floatFromInt(o.width), .height = @floatFromInt(o.height) };
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -52,6 +59,8 @@ pub fn main(init: std.process.Init) !void {
             options.full = true;
         } else if (eql(u8, arg, "--dump-dom")) {
             options.dump_dom = true;
+        } else if (eql(u8, arg, "--dump-layout")) {
+            options.dump_layout = true;
         } else if (eql(u8, arg, "--timings")) {
             options.timings = true;
         } else if (std.mem.startsWith(u8, arg, "--")) {
@@ -81,7 +90,7 @@ pub fn main(init: std.process.Init) !void {
     try client.initDefaultProxies(arena, init.environ_map);
 
     if (options.dump_dom) {
-        const page = try Page.load(init.gpa, &client, options.url);
+        const page = try Page.load(init.gpa, &client, options.url, options.viewport());
         defer page.deinit();
         try dom.dump(page.document.root, &stdout.interface);
         return stdout.interface.flush();
@@ -89,6 +98,13 @@ pub fn main(init: std.process.Init) !void {
     const start = Io.Clock.awake.now(io);
     const lib = try Library.init(init.gpa, io, init.environ_map);
     defer lib.deinit();
+    if (options.dump_layout) {
+        const page = try Page.load(init.gpa, &client, options.url, options.viewport());
+        defer page.deinit();
+        try page.relayout(lib, options.viewport());
+        try page.tree.dump(&stdout.interface);
+        return stdout.interface.flush();
+    }
     if (options.screenshot) |path| {
         try screenshot(init, &client, lib, options, path, start);
         return;
@@ -105,10 +121,10 @@ fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, o
     const io = init.io;
     const clock: Io.Clock = .awake;
     const fonts_done = clock.now(io);
-    const page = try Page.load(init.gpa, client, options.url);
+    const page = try Page.load(init.gpa, client, options.url, options.viewport());
     defer page.deinit();
     const load_done = clock.now(io);
-    try page.relayout(lib, .{ .width = @floatFromInt(options.width), .height = @floatFromInt(options.height) });
+    try page.relayout(lib, options.viewport());
     const layout_done = clock.now(io);
 
     const css_height: f32 = if (options.full) @max(@as(f32, @floatFromInt(options.height)), page.tree.height) else @floatFromInt(options.height);
@@ -147,8 +163,16 @@ test {
     _ = @import("css/values.zig");
     _ = @import("css/media.zig");
     _ = @import("css/style.zig");
-    _ = @import("font/Rasterizer.zig");
+    _ = @import("Rasterizer.zig");
+    _ = @import("EdgeClipper.zig");
+    _ = @import("Stroker.zig");
+    _ = @import("image/svg.zig");
     _ = @import("font/TrueType.zig");
+    _ = @import("font/AutoHinter.zig");
+    _ = @import("font/Cff2.zig");
+    _ = @import("font/emoji.zig");
+    _ = @import("Path.zig");
+    _ = @import("image/png.zig");
     _ = @import("font/Library.zig");
     _ = @import("Canvas.zig");
     _ = @import("layout.zig");

@@ -5,13 +5,20 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Rasterizer = @import("Rasterizer.zig");
+const Outline = @import("Outline.zig");
+const Cff2 = @import("Cff2.zig");
+const EmbeddedBitmaps = @import("EmbeddedBitmaps.zig");
 
 const TrueType = @This();
 
+/// The whole file, and where in it this font's table directory starts.
 data: []const u8,
+directory: Table,
 glyf: Table,
 loca: Table,
+/// Cubic outlines, which replace `glyf`.
+cff2: ?Cff2,
+bitmaps: ?EmbeddedBitmaps,
 hmtx: Table,
 kern: Table,
 /// The chosen cmap subtable, starting at its format field.
@@ -29,7 +36,7 @@ x_height: f32,
 pub const Table = struct {
     bytes: []const u8 = "",
 
-    fn u8At(t: Table, at: usize) u8 {
+    pub fn u8At(t: Table, at: usize) u8 {
         return if (at < t.bytes.len) t.bytes[at] else 0;
     }
     pub fn u16At(t: Table, at: usize) u16 {
@@ -50,25 +57,40 @@ pub const Table = struct {
 
 pub const Error = error{UnsupportedFont};
 
-pub fn init(data: []const u8) Error!TrueType {
-    const file: Table = .{ .bytes = data };
-    switch (file.u32At(0)) {
-        0x00010000, 0x74727565 => {}, // 1.0 or "true"
+pub const Options = struct {
+    /// Which font of a collection to use.
+    member: u32 = 0,
+    /// Weight for variable fonts. Only fonts with `CFF2` outlines vary.
+    weight: f32 = 400,
+};
+
+pub fn init(data: []const u8, options: Options) Error!TrueType {
+    const whole: Table = .{ .bytes = data };
+    const directory = whole.from(directoryOffset(whole, options.member));
+    switch (directory.u32At(0)) {
+        0x00010000, 0x74727565, 0x4F54544F => {}, // 1.0, "true" or "OTTO"
         else => return error.UnsupportedFont,
     }
-    const head = findTable(file, "head") orelse return error.UnsupportedFont;
-    const hhea = findTable(file, "hhea") orelse return error.UnsupportedFont;
-    const maxp = findTable(file, "maxp") orelse return error.UnsupportedFont;
-    const os2 = findTable(file, "OS/2") orelse Table{};
+    const file: Tables = .{ .file = whole, .directory = directory };
+    const head = file.find("head") orelse return error.UnsupportedFont;
+    const hhea = file.find("hhea") orelse return error.UnsupportedFont;
+    const maxp = file.find("maxp") orelse return error.UnsupportedFont;
+    const os2 = file.find("OS/2") orelse Table{};
+    const cff2: ?Cff2 = if (file.find("CFF2")) |t| .init(t, axisCoordinates(file, options.weight)) else null;
+    const locations = file.find("CBLC");
+    if (cff2 == null and locations == null and (file.find("glyf") == null or file.find("loca") == null)) return error.UnsupportedFont;
     const upem = head.u16At(18);
     if (upem == 0) return error.UnsupportedFont;
     return .{
         .data = data,
-        .glyf = findTable(file, "glyf") orelse return error.UnsupportedFont,
-        .loca = findTable(file, "loca") orelse return error.UnsupportedFont,
-        .hmtx = findTable(file, "hmtx") orelse return error.UnsupportedFont,
-        .kern = findTable(file, "kern") orelse .{},
-        .cmap = chooseCmap(findTable(file, "cmap") orelse return error.UnsupportedFont) orelse return error.UnsupportedFont,
+        .directory = directory,
+        .glyf = file.find("glyf") orelse .{},
+        .loca = file.find("loca") orelse .{},
+        .cff2 = cff2,
+        .bitmaps = if (locations) |t| .{ .locations = t, .data = file.find("CBDT") orelse .{} } else null,
+        .hmtx = file.find("hmtx") orelse return error.UnsupportedFont,
+        .kern = file.find("kern") orelse .{},
+        .cmap = chooseCmap(file.find("cmap") orelse return error.UnsupportedFont) orelse return error.UnsupportedFont,
         .long_loca = head.u16At(50) != 0,
         .glyph_count = maxp.u16At(4),
         .h_metric_count = @max(1, hhea.u16At(34)),
@@ -80,16 +102,68 @@ pub fn init(data: []const u8) Error!TrueType {
     };
 }
 
-pub fn findTable(file: Table, tag: *const [4]u8) ?Table {
-    const count = file.u16At(4);
-    for (0..count) |i| {
-        const record = file.from(12 + i * 16);
-        if (record.bytes.len < 16) return null;
-        if (!std.mem.eql(u8, record.bytes[0..4], tag)) continue;
-        const rest = file.from(record.u32At(8));
-        return .{ .bytes = rest.bytes[0..@min(record.u32At(12), rest.bytes.len)] };
+/// Where the table directory of a font starts, which is 0 outside collections.
+pub fn directoryOffset(file: Table, member: u32) usize {
+    if (file.u32At(0) != 0x74746366) return 0; // "ttcf"
+    return file.u32At(12 + @as(usize, member) * 4);
+}
+
+pub const Tables = struct {
+    file: Table,
+    directory: Table,
+
+    pub fn find(t: Tables, tag: *const [4]u8) ?Table {
+        for (0..t.directory.u16At(4)) |i| {
+            const record = t.directory.from(12 + i * 16);
+            if (record.bytes.len < 16) return null;
+            if (!std.mem.eql(u8, record.bytes[0..4], tag)) continue;
+            const rest = t.file.from(record.u32At(8));
+            return .{ .bytes = rest.bytes[0..@min(record.u32At(12), rest.bytes.len)] };
+        }
+        return null;
     }
-    return null;
+};
+
+pub fn findTable(f: *const TrueType, tag: *const [4]u8) ?Table {
+    return (Tables{ .file = .{ .bytes = f.data }, .directory = f.directory }).find(tag);
+}
+
+/// Position on each variation axis for a weight, with other axes at their
+/// defaults.
+fn axisCoordinates(file: Tables, weight: f32) [Cff2.max_axes]f32 {
+    var out: [Cff2.max_axes]f32 = @splat(0);
+    const fvar = file.find("fvar") orelse return out;
+    var mapping = (file.find("avar") orelse Table{}).from(8);
+    for (0..@min(fvar.u16At(8), out.len)) |i| {
+        const axis = fvar.from(@as(usize, fvar.u16At(4)) + i * fvar.u16At(10));
+        const pairs = mapping.u16At(0);
+        defer mapping = mapping.from(2 + @as(usize, pairs) * 4);
+        if (axis.u32At(0) != 0x77676874) continue; // "wght"
+        const least = fixed(axis, 4);
+        const default = fixed(axis, 8);
+        const most = fixed(axis, 12);
+        var v: f32 = if (weight < default and least < default)
+            (@max(weight, least) - default) / (default - least)
+        else if (weight > default and most > default)
+            (@min(weight, most) - default) / (most - default)
+        else
+            0;
+        for (1..@max(1, pairs)) |k| {
+            const from = f2dot14(mapping, 2 + (k - 1) * 4);
+            const to = f2dot14(mapping, 2 + k * 4);
+            if (v < from or v > to or to <= from) continue;
+            const a = f2dot14(mapping, 4 + (k - 1) * 4);
+            v = a + (f2dot14(mapping, 4 + k * 4) - a) * (v - from) / (to - from);
+            break;
+        }
+        // Stored with 14 fractional bits.
+        out[i] = @round(v * 16384) / 16384;
+    }
+    return out;
+}
+
+fn fixed(t: Table, at: usize) f32 {
+    return @as(f32, @floatFromInt(@as(i32, @bitCast(t.u32At(at))))) / 65536;
 }
 
 fn chooseCmap(cmap: Table) ?Table {
@@ -154,6 +228,10 @@ pub fn advance(f: *const TrueType, glyph: u16) f32 {
     return @floatFromInt(f.hmtx.u16At(@as(usize, i) * 4));
 }
 
+pub fn bitmap(f: *const TrueType, glyph: u16) ?EmbeddedBitmaps.Glyph {
+    return if (f.bitmaps) |b| b.find(glyph) else null;
+}
+
 /// Kerning adjustment in font units, from the legacy `kern` table.
 pub fn kerning(f: *const TrueType, left: u16, right: u16) f32 {
     const t = f.kern;
@@ -199,11 +277,31 @@ const Transform = struct {
     }
 };
 
-/// Adds the glyph's outline, scaled to pixels with y pointing down.
-pub fn outline(f: *const TrueType, gpa: Allocator, glyph: u16, scale: f32, dx: f32, out: *Rasterizer) Allocator.Error!void {
-    var budget: usize = 64; // Bounds total components, not only recursion depth.
-    try f.addGlyph(gpa, glyph, .{ .a = scale, .d = -scale, .x = dx }, out, &budget);
+/// Loads a glyph's outline in font units, with its left bearing applied.
+pub fn load(f: *const TrueType, arena: Allocator, glyph: u16) Allocator.Error!Outline {
+    var builder: Builder = .{ .arena = arena };
+    try f.addGlyph(&builder, glyph, .{}, 64);
+    const t = f.glyphData(glyph);
+    const shift = @as(i32, f.leftBearing(glyph)) - t.i16At(2);
+    if (t.bytes.len > 0 and shift != 0) for (builder.points.items) |*p| {
+        p.x += shift;
+    };
+    return .{ .points = builder.points.items, .ends = builder.ends.items };
 }
+
+fn leftBearing(f: *const TrueType, glyph: u16) i16 {
+    const metrics = f.h_metric_count;
+    if (glyph < metrics) return f.hmtx.i16At(@as(usize, glyph) * 4 + 2);
+    return f.hmtx.i16At(metrics * 4 + (@as(usize, glyph) - metrics) * 2);
+}
+
+const Builder = struct {
+    arena: Allocator,
+    points: std.ArrayList(Outline.Point) = .empty,
+    ends: std.ArrayList(u32) = .empty,
+    /// Bounds the total number of components, not only their nesting.
+    budget: usize = 64,
+};
 
 fn glyphData(f: *const TrueType, glyph: u16) Table {
     const i: usize = glyph;
@@ -216,17 +314,17 @@ fn glyphData(f: *const TrueType, glyph: u16) Table {
     return .{ .bytes = f.glyf.bytes[start..end] };
 }
 
-fn addGlyph(f: *const TrueType, gpa: Allocator, glyph: u16, transform: Transform, out: *Rasterizer, budget: *usize) Allocator.Error!void {
-    if (budget.* == 0) return;
-    budget.* -= 1;
+fn addGlyph(f: *const TrueType, out: *Builder, glyph: u16, transform: Transform, depth: usize) Allocator.Error!void {
+    if (out.budget == 0 or depth == 0) return;
+    out.budget -= 1;
     const t = f.glyphData(glyph);
     if (t.bytes.len < 10) return;
     const contours = t.i16At(0);
-    if (contours < 0) return f.addCompound(gpa, t, transform, out, budget);
-    try addSimple(gpa, t, @intCast(contours), transform, out);
+    if (contours < 0) return f.addCompound(out, t, transform, depth);
+    try addSimple(out, t, @intCast(contours), transform);
 }
 
-fn addCompound(f: *const TrueType, gpa: Allocator, t: Table, transform: Transform, out: *Rasterizer, budget: *usize) Allocator.Error!void {
+fn addCompound(f: *const TrueType, out: *Builder, t: Table, transform: Transform, depth: usize) Allocator.Error!void {
     var at: usize = 10;
     while (at < t.bytes.len) {
         const flags = t.u16At(at);
@@ -261,7 +359,7 @@ fn addCompound(f: *const TrueType, gpa: Allocator, t: Table, transform: Transfor
             inner.d = f2dot14(t, at + 6);
             at += 8;
         }
-        try f.addGlyph(gpa, component, transform.compose(inner), out, budget);
+        try f.addGlyph(out, component, transform.compose(inner), depth - 1);
         if (flags & 0x20 == 0) return;
     }
 }
@@ -270,19 +368,16 @@ fn f2dot14(t: Table, at: usize) f32 {
     return @as(f32, @floatFromInt(t.i16At(at))) / 16384;
 }
 
-const Point = struct { x: f32, y: f32, on: bool };
-
-fn addSimple(gpa: Allocator, t: Table, contours: usize, transform: Transform, out: *Rasterizer) Allocator.Error!void {
+fn addSimple(out: *Builder, t: Table, contours: usize, transform: Transform) Allocator.Error!void {
     if (contours == 0) return;
     const count = @as(usize, t.u16At(10 + (contours - 1) * 2)) + 1;
     var at = 10 + contours * 2;
     at += 2 + @as(usize, t.u16At(at)); // Skip hinting instructions.
     if (at >= t.bytes.len) return;
 
-    const points = try gpa.alloc(Point, count);
-    defer gpa.free(points);
-    const flags = try gpa.alloc(u8, count);
-    defer gpa.free(flags);
+    const base: u32 = @intCast(out.points.items.len);
+    const points = try out.points.addManyAsSlice(out.arena, count);
+    const flags = try out.arena.alloc(u8, count);
     var i: usize = 0;
     while (i < count) {
         const flag = t.u8At(at);
@@ -299,23 +394,28 @@ fn addSimple(gpa: Allocator, t: Table, contours: usize, transform: Transform, ou
     var x: i32 = 0;
     for (points, flags) |*p, flag| {
         x += readDelta(t, &at, flag & 0x2 != 0, flag & 0x10 != 0);
-        p.x = @floatFromInt(x);
+        p.x = x;
         p.on = flag & 1 != 0;
     }
     var y: i32 = 0;
     for (points, flags) |*p, flag| {
         y += readDelta(t, &at, flag & 0x4 != 0, flag & 0x20 != 0);
-        p.y = @floatFromInt(y);
+        p.y = y;
     }
-    for (points) |*p| p.x, p.y = transform.apply(p.x, p.y);
+    if (!std.meta.eql(transform, Transform{})) for (points) |*p| {
+        const x_out, const y_out = transform.apply(@floatFromInt(p.x), @floatFromInt(p.y));
+        p.x = @round(std.math.clamp(x_out, -1e6, 1e6));
+        p.y = @round(std.math.clamp(y_out, -1e6, 1e6));
+    };
 
-    var start: usize = 0;
+    var start: u32 = 0;
     for (0..contours) |c| {
-        const end = @min(@as(usize, t.u16At(10 + c * 2)) + 1, count);
+        const end: u32 = @intCast(@min(@as(usize, t.u16At(10 + c * 2)) + 1, count));
         if (end <= start) continue;
-        try addContour(gpa, points[start..end], out);
+        try out.ends.append(out.arena, base + end);
         start = end;
     }
+    out.points.shrinkRetainingCapacity(base + start);
 }
 
 fn readDelta(t: Table, at: *usize, short: bool, same_or_positive: bool) i32 {
@@ -327,34 +427,4 @@ fn readDelta(t: Table, at: *usize, short: bool, same_or_positive: bool) i32 {
     if (same_or_positive) return 0;
     at.* += 2;
     return t.i16At(at.* - 2);
-}
-
-/// Consecutive off-curve points imply an on-curve point halfway between them.
-fn addContour(gpa: Allocator, points: []const Point, out: *Rasterizer) Allocator.Error!void {
-    const n = points.len;
-    const last = points[n - 1];
-    const start: [2]f32 = if (points[0].on)
-        .{ points[0].x, points[0].y }
-    else if (last.on)
-        .{ last.x, last.y }
-    else
-        .{ (points[0].x + last.x) / 2, (points[0].y + last.y) / 2 };
-    var from = start;
-    var control: ?[2]f32 = null;
-    for (points) |p| {
-        const to: [2]f32 = .{ p.x, p.y };
-        if (p.on) {
-            if (control) |c| try out.quad(gpa, from, c, to) else try out.line(gpa, from, to);
-            from = to;
-            control = null;
-        } else {
-            if (control) |c| {
-                const mid: [2]f32 = .{ (c[0] + p.x) / 2, (c[1] + p.y) / 2 };
-                try out.quad(gpa, from, c, mid);
-                from = mid;
-            }
-            control = to;
-        }
-    }
-    if (control) |c| try out.quad(gpa, from, c, start) else try out.line(gpa, from, start);
 }

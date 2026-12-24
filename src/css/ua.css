@@ -1,7 +1,7 @@
 /* Default styles, after the "Rendering" section of the HTML standard. */
 
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style,
-template, title, audio, video, canvas, svg, iframe, object, embed, dialog:not([open]),
+template, title, source, track, audio, video, canvas, iframe, object, embed, dialog:not([open]),
 input[type=hidden i], [hidden] { display: none }
 
 address, article, aside, blockquote, body, center, dd, details, dialog, dir, div, dl, dt, fieldset,

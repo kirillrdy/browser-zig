@@ -10,7 +10,11 @@ pub const Selector = struct {
     /// Rightmost (subject) compound first.
     compounds: []const Compound,
     specificity: Specificity,
+    pseudo_element: PseudoElement = .none,
 };
+
+/// `.other` covers those that are never generated.
+pub const PseudoElement = enum { none, before, after, other };
 
 /// Ids, then classes/attributes/pseudo-classes, then types.
 pub const Specificity = packed struct(u32) {
@@ -46,7 +50,8 @@ pub const Simple = union(enum) {
     enabled,
     not: []const Selector,
     is: []const Selector,
-    /// States that never hold in a static page (`:hover`), and pseudo-elements.
+    lang: []const u8,
+    /// States that never hold in a static page, such as `:hover`.
     never,
 };
 
@@ -91,6 +96,7 @@ const Parser = struct {
     pos: usize = 0,
     depth: usize,
     specificity: Specificity = .{},
+    pseudo_element: PseudoElement = .none,
 
     fn peek(p: *Parser) u8 {
         return if (p.pos < p.text.len) p.text[p.pos] else 0;
@@ -100,6 +106,7 @@ const Parser = struct {
         var compounds: std.ArrayList(Compound) = .empty;
         var combinator: Combinator = .descendant;
         while (true) {
+            if (p.pseudo_element != .none) return error.Invalid; // Only allowed at the end.
             const parts = try p.compound();
             // Stored on this compound: how it relates to the one before it.
             try compounds.append(p.arena, .{ .parts = parts, .combinator = combinator });
@@ -120,7 +127,7 @@ const Parser = struct {
             p.skipWhitespace();
         }
         std.mem.reverse(Compound, compounds.items);
-        return .{ .compounds = compounds.items, .specificity = p.specificity };
+        return .{ .compounds = compounds.items, .specificity = p.specificity, .pseudo_element = p.pseudo_element };
     }
 
     fn skipWhitespace(p: *Parser) void {
@@ -239,16 +246,42 @@ const Parser = struct {
             p.pos = end + 1;
         }
         if (is_element) {
-            p.specificity.types +|= 1;
-            return .never;
+            return p.pseudoElement(std.meta.stringToEnum(PseudoElement, name) orelse .other);
         }
 
         const Kind = enum {
-            root, empty, link, @"any-link", checked, disabled, enabled, @"first-child", @"last-child",
-            @"only-child", @"first-of-type", @"last-of-type", @"nth-child", @"nth-last-child",
-            @"nth-of-type", @"nth-last-of-type", not, is, where, matches,
-            hover, active, focus, @"focus-visible", @"focus-within", visited, target,
-            before, after, @"first-line", @"first-letter",
+            root,
+            empty,
+            link,
+            @"any-link",
+            checked,
+            disabled,
+            enabled,
+            @"first-child",
+            @"last-child",
+            @"only-child",
+            @"first-of-type",
+            @"last-of-type",
+            @"nth-child",
+            @"nth-last-child",
+            @"nth-of-type",
+            @"nth-last-of-type",
+            not,
+            is,
+            where,
+            matches,
+            hover,
+            active,
+            focus,
+            @"focus-visible",
+            @"focus-within",
+            visited,
+            target,
+            before,
+            after,
+            @"first-line",
+            @"first-letter",
+            lang,
         };
         const kind = std.meta.stringToEnum(Kind, name) orelse return error.Invalid;
         switch (kind) {
@@ -263,10 +296,15 @@ const Parser = struct {
                 }
                 return if (kind == .not) .{ .not = list } else .{ .is = list };
             },
+            // These four may be written with a single colon.
+            .before => return p.pseudoElement(.before),
+            .after => return p.pseudoElement(.after),
+            .@"first-line", .@"first-letter" => return p.pseudoElement(.other),
             else => p.specificity.classes +|= 1,
         }
         return switch (kind) {
             .root => .root,
+            .lang => .{ .lang = argument orelse return error.Invalid },
             .empty => .empty,
             .link, .@"any-link" => .link,
             .checked => .checked,
@@ -285,6 +323,12 @@ const Parser = struct {
             },
             else => .never,
         };
+    }
+
+    fn pseudoElement(p: *Parser, which: PseudoElement) Simple {
+        p.specificity.types +|= 1;
+        p.pseudo_element = which;
+        return .universal;
     }
 };
 
@@ -356,7 +400,20 @@ fn matchSimple(simple: *const Simple, node: *const Node) bool {
         .not => |list| !matchesAny(list, node),
         .is => |list| matchesAny(list, node),
         .nth => |nth| matchNth(nth, node),
+        .lang => |lang| matchLang(lang, node),
     };
+}
+
+fn matchLang(languages: []const u8, node: *const Node) bool {
+    var it: ?*const Node = node;
+    const value = while (it) |n| : (it = n.parent) {
+        if (n.attr("lang")) |l| break l;
+    } else return false;
+    var list = std.mem.tokenizeAny(u8, languages, " ,\"'");
+    while (list.next()) |l| {
+        if (std.ascii.startsWithIgnoreCase(value, l) and (value.len == l.len or value[l.len] == '-')) return true;
+    }
+    return false;
 }
 
 fn matchesAny(list: []const Selector, node: *const Node) bool {
@@ -412,13 +469,14 @@ test "matching" {
     const p3 = link.parent.?;
     const Case = struct { []const u8, *const Node, bool };
     for ([_]Case{
-        .{ "a", link, true },              .{ "#top a", link, true },           .{ "div > a", link, false },
-        .{ "div.a.b > P > a:link", link, true }, .{ "p + p a", link, true },    .{ "p:first-child ~ p", p3, true },
-        .{ "p:first-child + p", p3, false }, .{ ":nth-child(2n+1)", p3, true }, .{ ":nth-child(even)", p3, false },
-        .{ "p:last-child", p3, true },     .{ ":not(.x, div)", p3, true },      .{ ":is(p, a)", p3, true },
-        .{ "a[href$=pdf i]", link, true }, .{ "a[href$=pdf]", link, false },  .{ "a[href$='pdf' i]", link, true }, .{ "[lang|=en] + p", p3, true },
-        .{ "a:hover", link, false },       .{ "a::before", link, false },       .{ "html:root a", link, true },
-        .{ "p:nth-child(-n+2)", p3, false }, .{ "p:nth-last-of-type(1)", p3, true },
+        .{ "a", link, true },                    .{ "#top a", link, true },                                .{ "div > a", link, false },
+        .{ "div.a.b > P > a:link", link, true }, .{ "p + p a", link, true },                               .{ "p:first-child ~ p", p3, true },
+        .{ "p:first-child + p", p3, false },     .{ ":nth-child(2n+1)", p3, true },                        .{ ":nth-child(even)", p3, false },
+        .{ "p:last-child", p3, true },           .{ ":not(.x, div)", p3, true },                           .{ ":is(p, a)", p3, true },
+        .{ "a[href$=pdf i]", link, true },       .{ "a[href$=pdf]", link, false },                         .{ "a[href$='pdf' i]", link, true },
+        .{ "[lang|=en] + p", p3, true },         .{ "a:hover", link, false },                              .{ "a::before", link, true },
+        .{ "a:lang(en)", link, false },          .{ "p:nth-child(2):lang(en)", p3.prevElement().?, true }, .{ "html:root a", link, true },
+        .{ "p:nth-child(-n+2)", p3, false },     .{ "p:nth-last-of-type(1)", p3, true },
     }) |case| {
         const list = (try parseList(arena, case[0])) orelse return error.TestUnexpectedResult;
         std.testing.expectEqual(case[2], matches(&list[0], case[1])) catch |err| {

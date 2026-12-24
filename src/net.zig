@@ -183,11 +183,11 @@ test resolve {
     defer arena.deinit();
     const Case = struct { []const u8, []const u8 };
     for ([_]Case{
-        .{ "b.html", "https://e.com/x/b.html" },     .{ "../up?q=1#f", "https://e.com/up?q=1#f" },
-        .{ "/r", "https://e.com/r" },                .{ "//o.org/z", "https://o.org/z" },
-        .{ "?n", "https://e.com/x/y.html?n" },       .{ "http://a.b/", "http://a.b/" },
-        .{ " a b\n", "https://e.com/x/a%20b" },      .{ "#top", "https://e.com/x/y.html?k#top" },
-        .{ "mailto:a@b.c", "mailto:a@b.c" },         .{ "caf\u{e9}", "https://e.com/x/caf%C3%A9" },
+        .{ "b.html", "https://e.com/x/b.html" }, .{ "../up?q=1#f", "https://e.com/up?q=1#f" },
+        .{ "/r", "https://e.com/r" },            .{ "//o.org/z", "https://o.org/z" },
+        .{ "?n", "https://e.com/x/y.html?n" },   .{ "http://a.b/", "http://a.b/" },
+        .{ " a b\n", "https://e.com/x/a%20b" },  .{ "#top", "https://e.com/x/y.html?k#top" },
+        .{ "mailto:a@b.c", "mailto:a@b.c" },     .{ "caf\u{e9}", "https://e.com/x/caf%C3%A9" },
     }) |case| {
         try std.testing.expectEqualStrings(case[1], try resolve(arena.allocator(), "https://e.com/x/y.html?k", case[0]));
     }

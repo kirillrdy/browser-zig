@@ -9,6 +9,7 @@ const Canvas = @import("Canvas.zig");
 const Color = @import("css/color.zig").Color;
 const Library = @import("font/Library.zig");
 const Page = @import("Page.zig");
+const css = @import("css/style.zig");
 const Painter = @import("paint.zig").Painter;
 const keys = @import("keys.zig");
 const net = @import("net.zig");
@@ -62,6 +63,7 @@ const Navigation = union(enum) {
 const Loading = struct {
     url: []const u8,
     navigation: Navigation,
+    viewport: css.Viewport,
     future: Io.Future(error{ OutOfMemory, Canceled }!*Page),
     done: std.atomic.Value(bool) = .init(false),
 };
@@ -175,7 +177,7 @@ fn navigate(b: *Browser, url: []const u8, navigation: Navigation) !void {
     b.stopLoading();
     const l = try b.gpa.create(Loading);
     errdefer b.gpa.destroy(l);
-    l.* = .{ .url = try b.gpa.dupe(u8, url), .navigation = navigation, .future = undefined };
+    l.* = .{ .url = try b.gpa.dupe(u8, url), .navigation = navigation, .viewport = b.viewport(), .future = undefined };
     errdefer b.gpa.free(l.url);
     l.future = try b.io.concurrent(loadTask, .{ b.gpa, b.client, l, b.wake });
     b.loading = l;
@@ -188,7 +190,7 @@ fn loadTask(gpa: Allocator, client: *std.http.Client, l: *Loading, wake: posix.f
         l.done.store(true, .release);
         _ = linux.write(wake, std.mem.asBytes(&@as(u64, 1)), 8);
     }
-    return Page.load(gpa, client, l.url);
+    return Page.load(gpa, client, l.url, l.viewport);
 }
 
 fn stopLoading(b: *Browser) void {
@@ -281,11 +283,16 @@ fn relayout(b: *Browser) !void {
     b.needs_layout = false;
     b.needs_paint = true;
     const page = b.page orelse return;
-    try page.relayout(b.lib, .{
+    try page.relayout(b.lib, b.viewport());
+    b.clampScroll();
+}
+
+/// Size of the content area in CSS pixels.
+fn viewport(b: *Browser) css.Viewport {
+    return .{
         .width = @max(1, (@as(f32, @floatFromInt(b.window.width)) - scrollbar_width) / b.zoom),
         .height = b.viewHeight(),
-    });
-    b.clampScroll();
+    };
 }
 
 /// Height of the content area in CSS pixels.
