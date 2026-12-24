@@ -31,20 +31,21 @@ pub const State = struct {
     const stack_size = 1 << 20;
     const max_depth = 1 << 16;
 
-    /// The pages are only backed by memory once they are used.
+    /// Allocated on first use, since most pages run no WebAssembly.
     pub fn prepare(s: *State) Allocator.Error!void {
         if (s.stack.len > 0) return;
-        const frames = try std.heap.page_allocator.alloc(Frame, max_depth);
-        errdefer std.heap.page_allocator.free(frames);
-        s.stack = try std.heap.page_allocator.alloc(u64, stack_size);
+        const gpa = s.types.gpa;
+        const frames = try gpa.alloc(Frame, max_depth);
+        errdefer gpa.free(frames);
+        s.stack = try gpa.alloc(u64, stack_size);
         s.frames = frames;
     }
 
     pub fn deinit(s: *State) void {
+        const gpa = s.types.gpa;
+        gpa.free(s.stack);
+        gpa.free(s.frames);
         s.types.deinit();
-        if (s.stack.len == 0) return;
-        std.heap.page_allocator.free(s.stack);
-        std.heap.page_allocator.free(s.frames);
     }
 
     /// The stack does not say which slots hold references.
