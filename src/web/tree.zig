@@ -152,7 +152,7 @@ fn upgrade(page: *Page, node: *Node) Error!void {
 
 pub fn createElement(page: *Page, doc: *dom.Document, name: []const u8) Error!*Node {
     const vm = page.engine.vm;
-    if (page.definitions.count() > 0 and std.mem.findScalar(u8, name, '-') != null) if (page.definitions.get(name)) |d| {
+    if (doc.has_view and page.definitions.count() > 0 and std.mem.findScalar(u8, name, '-') != null) if (page.definitions.get(name)) |d| {
         const v = vm.construct(d.constructor, &.{}, d.constructor) catch |err| {
             if (err != error.JsException) return err;
             try page.engine.report(vm.exception);
@@ -255,7 +255,7 @@ pub fn upgradeTree(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn queueUpgrades(page: *Page, root: *Node) Allocator.Error!void {
-    if (page.definitions.count() == 0) return;
+    if (page.definitions.count() == 0 or !root.document.has_view) return;
     var it: ?*Node = root;
     while (it) |n| : (it = n.following(root)) {
         if (n.element()) |e| if (std.mem.findScalar(u8, e.name, '-') != null and page.definitions.contains(e.name) and (n.state == null or n.state.?.custom_state == .none)) {
@@ -302,6 +302,17 @@ pub fn insert(vm: *Vm, parent: *Node, child: *Node, before: ?*Node) Error!void {
     try leave(page);
 }
 
+/// Inserts what the parser made of some markup, whose custom elements run even outside the document.
+pub fn insertParsed(vm: *Vm, parent: *Node, fragment: *Node, before: ?*Node) Error!void {
+    const page = enter(parent);
+    {
+        errdefer page.engine.tree_depth -= 1;
+        try queueUpgrades(page, fragment);
+        try insert(vm, parent, fragment, before);
+    }
+    try leave(page);
+}
+
 fn countChildren(node: *const Node) usize {
     var n: usize = 0;
     var it = node.first_child;
@@ -322,7 +333,7 @@ fn adopt(node: *Node, document: *dom.Document) Allocator.Error!void {
             try to.retained.append(to.arena.allocator(), from);
         };
         if (n.shadow) |s| try adopt(s, document);
-        if (n.content) |s| try adopt(s, document);
+        if (n.content) |s| try adopt(s, try document.templateDocument());
     }
 }
 

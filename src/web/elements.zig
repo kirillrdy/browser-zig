@@ -159,7 +159,7 @@ fn setInnerHtml(vm: *Vm, c: *const Call) Error!Value {
     }
     const fragment = if (html.len > 0) try parseInto(vm, if (n.isShadowRoot()) n.host.? else n, html) else null;
     try tree.removeAll(target);
-    if (fragment) |f| try tree.insert(vm, target, f, null);
+    if (fragment) |f| try tree.insertParsed(vm, target, f, null);
     return .undefined;
 }
 
@@ -169,7 +169,7 @@ fn setOuterHtml(vm: *Vm, c: *const Call) Error!Value {
     const fragment = try parseInto(vm, if (parent.data == .element) parent else n, try b.string(vm, c.arg(0)));
     const next = n.next;
     try tree.remove(n);
-    try tree.insert(vm, parent, fragment, next);
+    try tree.insertParsed(vm, parent, fragment, next);
     return .undefined;
 }
 
@@ -185,12 +185,13 @@ fn insertAdjacent(vm: *Vm, c: *const Call) Error!Value {
         1 => try b.argNode(vm, c, 1),
         else => try n.document.createText(try b.argString(vm, c, 1)),
     };
-    try tree.insert(vm, parent, new, switch (where) {
+    const before = switch (where) {
         .beforebegin => n,
         .afterbegin => n.first_child,
         .beforeend => null,
         .afterend => n.next,
-    });
+    };
+    if (c.native().magic == 0) try tree.insertParsed(vm, parent, new, before) else try tree.insert(vm, parent, new, before);
     return if (c.native().magic == 1) c.arg(1) else .undefined;
 }
 

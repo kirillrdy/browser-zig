@@ -85,7 +85,7 @@ pub const Painter = struct {
     fn caret(p: *Painter, page: *Page, r: Page.Rect, node: *dom.Node) void {
         var it: ?*dom.Node = node;
         while (it) |n| : (it = n.flatParent()) if (n.data == .element) break;
-        const color_of: Color = if (it) |n| (if (n.computed) |c| @as(*const css.Computed, @ptrCast(@alignCast(c))).style.color else .black) else .black;
+        const color_of: Color = if (it) |n| (if (@import("web/geometry.zig").currentStyle(page, n)) |s| s.color else .black) else .black;
         p.mark(page, .{ .x = r.x, .y = r.y, .width = 1, .height = r.height }, color_of);
     }
 

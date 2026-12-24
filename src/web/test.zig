@@ -413,6 +413,49 @@ test "damaged WebAssembly modules are refused or compile" {
     try std.testing.expect(compiled > 1000);
 }
 
+test "media elements report that they cannot play anything" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<audio id=a src="x.mp3"></audio><video id=v muted loop></video><script>var log = [];
+        \\a.addEventListener("error", () => log.push("error " + a.error.code));
+        \\a.load(); a.play().catch(e => log.push(e.name));
+        \\v.load(); v.pause(); v.addEventListener("volumechange", () => log.push("volume " + v.volume)); v.volume = 0.5;
+        \\try { v.volume = 2 } catch (e) { log.push(e.name) }</script>
+    , 400, 300);
+    try h.settle();
+    try h.expect("log.sort().join()", "IndexSizeError,NotSupportedError,error 4,volume 0.5");
+    try h.expect("[a.canPlayType('audio/mpeg') === '', a.paused, a.duration, a.networkState, v.networkState, v.muted, v.loop, v.error, v.buffered.length, new Audio('y.mp3').getAttribute('src')].join()", "true,true,NaN,3,0,true,true,,0,y.mp3");
+}
+
+test "custom elements stay asleep in templates and run in parsed markup" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<template id=t><x-a d="[[x]]"></x-a><template><x-a d="n"></x-a></template></template><script>var log = [];
+        \\customElements.define("x-a", class extends HTMLElement { static observedAttributes = ["d"]; attributeChangedCallback(n, o, v) { log.push(v); } });
+        \\var made = document.createElement("template"); made.innerHTML = '<x-a d="m"></x-a>';
+        \\var copy = made.content.cloneNode(true); t.cloneNode(true);
+        \\var inert = t.content.ownerDocument, div = document.createElement("div");</script>
+    , 400, 300);
+    try h.expect("[log.length, inert === document, inert.defaultView, inert === made.content.ownerDocument, copy.ownerDocument === inert, t.content.querySelector('template').content.ownerDocument === inert].join()", "0,false,,true,true,true");
+    try h.expect("t.content.firstChild.setAttribute('d', 'y'); log.push('import'); copy = document.importNode(t.content, true); log.join() + (copy.firstChild.ownerDocument === document) + (copy.lastChild.content.ownerDocument === inert) + t.innerHTML", "import,ytruetrue<x-a d=\"y\"></x-a><template><x-a d=\"n\"></x-a></template>");
+    try h.expect("log = []; div.innerHTML = '<x-a d=1></x-a>'; div.insertAdjacentHTML('beforeend', '<x-a d=2></x-a>'); document.createRange().createContextualFragment('<x-a d=3></x-a>'); log.join()", "1,2,3");
+}
+
+test "elements in hidden trees are measured after styles were forgotten" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const page = try h.open("<div id=a><p id=b>x</div><p id=c>y", 400, 300);
+    try h.expect("b.offsetWidth > 0", "true");
+    page.cascade.forgetStyles();
+    _ = page.style_arena.reset(.free_all);
+    page.document.root.dirty.subtree = true;
+    page.needs_style = true;
+    page.rebuild = true;
+    try h.expect("a.style.display = 'none'; var r = document.createRange(); r.selectNodeContents(b); [b.offsetWidth, b.offsetParent, b.getClientRects().length, r.getClientRects().length, b.innerText, c.offsetWidth > 0].join()", "0,,0,0,x,true");
+}
+
 test "random documents survive scripts, layout and painting" {
     const h = try Harness.init();
     defer h.deinit();

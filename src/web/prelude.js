@@ -807,7 +807,75 @@
   });
   define("Image", function Image(w, h) { const i = document.createElement("img"); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; });
   define("Option", function Option(text = "", value, selected) { const o = document.createElement("option"); o.textContent = text; if (value !== undefined) o.value = value; if (selected) o.setAttribute("selected", ""); return o; });
-  define("Audio", function Audio() { return document.createElement("audio"); });
+  // Media elements of a browser that supports no format: whatever they are given fails to load.
+  class MediaError { constructor(code, message) { this.code = code; this.message = message; } }
+  tag(MediaError);
+  class TimeRanges {
+    get length() { return 0; }
+    start() { throw new DOMException("The index provided is greater than or equal to the maximum bound (0).", "IndexSizeError"); }
+    end() { return this.start(); }
+  }
+  tag(TimeRanges);
+  const media = new WeakMap();
+  const mediaOf = (e) => {
+    if (!(e instanceof HTMLMediaElement)) throw new TypeError("Illegal invocation");
+    if (!media.has(e)) media.set(e, { error: null, networkState: 0, currentSrc: "", volume: 1, muted: e.hasAttribute("muted"), playbackRate: 1, defaultPlaybackRate: 1, preservesPitch: true, currentTime: 0, srcObject: null, loads: 0 });
+    return media.get(e);
+  };
+  const loadMedia = (e) => {
+    const m = mediaOf(e), source = e.getAttribute("src") ?? e.querySelector("source[src]")?.getAttribute("src") ?? null, load = ++m.loads;
+    m.error = null; m.networkState = 0; m.currentSrc = "";
+    if (source === null && !m.srcObject) return;
+    m.networkState = 3;
+    if (source !== null) try { m.currentSrc = new URL(source, host.baseUrl()).href; } catch {}
+    host.task(() => {
+      if (load !== m.loads) return;
+      m.error = new MediaError(4, "MEDIA_ELEMENT_ERROR: Format error");
+      e.dispatchEvent(new Event("error"));
+    });
+  };
+  const members = (c, list) => { for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(list))) Object.defineProperty(c.prototype, k, { ...d, enumerable: true }); };
+  members(HTMLMediaElement, {
+    canPlayType() { return ""; },
+    load() { loadMedia(this); },
+    play() {
+      const m = mediaOf(this);
+      if (m.networkState === 0) loadMedia(this);
+      return m.networkState === 3 ? Promise.reject(new DOMException("Failed to load because no supported source was found.", "NotSupportedError")) : new Promise(() => {});
+    },
+    pause() { mediaOf(this); },
+    fastSeek(t) { this.currentTime = t; },
+    get paused() { return true; }, get ended() { return false; }, get seeking() { return false; },
+    get duration() { return NaN; }, get readyState() { return 0; },
+    get buffered() { return new TimeRanges(); }, get played() { return new TimeRanges(); }, get seekable() { return new TimeRanges(); },
+    get volume() { return mediaOf(this).volume; },
+    set volume(v) {
+      v = Number(v);
+      if (!(v >= 0 && v <= 1)) throw new DOMException(`The volume provided (${v}) is outside the range [0, 1].`, "IndexSizeError");
+      const m = mediaOf(this);
+      if (m.volume !== v) { m.volume = v; host.task(() => this.dispatchEvent(new Event("volumechange"))); }
+    },
+    get muted() { return mediaOf(this).muted; },
+    set muted(v) { const m = mediaOf(this); if (m.muted !== !!v) { m.muted = !!v; host.task(() => this.dispatchEvent(new Event("volumechange"))); } },
+    get srcObject() { return mediaOf(this).srcObject; },
+    set srcObject(v) { mediaOf(this).srcObject = v ?? null; loadMedia(this); },
+    get preload() { return this.getAttribute("preload") ?? "metadata"; }, set preload(v) { this.setAttribute("preload", v); },
+  });
+  for (const k of ["error", "networkState", "currentSrc"]) Object.defineProperty(HTMLMediaElement.prototype, k, { configurable: true, enumerable: true, get() { return mediaOf(this)[k]; } });
+  for (const k of ["currentTime", "playbackRate", "defaultPlaybackRate"]) Object.defineProperty(HTMLMediaElement.prototype, k, { configurable: true, enumerable: true, get() { return mediaOf(this)[k]; }, set(v) { mediaOf(this)[k] = Number(v); } });
+  Object.defineProperty(HTMLMediaElement.prototype, "preservesPitch", { configurable: true, enumerable: true, get() { return mediaOf(this).preservesPitch; }, set(v) { mediaOf(this).preservesPitch = !!v; } });
+  for (const [c, k, name] of [[HTMLMediaElement, "autoplay"], [HTMLMediaElement, "loop"], [HTMLMediaElement, "controls"], [HTMLMediaElement, "defaultMuted", "muted"], [HTMLVideoElement, "playsInline", "playsinline"]]) {
+    Object.defineProperty(c.prototype, k, { configurable: true, enumerable: true, get() { return this.hasAttribute(name ?? k); }, set(v) { this.toggleAttribute(name ?? k, !!v); } });
+  }
+  for (const [k, v] of Object.entries({ NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 })) {
+    for (const o of [HTMLMediaElement, HTMLMediaElement.prototype]) Object.defineProperty(o, k, { value: v, enumerable: true });
+  }
+  members(HTMLVideoElement, {
+    get videoWidth() { return 0; }, get videoHeight() { return 0; },
+    get poster() { const p = this.getAttribute("poster"); if (!p) return ""; try { return new URL(p, host.baseUrl()).href; } catch { return p; } },
+    set poster(v) { this.setAttribute("poster", v); },
+  });
+  define("Audio", function Audio(src) { const a = document.createElement("audio"); a.preload = "auto"; if (src !== undefined) a.src = src; return a; });
   Image.prototype = HTMLImageElement.prototype; Option.prototype = HTMLOptionElement.prototype; Audio.prototype = HTMLAudioElement.prototype;
 
   tag(class DataTransfer {

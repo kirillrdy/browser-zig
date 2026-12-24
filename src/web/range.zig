@@ -353,7 +353,9 @@ fn createContextualFragment(vm: *Vm, c: *const Call) Error!Value {
     if (context.data != .element) context = context.parent orelse context;
     const doc = context.document;
     if (context.data != .element or context.isTag(.html)) context = try doc.createElement("body");
-    return b.wrap(try TreeBuilder.parseFragment(doc, context, try r.page.arena.allocator().dupe(u8, try b.argString(vm, c, 0))));
+    const fragment = try b.wrap(try TreeBuilder.parseFragment(doc, context, try r.page.arena.allocator().dupe(u8, try b.argString(vm, c, 0))));
+    _ = try tree.upgradeTree(vm, &.{ .this = .undefined, .args = &.{fragment}, .callee = undefined });
+    return fragment;
 }
 
 pub fn text(a: Allocator, r: *const Range) Allocator.Error![]const u8 {

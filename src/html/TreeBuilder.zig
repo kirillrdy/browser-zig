@@ -101,8 +101,8 @@ pub fn parseFragment(doc: *dom.Document, context: *const Node, input: []const u8
         else => {},
     }
     while (try b.step() != .end) {}
-    const out = try doc.createNode(.fragment);
     const from = base.content orelse base;
+    const out = try from.document.createNode(.fragment);
     if (chain[0][0] == 't' and chain[0][1] == 'a') while (html.first_child) |c| {
         if (c == html.last_child and c.isTag(.table)) break;
         out.append(c);
@@ -291,7 +291,9 @@ fn inHead(b: *TreeBuilder, token: Tokenizer.Token) Allocator.Error!bool {
         .end_tag => |name| switch (Tag.fromName(name)) {
             .head => return b.closeHead(),
             .body, .html, .br => return false,
-            else => |tag| if (tag != .unknown and b.stackHas(tag)) b.popThrough(tag),
+            else => |tag| if (tag != .template and (tag == .unknown or !b.current().isTag(tag)) and b.stackHas(.template)) {
+                try b.inBody(token);
+            } else if (tag != .unknown and b.stackHas(tag)) b.popThrough(tag),
         },
         else => return false,
     }
@@ -437,6 +439,7 @@ fn bodyEndTag(b: *TreeBuilder, name: []const u8) Allocator.Error!void {
     const tag: Tag = .fromName(name);
     switch (tag) {
         .body, .html, .head => {},
+        .template => if (b.stackHas(.template)) b.popThrough(.template),
         .br => {
             try b.reconstructFormatting();
             try b.insertVoid(.{ .name = "br", .attributes = .empty, .self_closing = false });
@@ -675,7 +678,7 @@ fn sameElement(a: *Node, b: *Node) bool {
 
 fn cloneElement(b: *TreeBuilder, node: *Node) Allocator.Error!*Node {
     const e = node.element().?;
-    const copy = try b.doc.createElement(e.name);
+    const copy = try node.document.createElement(e.name);
     try copy.data.element.attributes.appendSlice(b.arena, e.attributes.items);
     return copy;
 }

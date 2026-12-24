@@ -252,6 +252,7 @@ pub const Node = struct {
 
     pub fn insertBefore(parent: *Node, child: *Node, reference: ?*Node) void {
         child.remove();
+        child.document = parent.document;
         if (child.data == .element) if (child.attr("id")) |id| parent.document.noteId(id);
         child.parent = parent;
         child.next = reference;
@@ -403,6 +404,7 @@ pub const Document = struct {
     quirks: bool = false,
     page: ?*anyopaque = null,
     has_view: bool = false,
+    inert: ?*Document = null,
     version: u32 = 0,
     ids: std.StringHashMapUnmanaged(*Node) = .empty,
     known_ids: std.StaticBitSet(4096) = .empty,
@@ -416,6 +418,22 @@ pub const Document = struct {
         doc.* = .{ .arena = arena, .root = undefined };
         doc.root = try doc.createNode(.document);
         return doc;
+    }
+
+    /// The document that owns the contents of this one's templates. It has no view, so nothing in it runs.
+    pub fn templateDocument(doc: *Document) Allocator.Error!*Document {
+        if (doc.inert) |d| return d;
+        const d = try create(doc.arena);
+        d.quirks = doc.quirks;
+        d.page = doc.page;
+        d.inert = d;
+        doc.inert = d;
+        return d;
+    }
+
+    pub fn setPage(doc: *Document, page: *anyopaque) void {
+        doc.page = page;
+        if (doc.inert) |d| d.page = page;
     }
 
     pub fn createNode(doc: *Document, data: Node.Data) Allocator.Error!*Node {
@@ -445,7 +463,7 @@ pub const Document = struct {
     }
 
     fn addTemplateContent(doc: *Document, node: *Node) Allocator.Error!void {
-        const content = try doc.createNode(.fragment);
+        const content = try (try doc.templateDocument()).createNode(.fragment);
         content.host = node;
         node.content = content;
     }
@@ -479,7 +497,7 @@ pub const Document = struct {
         });
         if (node.content) |content| {
             try doc.addTemplateContent(copy);
-            if (deep) try doc.cloneChildren(content, copy.content.?);
+            if (deep) try copy.content.?.document.cloneChildren(content, copy.content.?);
         }
         if (deep) try doc.cloneChildren(node, copy);
         return copy;

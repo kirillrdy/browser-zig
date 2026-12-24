@@ -47,12 +47,19 @@ pub const Rect = struct {
     }
 };
 
-fn isShown(node: *const Node) bool {
+/// Null for what the cascade has not reached since it last forgot its styles, which is only what is not shown.
+pub fn currentStyle(page: *const Page, node: *const Node) ?*const css.Style {
+    if (node.style_generation != page.cascade.generation) return null;
+    const computed: *const css.Computed = @ptrCast(@alignCast(node.computed orelse return null));
+    return computed.style;
+}
+
+fn isShown(page: *const Page, node: *const Node) bool {
     var it: ?*const Node = node;
     while (it) |n| : (it = n.flatParent()) {
         if (n.data != .element) continue;
-        const computed: *const css.Computed = @ptrCast(@alignCast(n.computed orelse return false));
-        if (computed.style.display == .none) return false;
+        const style = currentStyle(page, n) orelse return false;
+        if (style.display == .none) return false;
     }
     return true;
 }
@@ -60,7 +67,7 @@ fn isShown(node: *const Node) bool {
 fn prepare(page: *Page, node: *Node) Allocator.Error!bool {
     if (!node.isConnected() or !node.document.has_view) return false;
     try page.ensureLayout();
-    return isShown(node);
+    return isShown(page, node);
 }
 
 pub fn boxOf(page: *Page, node: *Node) Allocator.Error!?*Box {
@@ -110,15 +117,14 @@ fn findFragments(a: Allocator, box: *const Box, node: *const Node, out: *std.Arr
 fn fragmentsOf(page: *const Page, a: Allocator, node: *Node) Allocator.Error![]const Found {
     var out: std.ArrayList(Found) = .empty;
     if (containerOf(page, node)) |box| try findFragments(a, box, node, &out);
-    if (node.computed) |p| if (node.data == .element) {
-        const own = @as(*const css.Computed, @ptrCast(@alignCast(p))).style;
+    if (currentStyle(page, node)) |own| {
         var count: usize = 0;
         for (out.items) |f| if (f.fragment.content == .element and f.fragment.origin.node == node and f.fragment.origin.style == own) {
             out.items[count] = f;
             count += 1;
         };
         if (count > 0) return out.items[0..count];
-    };
+    }
     return out.items;
 }
 
@@ -231,16 +237,15 @@ pub fn rectsOf(page: *Page, a: Allocator, node: *Node) Allocator.Error![]const R
 pub fn offsetParent(page: *Page, node: *Node) Allocator.Error!?*Node {
     if (!try prepare(page, node)) return null;
     if (node.isTag(.body) or node.isTag(.html)) return null;
-    const own: *const css.Computed = @ptrCast(@alignCast(node.computed orelse return null));
-    if (own.style.position == .fixed) return null;
+    const own = currentStyle(page, node) orelse return null;
+    if (own.position == .fixed) return null;
     var it = node.flatParent();
     while (it) |n| : (it = n.flatParent()) {
         if (n.data != .element) return null;
         if (n.isTag(.body)) return n;
-        const computed: *const css.Computed = @ptrCast(@alignCast(n.computed orelse continue));
-        const s = computed.style;
+        const s = currentStyle(page, n) orelse continue;
         if (s.position != .static or s.transform.len > 0) return n;
-        if (own.style.position == .static and (n.isTag(.td) or n.isTag(.th) or n.isTag(.table))) return n;
+        if (own.position == .static and (n.isTag(.td) or n.isTag(.th) or n.isTag(.table))) return n;
     }
     return null;
 }

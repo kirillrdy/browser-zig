@@ -572,7 +572,7 @@ fn createHTMLDocument(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOf(vm);
     const title = if (c.args.len > 0) try b.string(vm, c.arg(0)) else "";
     const doc = try TreeBuilder.parse(page.arena.allocator(), try std.fmt.allocPrint(page.arena.allocator(), "<!doctype html><title>{s}</title><body>", .{title}));
-    doc.page = page;
+    doc.setPage(page);
     return b.wrap(doc.root);
 }
 
@@ -583,7 +583,7 @@ pub fn parseDocument(vm: *Vm, c: *const Call) Error!Value {
     const kind = try b.string(vm, c.arg(1));
     if (std.mem.eql(u8, kind, "text/html")) {
         const doc = try TreeBuilder.parse(a, text);
-        doc.page = page;
+        doc.setPage(page);
         return b.wrap(doc.root);
     }
     const doc = try newDocument(page);
