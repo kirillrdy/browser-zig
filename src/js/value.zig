@@ -137,10 +137,6 @@ pub const Value = enum(u64) {
         return v == .undefined or v == .null;
     }
 
-    pub fn isCell(v: Value) bool {
-        return v.tagOf() == cell_tag;
-    }
-
     pub fn asInt(v: Value) i32 {
         return @bitCast(@as(u32, @truncate(@backingInt(v))));
     }

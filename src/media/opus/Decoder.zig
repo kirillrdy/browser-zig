@@ -128,12 +128,6 @@ const Frames = struct {
     }
 };
 
-/// The number of samples in a packet.
-pub fn sampleCount(packet: []const u8) Error!usize {
-    const f = try Frames.init(packet);
-    return f.count * f.header.size;
-}
-
 /// Returns the part of `out` that has been filled.
 pub fn decode(d: *Decoder, packet: []const u8, out: *[max_samples][2]f32) Error![]const [2]f32 {
     const f = try Frames.init(packet);

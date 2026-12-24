@@ -77,11 +77,6 @@ pub fn push(w: *WebM, gpa: Allocator, data: []const u8) Allocator.Error!void {
     try w.buffer.appendSlice(gpa, data);
 }
 
-/// Whether the data so far ends in the middle of an element.
-pub fn isPartial(w: *const WebM) bool {
-    return w.at < w.buffer.items.len;
-}
-
 const Id = enum(u32) {
     ebml = 0x1A45DFA3,
     segment = 0x18538067,

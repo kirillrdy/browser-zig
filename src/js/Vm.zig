@@ -423,12 +423,6 @@ pub fn newArray(vm: *Vm, values: []const Value) Allocator.Error!*Object {
     return o;
 }
 
-pub fn newDate(vm: *Vm, ms: f64) Allocator.Error!*Object {
-    const o = try vm.newObjectFrom(.date_prototype, .date);
-    o.data = .{ .value = .double(ms) };
-    return o;
-}
-
 pub const NativeOptions = struct {
     length: u32 = 0,
     constructor: bool = false,
@@ -1260,10 +1254,6 @@ pub fn toString(vm: *Vm, v: Value) Error!*String {
         },
         .object => vm.toString(try vm.toPrimitive(v, .string)),
     };
-}
-
-pub fn sliceOf(vm: *Vm, v: Value) Error!String.Slice {
-    return (try vm.toString(v)).slice(&vm.heap);
 }
 
 pub fn typeofName(vm: *Vm, v: Value) Value {

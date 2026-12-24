@@ -226,10 +226,6 @@ pub const Code = struct {
 
     pub const Kind = enum { normal, arrow, method, constructor };
 
-    pub fn hasPrototype(c: *const Code) bool {
-        return (c.kind == .normal and !c.is_async) or c.is_generator;
-    }
-
     pub fn isConstructor(c: *const Code) bool {
         return (c.kind == .normal or c.kind == .constructor) and !c.is_async and !c.is_generator;
     }

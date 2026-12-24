@@ -116,10 +116,6 @@ pub const Tables = struct {
     }
 };
 
-pub fn findTable(f: *const TrueType, tag: *const [4]u8) ?Table {
-    return (Tables{ .file = .{ .bytes = f.data }, .directory = f.directory }).find(tag);
-}
-
 fn axisCoordinates(file: Tables, weight: f32) [Cff2.max_axes]f32 {
     var out: [Cff2.max_axes]f32 = @splat(0);
     const fvar = file.find("fvar") orelse return out;

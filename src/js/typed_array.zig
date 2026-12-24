@@ -562,23 +562,6 @@ fn fill(vm: *Vm, c: *const Call) Error!Value {
     return c.this;
 }
 
-fn compareValues(kind: Kind, a: [*]const u8, x: usize, y: usize) bool {
-    switch (kind) {
-        inline else => |k| {
-            const T = k.Element();
-            const s = @sizeOf(T);
-            const p = std.mem.bytesToValue(T, a[x * s ..][0..s]);
-            const q = std.mem.bytesToValue(T, a[y * s ..][0..s]);
-            if (@typeInfo(T) == .float) {
-                if (p != p) return false;
-                if (q != q) return true;
-                if (p == 0 and q == 0) return std.math.signbit(p) and !std.math.signbit(q);
-            }
-            return p < q;
-        },
-    }
-}
-
 fn sortInto(vm: *Vm, target: *Object, compare: Value) Error!void {
     const v = target.cell(View);
     const n = v.length();

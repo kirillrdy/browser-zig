@@ -429,6 +429,17 @@ fn load(c: *Compiler, name: []const u8, dst: Register, quiet: bool) Error!void {
     return c.loadWithThis(name, dst, null, quiet);
 }
 
+/// Leaves the object of a `with` statement and the key in registers, and jumps when it has no such property.
+fn lookUpWith(c: *Compiler, with: Reference, name: []const u8, missing: *Jumps) Error!struct { Register, Register } {
+    const o = try c.withObject(with);
+    const has = c.temp();
+    const key = c.temp();
+    try c.loadConstant(key, try c.keyOf(name));
+    try c.emit(.with_has, 0, has, o, key);
+    try c.jump(.jump_if_false, has, missing);
+    return .{ o, key };
+}
+
 fn loadWithThis(c: *Compiler, name: []const u8, dst: Register, this: ?Register, quiet: bool) Error!void {
     var withs: WithList = .empty;
     const reference = try c.resolve(c.f, name, &withs);
@@ -436,13 +447,8 @@ fn loadWithThis(c: *Compiler, name: []const u8, dst: Register, this: ?Register, 
     for (withs.items) |w| {
         const mark = c.f.next_register;
         defer c.f.next_register = mark;
-        const o = try c.withObject(w);
-        const has = c.temp();
-        const key = c.temp();
-        try c.loadConstant(key, try c.keyOf(name));
-        try c.emit(.with_has, 0, has, o, key);
         var next: Jumps = .empty;
-        try c.jump(.jump_if_false, has, &next);
+        const o, const key = try c.lookUpWith(w, name, &next);
         if (this) |t| try c.emit(.move, 0, t, o, 0);
         try c.emit(.get_index, 0, dst, o, key);
         try c.jump(.jump, 0, &done);
@@ -462,13 +468,8 @@ fn store(c: *Compiler, name: []const u8, src: Register, mode: StoreMode) Error!v
     for (withs.items) |w| {
         const mark = c.f.next_register;
         defer c.f.next_register = mark;
-        const o = try c.withObject(w);
-        const has = c.temp();
-        const key = c.temp();
-        try c.loadConstant(key, try c.keyOf(name));
-        try c.emit(.with_has, 0, has, o, key);
         var next: Jumps = .empty;
-        try c.jump(.jump_if_false, has, &next);
+        const o, const key = try c.lookUpWith(w, name, &next);
         try c.emit(.set_index, 0, o, key, src);
         try c.jump(.jump, 0, &done);
         c.land(&next);

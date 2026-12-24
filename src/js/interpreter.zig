@@ -47,12 +47,13 @@ pub fn run(vm: *Vm, pending: ?Value) Error!Value {
 
 const specials = [_]Value{ .undefined, .null, .false, .true, .empty };
 
+inline fn topFrame(vm: *Vm) struct { *Vm.Frame, [*]Value, *Code, [*]const Instruction, [*]*bytecode.Upvalue } {
+    const frame = &vm.frames[vm.depth - 1];
+    return .{ frame, frame.registers, frame.code, frame.code.instructions.ptr, frame.closure.upvalues().ptr };
+}
+
 fn execute(vm: *Vm) Error!Value {
-    var frame = &vm.frames[vm.depth - 1];
-    var regs = frame.registers;
-    var code: *Code = frame.code;
-    var instructions = code.instructions.ptr;
-    var upvalues = frame.closure.upvalues().ptr;
+    var frame, var regs, var code, var instructions, var upvalues = topFrame(vm);
     var pc: usize = frame.pc;
     errdefer frame.pc = @intCast(pc);
 
@@ -556,12 +557,8 @@ fn execute(vm: *Vm) Error!Value {
                         const target = o.cell(Closure).code;
                         if (!target.is_generator and !target.is_async and !target.is_class_constructor) {
                             try vm.pushFrame(o, regs[i.b + 1], .undefined, args, false);
-                            frame = &vm.frames[vm.depth - 1];
+                            frame, regs, code, instructions, upvalues = topFrame(vm);
                             frame.destination = i.a;
-                            regs = frame.registers;
-                            code = frame.code;
-                            instructions = code.instructions.ptr;
-                            upvalues = frame.closure.upvalues().ptr;
                             pc = 0;
                             i = instructions[pc];
                             pc += 1;
@@ -589,13 +586,9 @@ fn execute(vm: *Vm) Error!Value {
                 if (o.class == .function and !o.cell(Closure).code.is_derived) {
                     const this = try vm.newObjectWith(try vm.prototypeFor(callee, .object_prototype), .object);
                     try vm.pushFrame(o, .object(this), callee, args, false);
-                    frame = &vm.frames[vm.depth - 1];
+                    frame, regs, code, instructions, upvalues = topFrame(vm);
                     frame.destination = i.a;
                     frame.is_construct = true;
-                    regs = frame.registers;
-                    code = frame.code;
-                    instructions = code.instructions.ptr;
-                    upvalues = frame.closure.upvalues().ptr;
                     pc = 0;
                     i = instructions[pc];
                     pc += 1;
@@ -621,11 +614,7 @@ fn execute(vm: *Vm) Error!Value {
                 const destination = frame.destination;
                 vm.popFrame();
                 if (is_entry) return v;
-                frame = &vm.frames[vm.depth - 1];
-                regs = frame.registers;
-                code = frame.code;
-                instructions = code.instructions.ptr;
-                upvalues = frame.closure.upvalues().ptr;
+                frame, regs, code, instructions, upvalues = topFrame(vm);
                 pc = frame.pc;
                 regs[destination] = v;
                 i = instructions[pc];

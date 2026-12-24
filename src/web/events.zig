@@ -501,15 +501,6 @@ fn stepObject(s: *const Step) Error!Value {
     return .object(s.page.?.window.?);
 }
 
-fn retarget(node: *Node, relative: *Node) *Node {
-    var it = node;
-    while (true) {
-        const top = it.topmost();
-        if (!top.isShadowRoot() or includes(top, relative)) return it;
-        it = top.host.?;
-    }
-}
-
 fn includes(shadow: *Node, node: *Node) bool {
     var it: ?*Node = node;
     while (it) |n| {
