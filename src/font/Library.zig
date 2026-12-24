@@ -1,5 +1,3 @@
-//! Finds installed fonts, matches CSS families to them, and caches glyph masks.
-
 const std = @import("std");
 const Path = @import("../Path.zig");
 const Allocator = std.mem.Allocator;
@@ -15,7 +13,6 @@ const Library = @This();
 
 gpa: Allocator,
 io: Io,
-/// Owns face records, font files and glyph masks, all kept until exit.
 arena: std.heap.ArenaAllocator,
 faces: std.ArrayList(*Face) = .empty,
 selections: std.HashMapUnmanaged(Request, *Face, RequestContext, 80) = .empty,
@@ -26,9 +23,7 @@ contrast_tables: contrast.Tables,
 
 pub const Face = struct {
     path: []const u8,
-    /// Which font of a collection.
     member: u32,
-    /// Lowercase.
     family: []const u8,
     weight: u16,
     italic: bool,
@@ -44,8 +39,6 @@ pub const Face = struct {
         return size / f.font().units_per_em;
     }
 
-    /// Scale for glyph advances. FreeType and skrifa store it as a 16.16 number
-    /// that turns font units into 1/64 pixels.
     fn advanceScale(f: *const Face, size: f32) f32 {
         return @round(@trunc(size * 64) * 65536 / f.font().units_per_em) / (64 * 65536);
     }
@@ -68,20 +61,15 @@ const RequestContext = struct {
 
 const PictureKey = struct { face: u32, glyph: u16 };
 
-/// A color glyph.
 pub const Picture = struct {
-    /// Each half the size of the one before.
     levels: []const png.Bitmap,
-    /// Font size the picture was made for, in pixels.
     ppem: f32,
-    /// From the pen to the top left corner, in pixels at that size.
     left: f32,
     top: f32,
 };
 
 const MaskKey = struct { face: u32, size_bits: u32, glyph: u16, subpixel: u8 };
 
-/// Horizontal glyph positions are rounded to a fraction of a pixel.
 pub const subpixel_steps = 4;
 
 pub fn init(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) !*Library {
@@ -103,8 +91,6 @@ pub fn deinit(lib: *Library) void {
     lib.arena.deinit();
     gpa.destroy(lib);
 }
-
-// --- Discovery ---
 
 fn scan(lib: *Library, environ: *const std.process.Environ.Map) !void {
     var scratch: std.heap.ArenaAllocator = .init(lib.gpa);
@@ -129,11 +115,10 @@ fn scan(lib: *Library, environ: *const std.process.Environ.Map) !void {
     }
     for (dirs.keys()) |d| lib.scanDir(tmp, d) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        else => continue, // Missing or unreadable directories are normal.
+        else => continue,
     };
 }
 
-/// Pulls absolute `<dir>` entries out of a fontconfig file.
 fn readFontconfig(lib: *Library, tmp: Allocator, path: []const u8, dirs: *std.StringArrayHashMapUnmanaged(void)) Allocator.Error!void {
     const text = Io.Dir.cwd().readFileAlloc(lib.io, path, tmp, .limited(1 << 20)) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
@@ -160,7 +145,6 @@ fn scanDir(lib: *Library, tmp: Allocator, path: []const u8) !void {
         const collection = std.ascii.eqlIgnoreCase(extension, ".ttc");
         if (!collection and !std.ascii.eqlIgnoreCase(extension, ".ttf") and !std.ascii.eqlIgnoreCase(extension, ".otf")) continue;
         const full = try std.fmt.allocPrint(lib.arena.allocator(), "{s}/{s}", .{ path, entry.path });
-        // Collections have a few fonts each, and reading stops at the last.
         for (0..if (collection) 16 else 1) |member| lib.addFace(full, @intCast(member)) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => break,
@@ -168,13 +152,12 @@ fn scanDir(lib: *Library, tmp: Allocator, path: []const u8) !void {
     }
 }
 
-/// Records a font file, reading only the tables that identify it.
 fn addFace(lib: *Library, path: []const u8, member: u32) !void {
     const file = try Io.Dir.openFileAbsolute(lib.io, path, .{});
     defer file.close(lib.io);
     var header: [12 + 64 * 16]u8 = undefined;
     var directory: TrueType.Table = .{ .bytes = header[0..try file.readPositionalAll(lib.io, &header, 0)] };
-    if (directory.u32At(0) == 0x74746366) { // "ttcf"
+    if (directory.u32At(0) == 0x74746366) {
         if (member >= directory.u32At(8)) return error.NoSuchMember;
         const start = TrueType.directoryOffset(directory, member);
         directory.bytes = header[0..try file.readPositionalAll(lib.io, &header, start)];
@@ -226,7 +209,7 @@ fn familyName(arena: Allocator, name: TrueType.Table) Allocator.Error!?[]const u
     const strings = name.from(name.u16At(4));
     for (0..name.u16At(2)) |i| {
         const record = name.from(6 + i * 12);
-        if (record.u16At(0) != 3 or record.u16At(6) != 1) continue; // Windows, family
+        if (record.u16At(0) != 3 or record.u16At(6) != 1) continue;
         const text = strings.from(record.u16At(10));
         const len = @min(record.u16At(8), text.bytes.len) / 2;
         const out = try arena.alloc(u8, len);
@@ -239,17 +222,12 @@ fn familyName(arena: Allocator, name: TrueType.Table) Allocator.Error!?[]const u
     return null;
 }
 
-// --- Selection ---
-
 const serif_fonts = [_][]const u8{ "liberation serif", "times new roman", "tinos", "noto serif", "dejavu serif", "freeserif" };
 const sans_fonts = [_][]const u8{ "dejavu sans", "noto sans", "liberation sans", "arial", "arimo", "freesans" };
 const mono_fonts = [_][]const u8{ "dejavu sans mono", "noto sans mono", "liberation mono", "courier new", "cousine", "freemono" };
 const arial_fonts = [_][]const u8{ "liberation sans", "arial", "arimo" } ++ sans_fonts;
 const courier_fonts = [_][]const u8{ "liberation mono", "courier new", "cousine" } ++ mono_fonts;
 
-/// Substitutes for generic families, and for common fonts that have a replacement
-/// with the same metrics. Other missing fonts are skipped, since pages list
-/// alternatives in order of preference.
 const aliases: std.StaticStringMap([]const []const u8) = .initComptime(.{
     .{ "serif", &serif_fonts },         .{ "ui-serif", &serif_fonts },
     .{ "times", &serif_fonts },         .{ "times new roman", &serif_fonts },
@@ -260,11 +238,9 @@ const aliases: std.StaticStringMap([]const []const u8) = .initComptime(.{
     .{ "courier new", &courier_fonts },
 });
 
-/// Best installed face for a CSS `font-family` list.
 pub fn select(lib: *Library, request: Request) Allocator.Error!*Face {
     if (lib.selections.get(request)) |face| return face;
     const face = try lib.selectUncached(request);
-    // The caller's string belongs to a page, so keep a copy.
     var key = request;
     key.families = try lib.arena.allocator().dupe(u8, request.families);
     try lib.selections.put(lib.gpa, key, face);
@@ -313,7 +289,6 @@ fn load(lib: *Library, face: *Face) Allocator.Error!bool {
     return face.state == .loaded;
 }
 
-/// The face to draw `cp` with: `primary` if it has the glyph, else a fallback.
 fn faceFor(lib: *Library, primary: *Face, cp: u21, as_emoji: bool) Allocator.Error!*Face {
     if (cp < 0x80) return primary;
     if (as_emoji) for ([_][]const u8{ "noto color emoji", "twemoji" }) |name| {
@@ -335,19 +310,14 @@ fn faceFor(lib: *Library, primary: *Face, cp: u21, as_emoji: bool) Allocator.Err
     return entry.value_ptr.*;
 }
 
-// --- Text ---
-
 pub const TextStyle = struct { face: *Face, size: f32, letter_spacing: f32 = 0 };
 
 pub const Glyph = struct {
     face: *Face,
     index: u16,
-    /// Pen position relative to the start of the text.
     x: f32,
 };
 
-/// Walks text glyph by glyph. Layout and painting share this, so that they agree
-/// on every position. Once `next` returns null, `x` is the total width.
 pub const GlyphIterator = struct {
     lib: *Library,
     style: TextStyle,
@@ -379,7 +349,6 @@ pub const GlyphIterator = struct {
     }
 };
 
-/// Decodes one codepoint; malformed bytes become U+FFFD one at a time.
 pub fn decode(text: []const u8, pos: *usize) u21 {
     const rest = text[pos.*..];
     const len = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
@@ -406,7 +375,6 @@ pub fn textWidth(lib: *Library, style: TextStyle, text: []const u8) Allocator.Er
     return it.x;
 }
 
-/// Coverage mask for a glyph at a pixel size, shifted right by a subpixel step.
 pub fn mask(lib: *Library, face: *Face, glyph: u16, size: f32, subpixel: u8) Allocator.Error!Rasterizer.Mask {
     const entry = try lib.masks.getOrPut(lib.gpa, .{ .face = face.index, .size_bits = @bitCast(size), .glyph = glyph, .subpixel = subpixel });
     if (!entry.found_existing) {
@@ -431,7 +399,6 @@ pub fn mask(lib: *Library, face: *Face, glyph: u16, size: f32, subpixel: u8) All
     return entry.value_ptr.*;
 }
 
-/// The picture of a color glyph, or null if the glyph has none.
 pub fn picture(lib: *Library, face: *Face, glyph: u16) Allocator.Error!?Picture {
     const entry = try lib.pictures.getOrPut(lib.gpa, .{ .face = face.index, .glyph = glyph });
     if (!entry.found_existing) {

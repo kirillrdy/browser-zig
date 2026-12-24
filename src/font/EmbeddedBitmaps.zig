@@ -1,6 +1,3 @@
-//! Color glyphs stored as PNG files in the `CBLC` and `CBDT` tables, as used by
-//! emoji fonts.
-
 const std = @import("std");
 const Table = @import("TrueType.zig").Table;
 
@@ -11,16 +8,13 @@ data: Table,
 
 pub const Glyph = struct {
     png: []const u8,
-    /// Font size the picture was made for, in pixels.
     ppem: f32,
-    /// From the pen to the top left corner, in pixels at that size.
     left: f32,
     top: f32,
     advance: f32,
 };
 
 pub fn find(b: EmbeddedBitmaps, glyph: u16) ?Glyph {
-    // Only the first strike. Fonts with PNG glyphs have no other in practice.
     const strike = b.locations.from(8);
     if (b.locations.u32At(4) == 0) return null;
     const subtables = b.locations.from(strike.u32At(0));
@@ -39,7 +33,6 @@ pub fn find(b: EmbeddedBitmaps, glyph: u16) ?Glyph {
         };
         if (end <= start) return null;
         const entry = b.data.from(@as(usize, subtable.u32At(4)) + start);
-        // Small or big metrics, which start with the same fields.
         const header: usize = switch (subtable.u16At(2)) {
             17 => 5,
             18 => 8,

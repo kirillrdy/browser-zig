@@ -1,10 +1,3 @@
-//! Builds a DOM from tokens, following the WHATWG tree construction rules.
-//!
-//! Known simplifications: the table insertion modes are derived from the stack
-//! of open elements instead of being tracked separately, framesets are ignored,
-//! `<template>` contents are ordinary children, and SVG/MathML elements get no
-//! namespace.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("../dom.zig");
@@ -18,16 +11,13 @@ arena: Allocator,
 doc: *dom.Document,
 tokenizer: Tokenizer,
 stack: std.ArrayList(*Node) = .empty,
-/// Active formatting elements; null entries are scope markers.
 formatting: std.ArrayList(?*Node) = .empty,
 mode: Mode = .initial,
 head: ?*Node = null,
-/// Drop one newline at the start of the next text token (after <pre> etc.).
 skip_newline: bool = false,
 
 const Mode = enum { initial, before_head, in_head, after_head, in_body };
 
-/// Deeper nesting is flattened so that recursive tree walks stay bounded.
 const max_depth = 400;
 
 pub fn parse(arena: Allocator, input: []const u8) Allocator.Error!dom.Document {
@@ -118,7 +108,6 @@ fn process(b: *TreeBuilder, token: Tokenizer.Token) Allocator.Error!void {
                 },
                 .head => return,
                 .base, .basefont, .bgsound, .link, .meta, .noframes, .script, .style, .template, .title => {
-                    // Late head content still belongs in <head>.
                     try b.stack.append(b.arena, b.head.?);
                     _ = try b.inHead(token);
                     for (b.stack.items, 0..) |n, i| if (n == b.head.?) {
@@ -135,7 +124,6 @@ fn process(b: *TreeBuilder, token: Tokenizer.Token) Allocator.Error!void {
             },
             else => {},
         }
-        // An element left open by the block above (a late <title>, say) closes here.
         if (token == .end_tag or b.stack.items.len == 1) {
             b.stack.shrinkRetainingCapacity(1);
             _ = try b.insertNamed("body");
@@ -158,12 +146,9 @@ fn mergeAttributes(b: *TreeBuilder, node: *Node, attributes: []const dom.Attribu
     }
 }
 
-/// Handles a token in the "in head" mode. Returns false when the token does not
-/// belong in the head, which ends it.
 fn inHead(b: *TreeBuilder, token: Tokenizer.Token) Allocator.Error!bool {
     switch (token) {
         .text => |text| {
-            // Content of an open <title>, <style> or <noscript>.
             if (b.current() == b.head.? and !isBlank(text)) return false;
             try b.insertText(text);
         },
@@ -226,7 +211,6 @@ fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Erro
         },
         .plaintext => {
             b.closeParagraph();
-            // No end tag can match, so the rest of the input is text.
             _ = try b.insertElement(token);
             b.tokenizer.raw = .{ .end_tag = "\x00", .decode = false };
             return;
@@ -259,7 +243,6 @@ fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Erro
         },
         .table => {
             if (!b.doc.quirks) b.closeParagraph();
-            // A table directly inside table structure ends the outer one.
             if (b.inTableContext()) b.popThrough(.table);
         },
         .hr => {
@@ -297,14 +280,12 @@ fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Erro
         else => try b.reconstructFormatting(),
     }
     const node = try b.insertElement(token);
-    // XML-style self-closing is only honoured for foreign content.
     if (token.self_closing and tag == .unknown and node.closest(.svg) != null) _ = b.stack.pop();
 }
 
 fn bodyEndTag(b: *TreeBuilder, name: []const u8) Allocator.Error!void {
     const tag: Tag = .fromName(name);
     switch (tag) {
-        // Later content is still appended to the body.
         .body, .html, .head => {},
         .br => {
             try b.reconstructFormatting();
@@ -316,7 +297,6 @@ fn bodyEndTag(b: *TreeBuilder, name: []const u8) Allocator.Error!void {
         },
         .li => if (b.inScope(.li, &.{ .ul, .ol })) b.popThrough(.li),
         .h1, .h2, .h3, .h4, .h5, .h6 => {
-            // Any heading end tag closes any open heading.
             for ([_]Tag{ .h1, .h2, .h3, .h4, .h5, .h6 }) |h| {
                 if (b.inScope(h, &.{})) return b.popThrough(h);
             }
@@ -338,8 +318,6 @@ fn bodyEndTag(b: *TreeBuilder, name: []const u8) Allocator.Error!void {
     }
 }
 
-/// "Any other end tag": closes the nearest match unless a special element
-/// intervenes.
 fn closeOrdinary(b: *TreeBuilder, name: []const u8) void {
     var i = b.stack.items.len;
     while (i > 1) {
@@ -350,8 +328,6 @@ fn closeOrdinary(b: *TreeBuilder, name: []const u8) void {
     }
 }
 
-// --- Tables ---
-
 fn isTableStructure(tag: ?Tag) bool {
     return switch (tag orelse return false) {
         .table, .tbody, .thead, .tfoot, .tr, .colgroup => true,
@@ -359,8 +335,6 @@ fn isTableStructure(tag: ?Tag) bool {
     };
 }
 
-/// True when the current node may only contain table parts, so that any other
-/// content has to be foster parented.
 fn inTableContext(b: *TreeBuilder) bool {
     return isTableStructure(b.current().tag());
 }
@@ -409,12 +383,8 @@ fn tableStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag, tag: Tag) All
     if (tag == .td or tag == .th or tag == .caption) try b.formatting.append(b.arena, null);
 }
 
-// --- Insertion ---
-
 const Place = struct { parent: *Node, before: ?*Node = null };
 
-/// Where a new node goes when `target` is the current node. Content that is not
-/// allowed directly inside table structure is placed just before the table.
 fn placeFor(b: *TreeBuilder, target: *Node, tag: ?Tag) Place {
     if (!isTableStructure(target.tag())) return .{ .parent = target };
     switch (tag orelse .unknown) {
@@ -467,15 +437,11 @@ fn insertRaw(b: *TreeBuilder, token: Tokenizer.Token.StartTag, decode: bool) All
     b.tokenizer.raw = .{ .end_tag = node.data.element.name, .decode = decode };
 }
 
-// --- Stack of open elements ---
-
 fn stackHas(b: *TreeBuilder, tag: Tag) bool {
     for (b.stack.items) |n| if (n.isTag(tag)) return true;
     return false;
 }
 
-/// Whether `tag` is open with no scope boundary above it. `extra` adds boundaries,
-/// giving the spec's "button scope" and "list item scope".
 fn inScope(b: *TreeBuilder, tag: Tag, extra: []const Tag) bool {
     var i = b.stack.items.len;
     while (i > 0) {
@@ -490,7 +456,6 @@ fn inScope(b: *TreeBuilder, tag: Tag, extra: []const Tag) bool {
     return false;
 }
 
-/// Pops up to and including the nearest element with this tag.
 fn popThrough(b: *TreeBuilder, tag: Tag) void {
     while (b.stack.items.len > 1) if (b.stack.pop().?.isTag(tag)) return;
 }
@@ -527,13 +492,9 @@ fn isSpecial(tag: Tag) bool {
     };
 }
 
-// --- Active formatting elements ---
-
 fn insertFormatting(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Error!void {
     try b.reconstructFormatting();
     const node = try b.insertElement(token);
-    // "Noah's Ark": at most three identical entries, which also stops
-    // reconstruction from growing without bound.
     var identical: usize = 0;
     var i = b.formatting.items.len;
     while (i > 0) {
@@ -566,8 +527,6 @@ fn cloneElement(b: *TreeBuilder, node: *Node) Allocator.Error!*Node {
     return copy;
 }
 
-/// Reopens formatting elements that were closed implicitly, e.g. the <b> in
-/// "<p><b>one<p>two".
 fn reconstructFormatting(b: *TreeBuilder) Allocator.Error!void {
     const list = b.formatting.items;
     var i = list.len;
@@ -607,7 +566,6 @@ fn removeFormatting(b: *TreeBuilder, node: *Node) void {
     if (b.formattingIndex(node)) |i| _ = b.formatting.orderedRemove(i);
 }
 
-/// Handles misnested formatting such as "<b><p>x</b>y</p>".
 fn adoptionAgency(b: *TreeBuilder, tag: Tag) Allocator.Error!void {
     for (0..8) |_| {
         const fmt = b.findFormatting(tag) orelse return b.closeOrdinary(@tagName(tag));
@@ -665,10 +623,6 @@ fn adoptionAgency(b: *TreeBuilder, tag: Tag) Allocator.Error!void {
     }
 }
 
-// --- Tests ---
-
-/// Compares the parsed body against a compact rendering: `<tag>` for elements
-/// with children in parentheses, text in bare form.
 fn expectBody(input: []const u8, expected: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

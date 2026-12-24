@@ -1,16 +1,3 @@
-//! Fits glyph outlines to the pixel grid.
-//!
-//! This is a port of FreeType's auto-hinter (`src/autofit`) in "light" mode, the
-//! mode desktop browsers use on Linux. Horizontal strokes are grouped into
-//! edges, edges near common heights such as the x-height ("blue zones") snap to
-//! whole pixels, and all other points follow. Integer arithmetic and rounding
-//! are kept identical, because the aim is to produce identical glyphs. FreeType's
-//! later special cases for accents are left out, as Chromium does not have them.
-//!
-//! Latin, Greek and Cyrillic are covered, and only fitted vertically. All other
-//! glyphs are treated like CJK ones, whose strokes shift a little in both
-//! directions and never change their thickness.
-//!
 //! Portions of this software are copyright (c) The FreeType Project
 //! (www.freetype.org). All rights reserved. Used under the FreeType License.
 
@@ -22,13 +9,11 @@ const Outline = @import("Outline.zig");
 
 const AutoHinter = @This();
 
-/// Per glyph.
 styles: []GlyphStyle,
 metrics: [scripts.len]?Metrics,
 
 const GlyphStyle = packed struct(u8) {
     script: enum(u2) { cyrillic, greek, latin, han } = .han,
-    /// Marks and symbols that must not align to letter heights.
     nonbase: bool = false,
     _: u5 = 0,
 };
@@ -36,7 +21,6 @@ const GlyphStyle = packed struct(u8) {
 const Range = struct { u21, u21 };
 
 const Script = struct {
-    /// Characters whose first available one supplies the standard stem width.
     standard: []const u8,
     blues: []const BlueString,
     ranges: []const Range,
@@ -51,7 +35,6 @@ const BlueFlags = packed struct {
 
 const BlueString = struct { text: []const u8, flags: BlueFlags };
 
-/// In the order FreeType assigns glyphs that several scripts share.
 const scripts = [_]Script{
     .{
         .standard = "оО",
@@ -107,7 +90,6 @@ const scripts = [_]Script{
     },
     .{
         .standard = "田囗",
-        // Characters that fill their square, and then those with flat ends.
         .blues = &.{
             .{ .text = "他们你來們到和地对對就席我时時會来為能舰說说这這齊|军同已愿既星是景民照现現理用置要軍那配里開雷露面顾", .flags = .{ .top = true } },
             .{ .text = "个为人他以们你來個們到和大对對就我时時有来為要說说|主些因它想意理生當看着置者自著裡过还进進過道還里面", .flags = .{} },
@@ -118,20 +100,15 @@ const scripts = [_]Script{
     },
 };
 
-// --- Fixed-point arithmetic ---
-
 fn round(v: i64) i64 {
     return (v + 32) & ~@as(i64, 63);
 }
-
-// --- Font-wide measurements, in font units ---
 
 const Metrics = struct {
     units_per_em: i64,
     widths: [16]i64 = undefined,
     width_count: usize = 0,
     standard_width: i64,
-    /// The same for vertical strokes. Only used for CJK.
     standard_width_sideways: i64,
     blues: [6]Blue = undefined,
     blue_count: usize = 0,
@@ -177,7 +154,6 @@ pub fn deinit(h: *AutoHinter, gpa: Allocator) void {
     gpa.free(h.styles);
 }
 
-/// Null when the font has no letters of this script.
 fn measure(gpa: Allocator, font: *const TrueType, script: Script) Allocator.Error!?Metrics {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -207,7 +183,6 @@ fn measure(gpa: Allocator, font: *const TrueType, script: Script) Allocator.Erro
     if (script.cjk) return m;
     if (m.blue_count == 0) return null;
 
-    // Neighbouring zones must not overlap.
     var sorted: [6]*Metrics.Blue = undefined;
     for (m.blues[0..m.blue_count], 0..) |*b, i| {
         var j = i;
@@ -222,7 +197,6 @@ fn measure(gpa: Allocator, font: *const TrueType, script: Script) Allocator.Erro
     return m;
 }
 
-/// Collects how thick the horizontal strokes of a glyph are, thinnest first.
 fn measureWidths(arena: Allocator, outline: Outline, upem: i64, widths: []i64) Allocator.Error!usize {
     var g: Glyph = try .init(arena, outline, 0x10000, 0x10000, upem);
     try g.computeSegments();
@@ -239,14 +213,12 @@ fn measureWidths(arena: Allocator, outline: Outline, upem: i64, widths: []i64) A
     return quantizeWidths(widths[0..count], @divTrunc(upem, 100));
 }
 
-/// Swaps x and y, to treat vertical strokes like horizontal ones.
 fn turned(arena: Allocator, outline: Outline) Allocator.Error!Outline {
     const points = try arena.dupe(Outline.Point, outline.points);
     for (points) |*p| std.mem.swap(i32, &p.x, &p.y);
     return .{ .points = points, .ends = outline.ends };
 }
 
-/// Sorts, and replaces clusters of similar widths with their mean.
 fn quantizeWidths(widths: []i64, threshold: i64) usize {
     if (widths.len <= 1) return widths.len;
     std.sort.insertion(i64, widths, {}, std.sort.asc(i64));
@@ -263,7 +235,6 @@ fn quantizeWidths(widths: []i64, threshold: i64) usize {
             sum += w.*;
             w.* = 0;
         }
-        // Dividing by the end index, not the cluster size, is what FreeType does.
         widths[cluster] = @divTrunc(sum, @as(i64, @intCast(i)));
         if (i + 1 < widths.len) {
             cluster = i + 1;
@@ -278,8 +249,6 @@ fn quantizeWidths(widths: []i64, threshold: i64) usize {
     return count;
 }
 
-/// Finds a common height among letters: flat tops give the reference position,
-/// round ones the overshoot.
 fn measureBlue(arena: Allocator, font: *const TrueType, blue: BlueString, upem: i64) Allocator.Error!?Metrics.Blue {
     var flats: [16]i64 = undefined;
     var rounds: [16]i64 = undefined;
@@ -302,7 +271,7 @@ fn measureBlue(arena: Allocator, font: *const TrueType, blue: BlueString, upem: 
         var start: usize = 0;
         for (outline.ends) |end| {
             defer start = end;
-            if (end <= start + 1) continue; // Single points are never drawn.
+            if (end <= start + 1) continue;
             var here = false;
             for (points[start..end], start..) |p, i| {
                 const better = best == null or if (blue.flags.top) p.y > best_y else p.y < best_y;
@@ -321,7 +290,6 @@ fn measureBlue(arena: Allocator, font: *const TrueType, blue: BlueString, upem: 
         }
         const top = best orelse continue;
 
-        // Extend to both sides while the outline stays nearly level.
         const best_x = points[top].x;
         var segment: [2]usize = .{ top, top };
         var on: [2]?usize = if (points[top].on) .{ top, top } else .{ null, null };
@@ -361,8 +329,6 @@ fn measureBlue(arena: Allocator, font: *const TrueType, blue: BlueString, upem: 
     return .{ .ref = ref, .shoot = shoot, .ascender = ascender, .descender = descender, .flags = blue.flags };
 }
 
-/// Finds how far CJK characters reach: the reference comes from those before the
-/// bar in the text, and the overshoot from those after it.
 fn measureSquare(arena: Allocator, font: *const TrueType, blue: BlueString) Allocator.Error!?Metrics.Blue {
     var medians: [2]?i64 = @splat(null);
     var parts = std.mem.splitScalar(u8, blue.text, '|');
@@ -392,8 +358,6 @@ fn measureSquare(arena: Allocator, font: *const TrueType, blue: BlueString) Allo
     return .{ .ref = ref, .shoot = shoot, .ascender = 0, .descender = 0, .flags = blue.flags };
 }
 
-// --- One size of a font ---
-
 const ScaledBlue = struct {
     ref: i64,
     shoot: i64,
@@ -407,7 +371,6 @@ const Scaled = struct { scale: i64, blues: [6]ScaledBlue, count: usize };
 
 fn scaleMetrics(m: *const Metrics, unscaled: i64, cjk: bool) Scaled {
     var scale = unscaled;
-    // Adjust the scale so that the x-height covers whole pixels.
     for (m.blues[0..m.blue_count]) |b| {
         if (!b.flags.x_height) continue;
         const scaled = fixed.mul(b.shoot, scale);
@@ -441,9 +404,6 @@ fn scaleMetrics(m: *const Metrics, unscaled: i64, cjk: bool) Scaled {
     return out;
 }
 
-/// Scales an outline from font units to 1/64 pixels, fitting it vertically, and
-/// also horizontally if it is treated like CJK.
-/// `size` is the font size in 1/64 pixels.
 pub fn apply(h: *const AutoHinter, gpa: Allocator, glyph: u16, outline: Outline, units_per_em: f32, size: i32) Allocator.Error!void {
     if (outline.points.len == 0) return;
     const upem: i64 = @intFromFloat(units_per_em);
@@ -484,8 +444,6 @@ fn clampCoordinate(v: i64) i32 {
     return @intCast(std.math.clamp(v, -(1 << 26), 1 << 26));
 }
 
-// --- One glyph ---
-
 const Direction = enum(i8) {
     none = 4,
     right = 1,
@@ -510,10 +468,8 @@ const Direction = enum(i8) {
 };
 
 const Point = struct {
-    /// Font units.
     fx: i64,
     fy: i64,
-    /// Scaled, before and after fitting.
     oy: i64,
     x: i64,
     y: i64,
@@ -539,12 +495,10 @@ const Segment = struct {
     height: i64 = 0,
     round: bool = false,
     score: i64 = 32000,
-    /// How far it runs along the linked one. Only for CJK.
     len: i64 = 0,
     link: ?usize = null,
     serif: ?usize = null,
     edge: ?usize = null,
-    /// Next segment on the same edge.
     next: usize = 0,
 };
 
@@ -573,7 +527,6 @@ const Glyph = struct {
     upem: i64,
     y_scale: i64,
     cjk: bool = false,
-    /// Whether x and y are swapped.
     sideways: bool = false,
 
     const Contour = struct { start: usize, end: usize };
@@ -615,12 +568,9 @@ const Glyph = struct {
         return g;
     }
 
-    /// Finds the direction in which the outline enters and leaves each point, and
-    /// marks points that do not shape the glyph as weak.
     fn computeDirections(g: *Glyph) Allocator.Error!void {
         const points = g.points;
         const near = @divTrunc(20 * g.upem, 2048);
-        // Neighbours after skipping points too close together.
         const far_next = try g.arena.alloc(usize, points.len);
         const far_prev = try g.arena.alloc(usize, points.len);
         for (far_next, far_prev, 0..) |*n, *p, i| {
@@ -669,7 +619,6 @@ const Glyph = struct {
                 if (next == first) break;
             }
         }
-        // Runs of slanted vectors in one quadrant act as a single long one.
         for (points, 0..) |*p, i| {
             if (p.weak or p.in != .none or p.out != .none) continue;
             const n = far_next[i];
@@ -702,7 +651,6 @@ const Glyph = struct {
         }
     }
 
-    /// Collects runs of points that move horizontally.
     fn computeSegments(g: *Glyph) Allocator.Error!void {
         const points = g.points;
         for (points) |*p| {
@@ -735,7 +683,6 @@ const Glyph = struct {
             var current: ?Extent = null;
             var previous: ?Extent = null;
             if (points[points[at].prev].out.horizontal() and points[at].out.horizontal()) {
-                // Already inside a segment: go back to where it starts.
                 const stop = at;
                 while (true) {
                     at = points[at].prev;
@@ -773,7 +720,6 @@ const Glyph = struct {
                             e.store(s, flat_threshold);
                             previous = e.*;
                         } else {
-                            // It starts where the previous one ended: merge them.
                             const before = &segments.items[n - 2];
                             const old = &previous.?;
                             if (points[before.last].in == p.in) {
@@ -839,7 +785,6 @@ const Glyph = struct {
                 }
             }
         }
-        // Lengthen segments whose neighbours continue outwards, to tell serifs.
         for (segments.items) |*s| {
             const first = points[s.first].v;
             const last = points[s.last].v;
@@ -855,7 +800,6 @@ const Glyph = struct {
         }
     }
 
-    /// Pairs facing segments into strokes.
     fn linkSegments(g: *Glyph, widths: []const i64) void {
         const segments = g.segments.items;
         const max_width = if (widths.len > 0) widths[widths.len - 1] else 0;
@@ -892,7 +836,6 @@ const Glyph = struct {
         }
     }
 
-    /// Pairs facing segments, taking strokes that cross others into account.
     fn linkSegmentsCjk(g: *Glyph) void {
         const segments = g.segments.items;
         const len_threshold = @divTrunc(8 * g.upem, 2048);
@@ -913,7 +856,6 @@ const Glyph = struct {
                 }
             }
         }
-        // A thin stroke inside of a thicker pair wins, or both lose.
         for (segments, 0..) |*a, i| {
             if (a.score >= dist_threshold) continue;
             const a_link = a.link orelse continue;
@@ -950,8 +892,6 @@ const Glyph = struct {
         }
     }
 
-    /// Finds the nearest edge a segment fits on, for CJK. The other sides of the
-    /// strokes must be near each other as well.
     fn matchingEdge(g: *Glyph, s: *const Segment, threshold: i64) ?*Edge {
         const segments = g.segments.items;
         var best: ?*Edge = null;
@@ -975,7 +915,6 @@ const Glyph = struct {
         return best;
     }
 
-    /// Groups segments at the same height into edges, ordered bottom to top.
     fn computeEdges(g: *Glyph, m: *const Metrics) Allocator.Error!void {
         const segments = g.segments.items;
         const scale = g.y_scale;
@@ -983,7 +922,6 @@ const Glyph = struct {
         const nearness = @divTrunc(m.standard_width, 5);
         const distance_threshold = if (g.cjk and fixed.mul(nearness, scale) <= 16) nearness else fixed.div(@min(16, fixed.mul(nearness, scale)), scale);
         const edges = &g.edges;
-        // Points without a direction only join edges that exist by then.
         for ([_]bool{ false, true }) |directionless| for (segments, 0..) |*s, i| {
             if ((s.dir == .none and !g.cjk) != directionless) continue;
             if (!directionless and !g.cjk and s.delta > width_threshold) continue;
@@ -1037,13 +975,11 @@ const Glyph = struct {
         }
     }
 
-    /// Finds the closest blue zone for every edge.
     fn computeBlueEdges(g: *Glyph, scaled: *const Scaled) void {
         for (g.edges.items) |*e| {
             var best = @min(32, fixed.mul(@divTrunc(g.upem, 40), scaled.scale));
             for (scaled.blues[0..scaled.count]) |b| {
                 if (!b.active) continue;
-                // Tops are drawn against the major direction, bottoms along it.
                 if (b.flags.top == (e.dir == g.major)) continue;
                 if (g.cjk) {
                     const over = @abs(e.fpos - b.ref) > @abs(e.fpos - b.shoot);
@@ -1092,7 +1028,6 @@ const Glyph = struct {
         g.alignWeakPoints();
     }
 
-    /// The main step: decides where every edge goes.
     fn fitEdges(g: *Glyph) void {
         const edges = g.edges.items;
         var anchor: ?usize = null;
@@ -1134,7 +1069,6 @@ const Glyph = struct {
             if (anchor != null and other.done) {
                 e.pos = other.pos - len;
             } else if (len < 96) {
-                // Center thin strokes on, or between, pixel rows.
                 const center = origin + (len >> 1);
                 var at = round(center);
                 const up: i64, const down: i64 = if (len <= 64) .{ 32, 32 } else .{ 38, 26 };
@@ -1154,7 +1088,6 @@ const Glyph = struct {
             if (anchor == null) {
                 anchor = i;
                 e.done = true;
-                // The linked edge is visited again, and then keeps its distance.
                 continue;
             }
             e.done = true;
@@ -1203,13 +1136,11 @@ const Glyph = struct {
         }
     }
 
-    /// Moves strokes that are not on blue zones, and whatever hangs on to them.
     fn fitStrokesCjk(g: *Glyph, anchored: bool) void {
         const edges = g.edges.items;
         var leftovers: usize = 0;
         var any = anchored;
         var last_stroke: ?i64 = null;
-        // Sideways, later strokes move along with the first one.
         var carried: i64 = 0;
         for (edges, 0..) |*e, i| {
             if (e.done) continue;
@@ -1269,8 +1200,6 @@ const Glyph = struct {
         }
     }
 
-    /// Keeps the third stroke of shapes like the letter m as far from the second as
-    /// that is from the first.
     fn evenOut(edges: []Edge) void {
         const at: [3]usize = switch (edges.len) {
             6 => .{ 0, 2, 4 },
@@ -1291,8 +1220,6 @@ const Glyph = struct {
         }
     }
 
-    /// How far to move a stroke so that one of its sides meets a pixel border, as
-    /// far as that improves it.
     fn strokeShift(bottom: i64, len: i64, gap: i64) i64 {
         const threshold: i64 = 64 - gap;
         const below1 = bottom & 63;
@@ -1320,7 +1247,6 @@ const Glyph = struct {
         return std.math.clamp(shift, -14, 14);
     }
 
-    /// Stops an edge from passing the one below, unless its stroke would vanish.
     fn keepOrder(g: *Glyph, i: usize) void {
         const edges = g.edges.items;
         if (i == 0 or edges[i].pos >= edges[i - 1].pos) return;
@@ -1328,7 +1254,6 @@ const Glyph = struct {
         if (@abs(edges[l].pos - edges[i - 1].pos) > 16) edges[i].pos = edges[i - 1].pos;
     }
 
-    /// Whether another edge lies between a supposed serif and its base.
     fn separated(g: *Glyph, bottom: usize, top: usize) bool {
         const range = g.edgeRange(bottom);
         const other = g.edgeRange(top);
@@ -1349,7 +1274,6 @@ const Glyph = struct {
         return .{ std.mem.min(i64, &v), std.mem.max(i64, &v) };
     }
 
-    /// Places remaining significant points in proportion between edges.
     fn alignStrongPoints(g: *Glyph) void {
         const edges = g.edges.items;
         if (edges.len == 0) return;
@@ -1376,7 +1300,6 @@ const Glyph = struct {
         }
     }
 
-    /// Moves all other points along with their neighbours on the contour.
     fn alignWeakPoints(g: *Glyph) void {
         for (g.contours) |c| {
             const points = g.points[c.start..c.end];

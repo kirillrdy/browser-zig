@@ -1,8 +1,3 @@
-//! TrueType font parsing: character mapping, metrics, kerning and outlines.
-//!
-//! Fonts are untrusted input. Reads outside the file yield zero instead of
-//! failing, so a corrupt font renders wrongly but cannot crash.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Outline = @import("Outline.zig");
@@ -11,23 +6,19 @@ const EmbeddedBitmaps = @import("EmbeddedBitmaps.zig");
 
 const TrueType = @This();
 
-/// The whole file, and where in it this font's table directory starts.
 data: []const u8,
 directory: Table,
 glyf: Table,
 loca: Table,
-/// Cubic outlines, which replace `glyf`.
 cff2: ?Cff2,
 bitmaps: ?EmbeddedBitmaps,
 hmtx: Table,
 kern: Table,
-/// The chosen cmap subtable, starting at its format field.
 cmap: Table,
 long_loca: bool,
 glyph_count: u32,
 h_metric_count: u32,
 units_per_em: f32,
-/// Positive distances from the baseline, in font units.
 ascent: f32,
 descent: f32,
 line_gap: f32,
@@ -58,9 +49,7 @@ pub const Table = struct {
 pub const Error = error{UnsupportedFont};
 
 pub const Options = struct {
-    /// Which font of a collection to use.
     member: u32 = 0,
-    /// Weight for variable fonts. Only fonts with `CFF2` outlines vary.
     weight: f32 = 400,
 };
 
@@ -68,7 +57,7 @@ pub fn init(data: []const u8, options: Options) Error!TrueType {
     const whole: Table = .{ .bytes = data };
     const directory = whole.from(directoryOffset(whole, options.member));
     switch (directory.u32At(0)) {
-        0x00010000, 0x74727565, 0x4F54544F => {}, // 1.0, "true" or "OTTO"
+        0x00010000, 0x74727565, 0x4F54544F => {},
         else => return error.UnsupportedFont,
     }
     const file: Tables = .{ .file = whole, .directory = directory };
@@ -102,9 +91,8 @@ pub fn init(data: []const u8, options: Options) Error!TrueType {
     };
 }
 
-/// Where the table directory of a font starts, which is 0 outside collections.
 pub fn directoryOffset(file: Table, member: u32) usize {
-    if (file.u32At(0) != 0x74746366) return 0; // "ttcf"
+    if (file.u32At(0) != 0x74746366) return 0;
     return file.u32At(12 + @as(usize, member) * 4);
 }
 
@@ -128,8 +116,6 @@ pub fn findTable(f: *const TrueType, tag: *const [4]u8) ?Table {
     return (Tables{ .file = .{ .bytes = f.data }, .directory = f.directory }).find(tag);
 }
 
-/// Position on each variation axis for a weight, with other axes at their
-/// defaults.
 fn axisCoordinates(file: Tables, weight: f32) [Cff2.max_axes]f32 {
     var out: [Cff2.max_axes]f32 = @splat(0);
     const fvar = file.find("fvar") orelse return out;
@@ -138,7 +124,7 @@ fn axisCoordinates(file: Tables, weight: f32) [Cff2.max_axes]f32 {
         const axis = fvar.from(@as(usize, fvar.u16At(4)) + i * fvar.u16At(10));
         const pairs = mapping.u16At(0);
         defer mapping = mapping.from(2 + @as(usize, pairs) * 4);
-        if (axis.u32At(0) != 0x77676874) continue; // "wght"
+        if (axis.u32At(0) != 0x77676874) continue;
         const least = fixed(axis, 4);
         const default = fixed(axis, 8);
         const most = fixed(axis, 12);
@@ -156,7 +142,6 @@ fn axisCoordinates(file: Tables, weight: f32) [Cff2.max_axes]f32 {
             v = a + (f2dot14(mapping, 4 + k * 4) - a) * (v - from) / (to - from);
             break;
         }
-        // Stored with 14 fractional bits.
         out[i] = @round(v * 16384) / 16384;
     }
     return out;
@@ -176,7 +161,7 @@ fn chooseCmap(cmap: Table) ?Table {
         if (!unicode) continue;
         const sub = cmap.from(record.u32At(4));
         switch (sub.u16At(0)) {
-            12 => return sub, // Covers everything format 4 does, and more.
+            12 => return sub,
             4 => best = sub,
             else => {},
         }
@@ -184,7 +169,6 @@ fn chooseCmap(cmap: Table) ?Table {
     return best;
 }
 
-/// Glyph index for a codepoint, or 0 when the font lacks it.
 pub fn glyphIndex(f: *const TrueType, cp: u21) u16 {
     const t = f.cmap;
     if (t.u16At(0) == 12) {
@@ -207,7 +191,7 @@ pub fn glyphIndex(f: *const TrueType, cp: u21) u16 {
     const seg_x2: usize = t.u16At(6) & ~@as(u16, 1);
     var lo: usize = 0;
     var hi: usize = seg_x2 / 2;
-    while (lo < hi) { // First segment whose end is >= cp.
+    while (lo < hi) {
         const mid = (lo + hi) / 2;
         if (t.u16At(14 + mid * 2) < cp) lo = mid + 1 else hi = mid;
     }
@@ -222,7 +206,6 @@ pub fn glyphIndex(f: *const TrueType, cp: u21) u16 {
     return if (glyph == 0) 0 else glyph +% delta;
 }
 
-/// Advance width in font units.
 pub fn advance(f: *const TrueType, glyph: u16) f32 {
     const i = @min(glyph, f.h_metric_count - 1);
     return @floatFromInt(f.hmtx.u16At(@as(usize, i) * 4));
@@ -232,11 +215,9 @@ pub fn bitmap(f: *const TrueType, glyph: u16) ?EmbeddedBitmaps.Glyph {
     return if (f.bitmaps) |b| b.find(glyph) else null;
 }
 
-/// Kerning adjustment in font units, from the legacy `kern` table.
 pub fn kerning(f: *const TrueType, left: u16, right: u16) f32 {
     const t = f.kern;
     if (t.bytes.len < 18 or t.u16At(0) != 0) return 0;
-    // Only the first subtable, when horizontal and in format 0.
     if (t.u16At(8) & 0xFF07 != 1) return 0;
     const key = @as(u32, left) << 16 | right;
     var lo: usize = 0;
@@ -263,7 +244,6 @@ const Transform = struct {
         return .{ t.a * x + t.c * y + t.x, t.b * x + t.d * y + t.y };
     }
 
-    /// The transform that applies `inner` first, then `t`.
     fn compose(t: Transform, inner: Transform) Transform {
         const origin = t.apply(inner.x, inner.y);
         return .{
@@ -277,7 +257,6 @@ const Transform = struct {
     }
 };
 
-/// Loads a glyph's outline in font units, with its left bearing applied.
 pub fn load(f: *const TrueType, arena: Allocator, glyph: u16) Allocator.Error!Outline {
     var builder: Builder = .{ .arena = arena };
     try f.addGlyph(&builder, glyph, .{}, 64);
@@ -299,7 +278,6 @@ const Builder = struct {
     arena: Allocator,
     points: std.ArrayList(Outline.Point) = .empty,
     ends: std.ArrayList(u32) = .empty,
-    /// Bounds the total number of components, not only their nesting.
     budget: usize = 64,
 };
 
@@ -340,7 +318,7 @@ fn addCompound(f: *const TrueType, out: *Builder, t: Table, transform: Transform
             inner.y = @floatFromInt(@as(i8, @bitCast(t.u8At(at + 1))));
             at += 2;
         }
-        if (flags & 0x2 == 0) { // Point matching is unused in practice.
+        if (flags & 0x2 == 0) {
             inner.x = 0;
             inner.y = 0;
         }
@@ -372,7 +350,7 @@ fn addSimple(out: *Builder, t: Table, contours: usize, transform: Transform) All
     if (contours == 0) return;
     const count = @as(usize, t.u16At(10 + (contours - 1) * 2)) + 1;
     var at = 10 + contours * 2;
-    at += 2 + @as(usize, t.u16At(at)); // Skip hinting instructions.
+    at += 2 + @as(usize, t.u16At(at));
     if (at >= t.bytes.len) return;
 
     const base: u32 = @intCast(out.points.items.len);

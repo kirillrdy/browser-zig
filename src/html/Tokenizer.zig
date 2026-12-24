@@ -1,6 +1,3 @@
-//! HTML tokenizer. Follows the WHATWG state machine's observable behaviour, but
-//! is written as direct recursive scanning over a complete input buffer.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("../dom.zig");
@@ -12,14 +9,10 @@ const Tokenizer = @This();
 arena: Allocator,
 input: []const u8,
 pos: usize = 0,
-/// How to scan the next text run. Set by the tree builder after it inserts an
-/// element with special content, and cleared when its end tag is found.
 raw: ?Raw = null,
 
 pub const Raw = struct {
-    /// Tag name whose end tag terminates the raw text.
     end_tag: []const u8,
-    /// RCDATA (title, textarea) decodes character references; RAWTEXT does not.
     decode: bool,
 };
 
@@ -50,7 +43,6 @@ pub fn next(t: *Tokenizer) Allocator.Error!Token {
     if (t.pos >= t.input.len) return .eof;
     if (t.input[t.pos] == '<') if (try t.markup()) |token| return token;
 
-    // A '<' that did not start markup is literal text, so begin the search past it.
     const start = t.pos;
     var end = start + 1;
     while (std.mem.findScalarPos(u8, t.input, end, '<')) |i| {
@@ -67,7 +59,6 @@ pub fn next(t: *Tokenizer) Allocator.Error!Token {
     return .{ .text = try t.decode(t.input[start..end], false) };
 }
 
-/// Position of the `</name` that closes a raw text element, or end of input.
 fn findRawEnd(t: *Tokenizer, name: []const u8) usize {
     var i = t.pos;
     while (std.mem.findPos(u8, t.input, i, "</")) |at| : (i = at + 2) {
@@ -99,7 +90,7 @@ fn markup(t: *Tokenizer) Allocator.Error!?Token {
                     else => .eof,
                 };
             }
-            if (rest[1] == '>') { // "</>" is dropped entirely.
+            if (rest[1] == '>') {
                 t.pos += 3;
                 return try t.next();
             }
@@ -124,7 +115,6 @@ fn bogusComment(t: *Tokenizer, skip: usize) Token {
 
 fn comment(t: *Tokenizer) Token {
     const start = t.pos + 4;
-    // "<!-->" and "<!--->" are complete, empty comments.
     inline for (.{ ">", "->" }) |abrupt| {
         if (std.mem.startsWith(u8, t.input[start..], abrupt)) {
             t.pos = start + abrupt.len;
@@ -162,8 +152,6 @@ fn skipWhitespace(t: *Tokenizer) void {
     t.pos = std.mem.findNonePos(u8, t.input, t.pos, whitespace) orelse t.input.len;
 }
 
-/// Scans a tag from its name onward. Input that ends inside the tag is
-/// discarded, yielding `.eof`.
 fn startTag(t: *Tokenizer) Allocator.Error!Token {
     const name_start = t.pos;
     t.pos = std.mem.findAnyPos(u8, t.input, t.pos, whitespace ++ "/>") orelse t.input.len;
@@ -191,7 +179,6 @@ fn startTag(t: *Tokenizer) Allocator.Error!Token {
 
 fn attribute(t: *Tokenizer, tag: *Token.StartTag) Allocator.Error!void {
     const start = t.pos;
-    // A leading '=' belongs to the name, hence the +1.
     t.pos = std.mem.findAnyPos(u8, t.input, start + 1, whitespace ++ "/>=") orelse t.input.len;
     const name = try std.ascii.allocLowerString(t.arena, t.input[start..t.pos]);
     t.skipWhitespace();
@@ -218,8 +205,6 @@ fn attribute(t: *Tokenizer, tag: *Token.StartTag) Allocator.Error!void {
     try tag.attributes.append(t.arena, .{ .name = name, .value = value });
 }
 
-/// Replaces character references and normalizes newlines. Returns `text` itself
-/// when there is nothing to change.
 fn decode(t: *Tokenizer, text: []const u8, in_attribute: bool) Allocator.Error![]const u8 {
     var i = std.mem.findAny(u8, text, "&\r\x00") orelse return text;
     var out: std.ArrayList(u8) = try .initCapacity(t.arena, text.len);
@@ -241,7 +226,6 @@ fn decode(t: *Tokenizer, text: []const u8, in_attribute: bool) Allocator.Error![
     return out.items;
 }
 
-/// Decodes one reference at the start of `text`; returns the bytes consumed.
 fn reference(t: *Tokenizer, text: []const u8, in_attribute: bool, out: *std.ArrayList(u8)) Allocator.Error!usize {
     if (text.len > 2 and text[1] == '#') {
         const hex = text[2] == 'x' or text[2] == 'X';
@@ -260,7 +244,6 @@ fn reference(t: *Tokenizer, text: []const u8, in_attribute: bool, out: *std.Arra
     } else if (entities.longestMatch(text[1..])) |m| {
         const after = 1 + m.len;
         const terminated = text[after - 1] == ';';
-        // In attributes "&copy=1" is almost certainly a query string.
         const literal = in_attribute and !terminated and after < text.len and
             (text[after] == '=' or std.ascii.isAlphanumeric(text[after]));
         if (!literal) {
@@ -273,7 +256,6 @@ fn reference(t: *Tokenizer, text: []const u8, in_attribute: bool, out: *std.Arra
 }
 
 fn sanitize(value: u32) u21 {
-    // Numeric references in the C1 range are really windows-1252 bytes.
     return switch (value) {
         0, 0xD800...0xDFFF => 0xFFFD,
         0x80...0x9F => windows_1252[value - 0x80],

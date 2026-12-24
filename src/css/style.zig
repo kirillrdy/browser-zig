@@ -1,5 +1,3 @@
-//! Computed styles: interprets declaration values and runs the cascade.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("../dom.zig");
@@ -15,7 +13,6 @@ pub const Length = values.Length;
 
 pub const Property = enum {
     custom,
-    // Longhands.
     display,
     color,
     background_color,
@@ -94,7 +91,6 @@ pub const Property = enum {
     grid_template_columns,
     grid_column_start,
     grid_column_end,
-    // SVG.
     fill,
     fill_opacity,
     fill_rule,
@@ -102,7 +98,6 @@ pub const Property = enum {
     stroke_opacity,
     stroke_width,
     shape_rendering,
-    // Shorthands.
     background,
     font,
     text_decoration,
@@ -125,7 +120,6 @@ pub const Property = enum {
     grid_gap,
     grid_column,
     inset,
-    // Logical properties, mapped assuming horizontal left-to-right text.
     margin_block,
     margin_inline,
     padding_block,
@@ -180,19 +174,14 @@ pub const FlexDirection = enum {
     }
 };
 pub const FlexWrap = enum { nowrap, wrap, wrap_reverse };
-/// Placement along an axis. `normal` means `start` or `stretch`, depending on
-/// the property.
 pub const Align = enum { auto, normal, start, end, center, stretch, baseline, space_between, space_around, space_evenly };
 
-/// The color of an SVG shape.
 pub const Paint = union(enum) { none, current, color: Color };
 
-/// Null dimensions are `auto`.
 pub const BackgroundSize = union(enum) { contain, cover, size: [2]Length };
 
 pub const Track = union(enum) { auto, fraction: f32, length: Length };
 
-/// Where a grid item sits: a 1-based line, or a number of tracks to span.
 pub const GridLine = union(enum) { auto, line: i16, span: u16 };
 
 pub const WhiteSpace = enum {
@@ -220,11 +209,9 @@ pub const Side = enum(u2) { top, right, bottom, left };
 pub const Border = struct {
     width: f32 = 3,
     style: BorderStyle = .none,
-    /// Null means `currentcolor`.
     color: ?Color = null,
 
     pub fn used(b: Border) f32 {
-        // Whole pixels, but never rounded away.
         return if (b.style == .none or b.width <= 0) 0 else @max(1, @floor(b.width));
     }
 };
@@ -236,7 +223,6 @@ pub const Style = struct {
     font_size: f32 = 16,
     font_weight: u16 = 400,
     italic: bool = false,
-    /// Raw comma-separated family list.
     font_family: []const u8 = "serif",
     line_height: LineHeight = .normal,
     text_align: TextAlign = .left,
@@ -253,22 +239,17 @@ pub const Style = struct {
     width: Length = .auto,
     height: Length = .auto,
     min_width: Length = .auto,
-    /// `.auto` stands for `none`.
     max_width: Length = .auto,
     min_height: Length = .auto,
-    /// `.auto` stands for `none`.
     max_height: Length = .auto,
     margin: [4]Length = @splat(.zero),
     padding: [4]Length = @splat(.zero),
     border: [4]Border = @splat(.{}),
-    /// Clockwise from the top left.
     radius: [4]Length = @splat(.zero),
-    /// Address of the image as written.
     background_image: ?[]const u8 = null,
     background_size: BackgroundSize = .{ .size = .{ .auto, .auto } },
     background_repeat: [2]bool = .{ true, true },
     background_position: [2]Length = .{ .zero, .zero },
-    /// Whether content that overflows is cut off.
     clip: bool = false,
     float: Float = .none,
     clear: Clear = .none,
@@ -276,7 +257,6 @@ pub const Style = struct {
     inset: [4]Length = @splat(.auto),
     object_fit: ObjectFit = .fill,
     invert: bool = false,
-    /// Text of a pseudo-element, which exists only if this is set.
     content: ?[]const u8 = null,
     flex_direction: FlexDirection = .row,
     flex_wrap: FlexWrap = .nowrap,
@@ -299,7 +279,6 @@ pub const Style = struct {
     crisp_edges: bool = false,
     custom: ?*const CustomProperties = null,
 
-    /// A fresh style for a child: inherited properties copied, others initial.
     pub fn inherit(parent: *const Style) Style {
         return .{
             .color = parent.color,
@@ -309,8 +288,6 @@ pub const Style = struct {
             .font_family = parent.font_family,
             .line_height = parent.line_height,
             .text_align = parent.text_align,
-            // Decorations propagate to descendants rather than inherit, but the
-            // visible result is the same in the common cases.
             .underline = parent.underline,
             .line_through = parent.line_through,
             .text_transform = parent.text_transform,
@@ -336,7 +313,6 @@ pub const Style = struct {
     }
 };
 
-/// Custom properties set on one element, chained to those it inherits.
 pub const CustomProperties = struct {
     parent: ?*const CustomProperties,
     map: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -350,10 +326,8 @@ pub const CustomProperties = struct {
 
 pub const Viewport = struct { width: f32, height: f32 };
 
-/// The styles of one element.
 pub const Computed = struct {
     style: *const Style,
-    /// Set when the pseudo-element is to be generated.
     before: ?*const Style = null,
     after: ?*const Style = null,
 };
@@ -365,7 +339,6 @@ pub const Sheets = struct {
     author: []const parser.Stylesheet,
 };
 
-/// Computes a style for every element in the document.
 pub fn computeStyles(
     arena: Allocator,
     document: *const dom.Document,
@@ -383,7 +356,6 @@ pub fn computeStyles(
 
 const Origin = enum(u2) { user_agent, hint, author, inline_style };
 
-/// One selector of one rule, filed under its most selective key.
 const Candidate = struct {
     selector: *const selector.Selector,
     declarations: []const parser.Declaration,
@@ -395,7 +367,6 @@ const Bucket = std.StringHashMapUnmanaged(std.ArrayList(Candidate));
 
 const Matched = struct {
     declaration: *const parser.Declaration,
-    /// Sort key: importance, origin, specificity, then source order.
     key: u128,
 };
 
@@ -410,14 +381,12 @@ const Cascade = struct {
     order: u32 = 0,
     root_font_size: f32 = 16,
     matched: std.ArrayList(Matched) = .empty,
-    /// Which part of an element is being styled.
     pseudo: selector.PseudoElement = .none,
     has_pseudo_elements: bool = false,
 
     fn addSheet(c: *Cascade, sheet: *const parser.Stylesheet, origin: Origin) Allocator.Error!void {
         const active = try c.arena.alloc(bool, sheet.media.len);
         for (sheet.media, active) |m, *a| {
-            // Parents always precede their children in the list.
             a.* = (if (m.parent) |p| active[p] else true) and media.matches(m.query, c.viewport);
         }
         for (sheet.rules) |*rule| {
@@ -484,7 +453,6 @@ const Cascade = struct {
         if (pseudo == .none) if (node.attr("style")) |text| {
             try c.addDeclarations(try parser.parseDeclarations(c.arena, text), .inline_style, .{}, 0);
         };
-        // Stable, so that declarations within one block keep their order.
         std.sort.block(Matched, c.matched.items, {}, struct {
             fn lessThan(_: void, a: Matched, b: Matched) bool {
                 return a.key < b.key;
@@ -500,7 +468,6 @@ const Cascade = struct {
             .parent = parent,
             .units = .{ .em = parent.font_size, .rem = if (is_root) 16 else c.root_font_size, .viewport = c.viewport },
         };
-        // Font size first, because every other `em` depends on it.
         inline for (.{ true, false }) |font_pass| {
             for (c.matched.items) |m| {
                 const d = m.declaration;
@@ -535,7 +502,6 @@ const Cascade = struct {
         order: u32,
     ) Allocator.Error!void {
         for (declarations) |*d| {
-            // For important declarations the origin order is reversed.
             const level: u128 = if (d.important) @as(u8, 7) - @backingInt(origin) else @backingInt(origin);
             const important_inline: u128 = if (d.important and origin == .inline_style) 1 else 0;
             const spec: u32 = @bitCast(specificity);
@@ -565,10 +531,8 @@ const Cascade = struct {
 
 const max_substitution = 16 * 1024;
 
-/// Expands `var()` references. Returns null when one is undefined without a
-/// fallback, which makes the declaration invalid.
 fn substitute(arena: Allocator, text: []const u8, custom: ?*const CustomProperties, depth: usize) Allocator.Error!?[]const u8 {
-    if (depth > 12) return null; // Also catches reference cycles.
+    if (depth > 12) return null;
     var out: std.ArrayList(u8) = .empty;
     var pos: usize = 0;
     while (std.mem.findPos(u8, text, pos, "var(")) |at| {
@@ -593,7 +557,6 @@ const Applier = struct {
     style: *Style,
     parent: *const Style,
     units: values.Units,
-    /// While set, only the font size may be written.
     font_pass: bool = false,
 
     fn apply(a: *Applier, property: Property, value: []const u8) Allocator.Error!void {
@@ -632,7 +595,6 @@ const Applier = struct {
                 };
             },
             .border_radius => {
-                // The vertical radii after a slash are taken to be the same.
                 const slash = std.mem.findScalar(u8, value, '/') orelse value.len;
                 try a.sides(.{ .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius }, parser.trim(value[0..slash]));
             },
@@ -663,7 +625,6 @@ const Applier = struct {
         }
     }
 
-    /// Handles the CSS-wide keywords for a longhand; returns whether it did.
     fn wide(a: *Applier, property: Property, value: []const u8) bool {
         const initial: Style = .{};
         const eql = std.ascii.eqlIgnoreCase;
@@ -728,7 +689,6 @@ const Applier = struct {
             return;
         }
 
-        // The colour lives in the last layer.
         var start: usize = 0;
         while (true) {
             const end = parser.scanTo(value, start, ",");
@@ -748,7 +708,6 @@ const Applier = struct {
             if (color_mod.parse(part)) |c| result = c;
             if (parseUrl(part)) |url| a.style.background_image = url;
             if (std.ascii.findIgnoreCase(part, "repeat") != null) try a.longhand(.background_repeat, part);
-            // `position / size`, with or without spaces around the slash.
             if (part[0] == '(' or std.mem.findScalar(u8, part, '(') != null) continue;
             var words = std.mem.splitScalar(u8, part, '/');
             var first = true;
@@ -765,7 +724,6 @@ const Applier = struct {
         if (size.items.len > 0) try a.longhand(.background_size, parser.trim(size.items));
     }
 
-    /// `none | auto | <grow> <shrink>? <basis>?`
     fn flex(a: *Applier, value: []const u8) Allocator.Error!void {
         if (a.font_pass) return;
         if (values.isWideKeyword(value)) {
@@ -774,7 +732,6 @@ const Applier = struct {
         }
         var numbers: [2]f32 = .{ 1, 1 };
         var count: usize = 0;
-        // Leaving the basis out makes it zero.
         var basis: Length = .zero;
         if (std.ascii.eqlIgnoreCase(value, "none")) {
             numbers = .{ 0, 0 };
@@ -794,7 +751,6 @@ const Applier = struct {
         a.style.flex_basis = basis;
     }
 
-    /// `[style || variant || weight || stretch]? size[/line-height]? family`
     fn font(a: *Applier, value: []const u8) Allocator.Error!void {
         if (values.isWideKeyword(value)) {
             for ([_]Property{ .font_size, .font_weight, .font_style, .font_family, .line_height }) |p| try a.apply(p, value);
@@ -806,7 +762,6 @@ const Applier = struct {
         while (it.next()) |part| {
             const slash = std.mem.findScalar(u8, part, '/') orelse part.len;
             const size = parseFontSize(part[0..slash], a.units, a.parent.font_size);
-            // A bare number here is a weight: sizes need a unit.
             const is_number = if (std.fmt.parseFloat(f32, part)) |_| true else |_| false;
             if (size == null or is_number) {
                 if (std.ascii.eqlIgnoreCase(part, "italic") or std.ascii.eqlIgnoreCase(part, "oblique")) slant = part;
@@ -834,7 +789,6 @@ const Applier = struct {
             .color => s.color = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) a.parent.color else color_mod.parse(value) orelse return,
             .background_color => s.background = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) s.color else color_mod.parse(value) orelse return,
             .font_size => {
-                // Written in the first pass; the second would see the wrong `em`.
                 if (a.font_pass) s.font_size = parseFontSize(value, a.units, a.parent.font_size) orelse return;
             },
             .font_weight => s.font_weight = parseFontWeight(value, a.parent.font_weight) orelse return,
@@ -929,7 +883,6 @@ const Applier = struct {
             .overflow_x, .overflow_y => {
                 const Keyword = enum { visible, hidden, scroll, auto, clip, overlay };
                 const k = keyword(Keyword, value) orelse return;
-                // Clipping one axis turns `visible` on the other into `auto`.
                 if (k != .visible) s.clip = true else if (property == .overflow_x) s.clip = false;
             },
             .float => {
@@ -970,10 +923,9 @@ const Applier = struct {
             .fill_opacity => s.fill_opacity = parseOpacity(value) orelse return,
             .stroke_opacity => s.stroke_opacity = parseOpacity(value) orelse return,
             .fill_rule => s.fill_evenodd = std.ascii.eqlIgnoreCase(value, "evenodd"),
-            // Lengths in SVG may leave out the unit.
             .stroke_width => s.stroke_width = std.fmt.parseFloat(f32, value) catch plainPx(value, a.units) orelse return,
             .shape_rendering => s.crisp_edges = std.ascii.eqlIgnoreCase(value, "crispedges") or std.ascii.eqlIgnoreCase(value, "optimizespeed"),
-            else => unreachable, // Shorthands are expanded in `apply`.
+            else => unreachable,
         }
     }
 };
@@ -1048,8 +1000,6 @@ fn copy(dst: *Style, src: *const Style, property: Property) void {
     }
 }
 
-/// Children of flex and grid containers, floats and absolutely positioned
-/// boxes are always block-level.
 fn blockify(style: *Style, parent: *const Style) void {
     const in_flex = switch (parent.display) {
         .flex, .inline_flex, .grid, .inline_grid => true,
@@ -1065,9 +1015,6 @@ fn blockify(style: *Style, parent: *const Style) void {
     };
 }
 
-// --- Value parsing ---
-
-/// The address inside `url(...)`.
 fn parseUrl(value: []const u8) ?[]const u8 {
     if (value.len < 5 or !std.ascii.startsWithIgnoreCase(value, "url(") or value[value.len - 1] != ')') return null;
     const inner = parser.trim(value[4 .. value.len - 1]);
@@ -1090,15 +1037,12 @@ fn parsePosition(word: []const u8, units: values.Units) ?Length {
     return .{ .value = .{ .percent = percent } };
 }
 
-/// Only `invert()` by the full amount is supported.
 fn parseInvert(value: []const u8) bool {
     if (!std.ascii.startsWithIgnoreCase(value, "invert(")) return false;
     const amount = parser.trim(std.mem.trimEnd(u8, value["invert(".len..], ")"));
     return amount.len == 0 or std.mem.eql(u8, amount, "1") or std.mem.eql(u8, amount, "100%");
 }
 
-/// Joins the strings of a `content` value. Null if it has none, as with
-/// counters and images.
 fn parseContent(arena: Allocator, value: []const u8) Allocator.Error!?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var it: parser.ValueIterator = .{ .text = value };
@@ -1169,18 +1113,16 @@ fn parseGridLine(value: []const u8) ?GridLine {
     return if (n == 0) null else .{ .line = std.math.clamp(n, -max_tracks, max_tracks) };
 }
 
-/// Upper bound on the columns of a grid.
 pub const max_tracks = 100;
 
 fn parseTracks(arena: Allocator, value: []const u8, units: values.Units) Allocator.Error!?[]const Track {
     var out: std.ArrayList(Track) = .empty;
     var it: parser.ValueIterator = .{ .text = value };
     while (it.next()) |part| {
-        if (part[0] == '[') continue; // Line names.
+        if (part[0] == '[') continue;
         if (std.ascii.startsWithIgnoreCase(part, "repeat(") and part[part.len - 1] == ')') {
             const inner = part["repeat(".len .. part.len - 1];
             const comma = std.mem.findScalar(u8, inner, ',') orelse return null;
-            // `auto-fill` depends on the container's size and is not supported.
             const n = std.fmt.parseInt(u16, parser.trim(inner[0..comma]), 10) catch return null;
             const tracks = (try parseTracks(arena, parser.trim(inner[comma + 1 ..]), units)) orelse return null;
             for (0..@min(n, max_tracks)) |_| try out.appendSlice(arena, tracks);
@@ -1192,7 +1134,6 @@ fn parseTracks(arena: Allocator, value: []const u8, units: values.Units) Allocat
 
 fn parseTrack(value: []const u8, units: values.Units) ?Track {
     if (std.ascii.startsWithIgnoreCase(value, "minmax(") and value[value.len - 1] == ')') {
-        // The upper limit decides in the common cases.
         const comma = parser.scanTo(value, "minmax(".len, ",");
         if (comma >= value.len) return null;
         return parseTrack(parser.trim(value[comma + 1 .. value.len - 1]), units);
@@ -1203,7 +1144,6 @@ fn parseTrack(value: []const u8, units: values.Units) ?Track {
     return .{ .length = values.parseLength(value, units) orelse return null };
 }
 
-/// Matches an enum whose field names are the CSS keywords with '_' for '-'.
 fn keyword(comptime T: type, value: []const u8) ?T {
     var buf: [24]u8 = undefined;
     if (value.len > buf.len) return null;
@@ -1244,7 +1184,6 @@ fn parseDisplay(value: []const u8) ?Display {
         .grid => .grid,
         .inline_grid => .inline_grid,
         .list_item => .list_item,
-        // Tables are laid out as plain blocks for now.
         else => .block,
     };
 }
@@ -1339,7 +1278,6 @@ fn parseFontWeight(value: []const u8, parent: u16) ?u16 {
     return if (n >= 1 and n <= 1000) @intFromFloat(n) else null;
 }
 
-/// Translates legacy attributes such as `bgcolor` into declarations.
 fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error![]const parser.Declaration {
     var out: std.ArrayList(parser.Declaration) = .empty;
     const e = node.element().?;
@@ -1377,7 +1315,6 @@ fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error![]co
             .size => legacyFontSize(raw) orelse continue,
             .nowrap => "nowrap",
             .width, .height => if (std.mem.endsWith(u8, raw, "%")) raw else try std.fmt.allocPrint(arena, "{s}px", .{raw}),
-            // "bgcolor=ff6600" is accepted without the '#'.
             .bgcolor, .color, .text => if (color_mod.parse(raw) == null) try std.fmt.allocPrint(arena, "#{s}", .{raw}) else raw,
             else => raw,
         };
@@ -1386,7 +1323,6 @@ fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error![]co
     return out.items;
 }
 
-/// SVG elements take many properties as attributes.
 fn svgProperty(e: *const dom.Element, name: []const u8) ?Property {
     if (e.tag != .unknown and e.tag != .svg) return null;
     const property = Property.fromName(name) orelse return null;
@@ -1402,8 +1338,6 @@ fn legacyFontSize(value: []const u8) ?[]const u8 {
     const relative = value[0] == '+' or value[0] == '-';
     return sizes[@intCast(std.math.clamp(if (relative) 3 + n else n, 1, 7) - 1)];
 }
-
-// --- Tests ---
 
 const TestPage = struct {
     arena: std.heap.ArenaAllocator,

@@ -1,6 +1,3 @@
-//! Linux evdev key codes, and the characters they type on a US layout.
-//! The compositor's keymap is ignored for now, so other layouts type as US.
-
 pub const esc = 1;
 pub const backspace = 14;
 pub const enter = 28;

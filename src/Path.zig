@@ -1,5 +1,3 @@
-//! Vector outlines: construction, stroking and filling.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Canvas = @import("Canvas.zig");
@@ -10,13 +8,10 @@ const Path = @This();
 
 gpa: Allocator,
 verbs: std.ArrayList(Verb) = .empty,
-/// Before the transform.
 points: std.ArrayList(Point) = .empty,
 transform: Transform = .{},
 start: Point = .{ 0, 0 },
-/// Current point, before the transform.
 pen: Point = .{ 0, 0 },
-/// Set for shapes that are convex by construction. Rounding can hide that.
 known_convex: bool = false,
 
 pub const Point = [2]f32;
@@ -28,7 +23,6 @@ const Verb = enum {
     cubic,
     close,
 
-    /// How many points it takes.
     pub fn count(v: Verb) usize {
         return switch (v) {
             .move, .line => 1,
@@ -41,7 +35,6 @@ const Verb = enum {
 
 pub const Segment = union(enum) { line: [2]Point, quad: [3]Point, cubic: [4]Point };
 
-/// Yields the outline with every subpath closed by a line if necessary.
 pub const Iterator = struct {
     path: *const Path,
     verb: usize = 0,
@@ -93,13 +86,11 @@ pub const Iterator = struct {
 };
 pub const FillRule = enum { nonzero, evenodd };
 
-/// Maps (x, y) to (a x + c y + e, b x + d y + f).
 pub const Transform = struct {
     a: f32 = 1,
     b: f32 = 0,
     c: f32 = 0,
     d: f32 = 1,
-    /// More precise than the rest, so that moving the origin loses nothing.
     e: f64 = 0,
     f: f64 = 0,
 
@@ -107,7 +98,6 @@ pub const Transform = struct {
         return .{ t.a * p[0] + t.c * p[1] + @as(f32, @floatCast(t.e)), t.b * p[0] + t.d * p[1] + @as(f32, @floatCast(t.f)) };
     }
 
-    /// Applies `inner` first, then `t`.
     pub fn compose(t: Transform, inner: Transform) Transform {
         return .{
             .a = t.a * inner.a + t.c * inner.b,
@@ -119,7 +109,6 @@ pub const Transform = struct {
         };
     }
 
-    /// Average scale factor.
     pub fn scale(t: Transform) f32 {
         return @sqrt(@abs(t.a * t.d - t.b * t.c));
     }
@@ -170,13 +159,10 @@ pub fn close(p: *Path) Allocator.Error!void {
     p.pen = p.start;
 }
 
-/// Adds a quarter of an ellipse, with `corner` where its end tangents meet.
 fn quarter(p: *Path, corner: Point, to: Point) Allocator.Error!void {
     try p.conicTo(corner, to, @sqrt(0.5));
 }
 
-/// Adds a rational quadratic curve, split until the distance to plain ones is at
-/// most a quarter pixel.
 fn conicTo(p: *Path, corner: Point, to: Point, w: f32) Allocator.Error!void {
     const a = p.transform.apply(p.pen);
     const b = p.transform.apply(corner);
@@ -190,7 +176,6 @@ fn conicTo(p: *Path, corner: Point, to: Point, w: f32) Allocator.Error!void {
     try p.conic(p.pen, corner, to, w, depth);
 }
 
-/// Subdivides a rational quadratic curve until plain ones approximate it.
 fn conic(p: *Path, a: Point, b: Point, c: Point, w: f32, depth: u3) Allocator.Error!void {
     if (depth == 0) return p.quadTo(b, c);
     const s = 1 / (1 + w);
@@ -211,7 +196,6 @@ pub fn ellipse(p: *Path, center: Point, rx: f32, ry: f32) Allocator.Error!void {
     try p.close();
 }
 
-/// Left, top, right and bottom if the outline is an upright rectangle.
 pub fn asRect(p: *const Path) ?[4]f32 {
     var corners: [5]Point = undefined;
     var n: usize = 0;
@@ -235,7 +219,6 @@ pub fn asRect(p: *const Path) ?[4]f32 {
     return .{ @min(a[0], c[0]), @min(a[1], c[1]), @max(a[0], c[0]), @max(a[1], c[1]) };
 }
 
-/// Whether the outline is a single loop that always turns the same way.
 pub fn isConvex(p: *const Path) bool {
     for (p.verbs.items, 0..) |verb, i| if (verb == .move and i != 0) return false;
     if (p.known_convex) return true;
@@ -248,7 +231,6 @@ pub fn isConvex(p: *const Path) bool {
     const n = points.len;
     var from = points[0];
     for (1..n + 2) |i| {
-        // Around the loop once, and then the first vector again.
         const to = if (i < n) points[i] else if (i == n) points[0] else blk: {
             const v = first orelse return false;
             break :blk Point{ from[0] + v[0], from[1] + v[1] };
@@ -276,7 +258,6 @@ pub fn isConvex(p: *const Path) bool {
     return turn != 0 and flips[0] <= 3 and flips[1] <= 3;
 }
 
-/// SVG elliptical arc, by conversion to center parameters and cubic pieces.
 pub fn arcTo(p: *Path, radii: Point, rotation: f32, large: bool, sweep: bool, to: Point) Allocator.Error!void {
     var rx = @abs(radii[0]);
     var ry = @abs(radii[1]);
@@ -306,7 +287,6 @@ pub fn arcTo(p: *Path, radii: Point, rotation: f32, large: bool, sweep: bool, to
     if (sweep and delta < 0) delta += tau;
     if (!sweep and delta > 0) delta -= tau;
 
-    // As few conic sections as possible, like Skia.
     const pieces: usize = @intFromFloat(std.math.clamp(@ceil(@abs(delta / (tau / 3.0))), 1, 3));
     const step = delta / @as(f32, @floatFromInt(pieces));
     const handle = @tan(step / 2);
@@ -330,10 +310,8 @@ pub fn arcTo(p: *Path, radii: Point, rotation: f32, large: bool, sweep: bool, to
     }
 }
 
-/// Radii in the order top-left, top-right, bottom-right, bottom-left.
 pub fn roundedRect(p: *Path, left: f32, top: f32, right: f32, bottom: f32, radii: [4]f32) Allocator.Error!void {
     p.known_convex = p.verbs.items.len == 0;
-    // Overlapping corners shrink together.
     var shrink: f32 = 1;
     for ([_]struct { f32, f32 }{
         .{ radii[0] + radii[1], right - left }, .{ radii[2] + radii[3], right - left },
@@ -355,7 +333,6 @@ pub fn roundedRect(p: *Path, left: f32, top: f32, right: f32, bottom: f32, radii
 
 const Loop = struct { points: []const Point };
 
-/// Replaces curves by lines.
 fn flatten(p: *const Path, arena: Allocator) Allocator.Error![]const Loop {
     var loops: std.ArrayList(Loop) = .empty;
     var points: std.ArrayList(Point) = .empty;
@@ -411,8 +388,6 @@ pub fn fill(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, antia
     const tiles = canvas.tiles orelse return p.fillTile(canvas, rule, color, .{ 0, 0 }, null);
     const box = p.bounds();
     const saved = canvas.clip;
-    // The edges of the canvas are no clip of the page, only the end of what is
-    // visible of it.
     const far = 1 << 28;
     const limits: Canvas.Rect = .{
         .left = if (saved.left <= 0) -far else saved.left,
@@ -431,8 +406,6 @@ pub fn fill(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, antia
     }
 }
 
-/// Coordinates are rounded relative to `origin`, like in Chromium, where each tile
-/// has its own coordinates. Curves are cut at the borders of `limits`.
 fn fillTile(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, origin: [2]i32, limits: ?Canvas.Rect) Allocator.Error!void {
     const placed = try p.place(origin);
     defer p.gpa.free(placed.points.allocatedSlice());
@@ -442,7 +415,6 @@ fn fillTile(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, origi
     canvas.drawMask(mask, x, y, color, null);
 }
 
-/// The transformed path relative to `origin`. It shares its verbs with `p`.
 fn place(p: *const Path, origin: [2]i32) Allocator.Error!Path {
     var t = p.transform;
     t.e -= @floatFromInt(origin[0]);
@@ -452,7 +424,6 @@ fn place(p: *const Path, origin: [2]i32) Allocator.Error!Path {
     return .{ .gpa = p.gpa, .verbs = p.verbs, .points = .fromOwnedSlice(points), .known_convex = p.known_convex };
 }
 
-/// The whole pixels that the path's points span.
 fn bounds(p: *const Path) Canvas.Rect {
     var min: Point = @splat(1e9);
     var max: Point = @splat(-1e9);
@@ -471,7 +442,6 @@ fn bounds(p: *const Path) Canvas.Rect {
     };
 }
 
-/// Fills the pixels whose centers lie inside.
 fn fillAliased(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color) Allocator.Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(p.gpa);
     defer arena_state.deinit();

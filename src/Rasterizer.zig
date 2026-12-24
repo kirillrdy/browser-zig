@@ -1,11 +1,3 @@
-//! Converts paths to antialiased coverage masks.
-//!
-//! A port of the analytic rasterizer of Skia, the graphics library of Chromium
-//! (`SkScan_AAAPath.cpp`, `SkAnalyticEdge.cpp`, `SkEdgeBuilder.cpp`). Between
-//! two scan lines a shape consists of trapezoids, whose exact area in each pixel
-//! is its coverage. Scan lines lie at most a quarter pixel apart, and edges snap
-//! to those quarters. Rounding is kept identical to produce identical pixels.
-//!
 //! Copyright (c) 2011 Google Inc. All rights reserved. Used under Skia's
 //! BSD-style license, https://skia.org/license.
 
@@ -16,21 +8,16 @@ const EdgeClipper = @import("EdgeClipper.zig");
 
 const Rasterizer = @This();
 
-/// 16.16 fixed point.
 const Fixed = i64;
 const one: Fixed = 1 << 16;
 const max_fixed: Fixed = std.math.maxInt(i32);
 
-/// Coverage of a rectangle of pixels.
 pub const Mask = struct {
-    /// Offset of the top-left pixel from the origin.
     left: i32 = 0,
     top: i32 = 0,
     width: u32 = 0,
     height: u32 = 0,
     coverage: []const u8 = "",
-    /// Marks pixels that Skia blends with a differently rounded formula. Empty
-    /// if there are none.
     paired: []const bool = &.{},
 
     pub fn deinit(m: Mask, gpa: Allocator) void {
@@ -41,12 +28,8 @@ pub const Mask = struct {
 
 pub const Bounds = @import("Canvas.zig").Rect;
 
-/// Fixed-point coordinates overflow beyond this.
 const limit = 16000;
 
-/// The caller owns the result. Pixels outside of `clip` are left out. Shapes with
-/// coordinates beyond `limit` are not drawn at all. Edges are cut at the borders
-/// of `tile` first, if given, and it must contain `clip`.
 pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Bounds, tile: ?Bounds) Allocator.Error!Mask {
     if (path.points.items.len < 2) return .{};
     var min: Path.Point = @splat(std.math.inf(f32));
@@ -80,7 +63,6 @@ pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Boun
 
     const full_width: usize = @intCast(right - left);
     const full_height: usize = @intCast(bottom - top);
-    // Small shapes take a different route, with slightly different rounding.
     const small = full_width <= 32 and std.mem.alignForward(usize, full_width, 4) * full_height <= 1024;
     var r: Rasterizer = .{
         .out = coverage,
@@ -140,12 +122,9 @@ pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Boun
     return mask;
 }
 
-// --- Output ---
-
 out: []u8,
 paired: []bool = &.{},
 bounds: Bounds,
-/// Large shapes add up partial rows here before writing them out.
 row: []u8,
 row_y: ?i32,
 small: bool,
@@ -156,7 +135,6 @@ fn index(r: *Rasterizer, x: i64, y: i64) ?usize {
     return @intCast((y - b.top) * (b.right - b.left) + (x - b.left));
 }
 
-/// Adds coverage to a pixel whose row is not finished.
 fn add(r: *Rasterizer, x: i64, y: i64, alpha: u8) void {
     const at = r.index(x, y) orelse return;
     if (r.small) {
@@ -170,7 +148,6 @@ fn add(r: *Rasterizer, x: i64, y: i64, alpha: u8) void {
     r.row[@intCast(x - r.bounds.left)] +|= alpha;
 }
 
-/// Draws a pixel whose coverage is final.
 fn set(r: *Rasterizer, x: i64, y: i64, alpha: u8) void {
     const at = r.index(x, y) orelse return;
     if (r.small) {
@@ -220,8 +197,6 @@ fn fillRect(r: *Rasterizer, rect: [4]f32) void {
     }
 }
 
-// --- Fixed-point helpers ---
-
 fn mul(a: Fixed, b: Fixed) Fixed {
     return a * b >> 16;
 }
@@ -250,12 +225,10 @@ fn abs(v: i64) i64 {
     return @intCast(@abs(v));
 }
 
-/// a / b for 26.6 numbers.
 fn divide(a: i64, b: i64) Fixed {
     return saturate(@divTrunc(a << 16, b));
 }
 
-/// Like `divide`, but by way of a rounded inverse where Skia uses one.
 fn quickDivide(a: i64, b: i64) Fixed {
     if (abs(b) >= 8 and abs(b) < 1024 and abs(a) < 1 << 12) return a * inverse(b) >> 6;
     return divide(a, b);
@@ -266,11 +239,8 @@ fn inverse(v: i64) i64 {
 }
 
 fn toFixed(v: f32) Fixed {
-    // By way of 1/256 pixels.
     return @as(Fixed, @floor(v * 256)) << 8;
 }
-
-// --- Edges ---
 
 const Edge = struct {
     next: ?*Edge = null,
@@ -281,12 +251,10 @@ const Edge = struct {
     y: Fixed = 0,
     upper_y: Fixed = 0,
     lower_y: Fixed = 0,
-    /// Absolute value of 1 / dx.
     dy: Fixed = max_fixed,
     winding: i32 = 1,
     curve: union(enum) { line, quad: Quad, cubic: Cubic } = .line,
 
-    /// State for forward differencing along a curve.
     const Quad = struct {
         count: i32,
         shift: u6,
@@ -373,7 +341,6 @@ const Edge = struct {
         return true;
     }
 
-    /// Moves on to the next piece of a curve; false at its end.
     fn update(e: *Edge) bool {
         return switch (e.curve) {
             .line => false,
@@ -382,7 +349,6 @@ const Edge = struct {
         };
     }
 
-    /// `p` must be monotonic in y.
     fn setQuad(e: *Edge, points: [3]Path.Point) bool {
         e.* = .{};
         var p: [3][2]i64 = undefined;
@@ -408,7 +374,6 @@ const Edge = struct {
             .snapped = undefined,
         };
         for (0..2) |i| {
-            // Half the coefficients of the polynomial.
             const a = (p[0][i] - 2 * p[1][i] + p[2][i]) << 9;
             const b = (p[1][i] - p[0][i]) << 10;
             q.q[i] = p[0][i] << 10 >> 2;
@@ -452,7 +417,6 @@ const Edge = struct {
             }
             q.q = new;
             end = snapped;
-            // When a piece is too flat to matter, the next one starts where it did.
             if (slope < max_fixed and e.updateLine(q.snapped[0], q.snapped[1], snapped[0], snapped[1], slope)) {
                 q.snapped = snapped;
                 return true;
@@ -535,8 +499,6 @@ const Edge = struct {
         return false;
     }
 
-    /// Whether the edge changes direction slowly, so that a scan line at the
-    /// change is unnecessary.
     fn isSmooth(e: *const Edge, next: *const Edge) bool {
         switch (e.curve) {
             .cubic => |c| if (c.count < 0) {
@@ -567,7 +529,6 @@ const Edge = struct {
     }
 };
 
-/// Log2 of the number of lines needed to approximate a curve.
 fn curveShift(dx: i64, dy: i64) u6 {
     const x = abs(dx);
     const y = abs(dy);
@@ -581,7 +542,6 @@ const Builder = struct {
     edges: std.ArrayList(*Edge) = .empty,
     can_cull: bool,
 
-    /// `monotone` tells that curves have been split where they turn.
     fn add(b: *Builder, segment: Path.Segment, monotone: bool) Allocator.Error!void {
         switch (segment) {
             .line => |p| try b.line(p),
@@ -618,7 +578,6 @@ const Builder = struct {
         try b.edges.append(b.arena, e);
     }
 
-    /// Merges a vertical edge into the previous one where they touch or cancel.
     fn combine(b: *Builder, e: *const Edge, last: *Edge) enum { none, partial, total } {
         if (last.curve != .line or last.dx != 0 or e.x != last.x) return .none;
         if (e.winding == last.winding) {
@@ -661,13 +620,10 @@ const Builder = struct {
     }
 };
 
-// --- Coverage of trapezoids ---
-
 fn trapezoidAlpha(a: Fixed, b: Fixed) u8 {
     return @truncate(@as(u64, @bitCast(@divTrunc(a + b, 2) >> 8)));
 }
 
-/// Coverage of a right triangle with legs a and a * b.
 fn triangleAlpha(a: Fixed, b: Fixed) u8 {
     const area = (a >> 11) * (a >> 11) * (b >> 11);
     return @truncate(@as(u64, @bitCast(area >> 8)));
@@ -685,19 +641,15 @@ fn low8(v: i64) u8 {
     return @truncate(@as(u64, @bitCast(v)));
 }
 
-/// Coverage values for one trapezoid in one row of pixels.
 const Row = struct {
     y: i64,
-    /// Coverage of the row's full height.
     full: u8,
-    /// Whether other shapes may touch the same pixels.
     shared: bool,
 
     fn single(w: Row, r: *Rasterizer, x: i64, alpha: u8) void {
         if (w.full == 0xFF and !w.shared) r.set(x, w.y, alpha) else r.add(x, w.y, partial(alpha, w.full));
     }
 
-    /// Two pixels side by side, both crossed by the same edge.
     fn pair(w: Row, r: *Rasterizer, x: i64, first: u8, second: u8) void {
         w.final(r, x, first);
         w.final(r, x + 1, second);
@@ -712,7 +664,6 @@ const Row = struct {
     }
 };
 
-/// Fills between a left edge from `ul` to `ll` and a right one from `ur` to `lr`.
 fn trapezoid(r: *Rasterizer, w: Row, upper_left: Fixed, upper_right: Fixed, lower_left: Fixed, lower_right: Fixed, left_dy: Fixed, right_dy: Fixed) void {
     var ul, var ur, var ll, var lr = .{ upper_left, upper_right, lower_left, lower_right };
     if (ul > ur) return;
@@ -756,8 +707,6 @@ fn trapezoid(r: *Rasterizer, w: Row, upper_left: Fixed, upper_right: Fixed, lowe
     }
 }
 
-/// The general case: starts with full coverage, and subtracts what lies outside
-/// of the two edges.
 fn trapezoidRow(r: *Rasterizer, w: Row, ul: Fixed, ur: Fixed, ll: Fixed, lr: Fixed, left_dy: Fixed, right_dy: Fixed) void {
     const left = ul >> 16;
     const len: usize = @intCast(ceilInt(lr) - left);
@@ -766,7 +715,6 @@ fn trapezoidRow(r: *Rasterizer, w: Row, ul: Fixed, ur: Fixed, ll: Fixed, lr: Fix
 
     var buffer: [512]u8 = undefined;
     if (len > buffer.len) {
-        // Extremely flat edges. Halving the width loses a little precision.
         const middle = (left + @as(i64, @intCast(len / 2))) << 16;
         const a = std.math.clamp(ur, ul, middle);
         const b = std.math.clamp(ll, ul, middle);
@@ -839,9 +787,6 @@ fn subtractBelow(alphas: []u8, l: Fixed, right: Fixed, dy: Fixed, full: u8) void
     alphas[0] -|= full -% triangleAlpha(first, dy);
 }
 
-// --- Walking the edges ---
-
-/// Convex shapes have exactly two edges in every row.
 fn walkConvex(r: *Rasterizer, head: *Edge, stop_y: i32, left_bound: Fixed, right_bound: Fixed) void {
     var left_edge = head.next.?;
     var right_edge = left_edge.next.?;
@@ -877,7 +822,6 @@ fn walkConvex(r: *Rasterizer, head: *Edge, stop_y: i32, left_bound: Fixed, right
         if (d_left == 0 and d_right == 0) {
             r.verticalStrip(left, right, y, bottom);
         } else {
-            // Snap to 1/16 pixel.
             const half = one >> 5;
             const mask = ~@as(Fixed, (one >> 4) - 1);
             left += half;
@@ -926,7 +870,6 @@ fn bothSmooth(left: *const Edge, right: *const Edge, next: *const Edge, stop: Fi
         left.isSmooth(next) and right.isSmooth(second);
 }
 
-/// A rectangle with fractional sides.
 fn verticalStrip(r: *Rasterizer, left: Fixed, right: Fixed, top: Fixed, bottom: Fixed) void {
     const full_left = ceilInt(left);
     const full_right = right >> 16;
@@ -940,7 +883,6 @@ fn verticalStrip(r: *Rasterizer, left: Fixed, right: Fixed, top: Fixed, bottom: 
     }
     const narrow = full_right < full_left;
     if (narrow and right <= left) return;
-    // Widths of the partial columns; `narrow` means there is only one.
     const first = if (narrow) right - left else (full_left << 16) - left;
     const last = if (narrow) 0 else right - (full_right << 16);
     for ([_]struct { Fixed, i64 }{ .{ above, full_top - 1 }, .{ below, full_bottom } }, 0..) |part, i| {
@@ -963,7 +905,6 @@ fn verticalStrip(r: *Rasterizer, left: Fixed, right: Fixed, top: Fixed, bottom: 
     }
 }
 
-/// Tracks the next scan line after the current step.
 const NextLine = struct {
     y: Fixed = max_fixed,
 
@@ -988,7 +929,6 @@ fn backwardStart(from: *Edge, x: Fixed) *Edge {
     return e;
 }
 
-/// Links edges starting at `y` into the part of the list sorted by x.
 fn insertNew(first: *Edge, y: Fixed, line: *NextLine) void {
     var new = first;
     if (new.upper_y > y) return line.consider(new.upper_y, y);
@@ -1143,7 +1083,6 @@ test "coverage equals area" {
     const gpa = std.testing.allocator;
     var p: Path = .{ .gpa = gpa };
     defer p.deinit();
-    // A right triangle, not closed explicitly.
     try p.moveTo(.{ 0, 0 });
     try p.lineTo(.{ 4, 0 });
     try p.lineTo(.{ 0, 4 });

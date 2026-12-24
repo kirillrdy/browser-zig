@@ -51,7 +51,6 @@ pub fn main(init: std.process.Init) !void {
     try Browser.run(init.gpa, io, &client, lib, window, url);
 }
 
-/// Renders the whole page to a PNG, however tall it is.
 fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, url: []const u8, path: []const u8) !void {
     const io = init.io;
     const viewport: css.Viewport = .{ .width = width, .height = height };

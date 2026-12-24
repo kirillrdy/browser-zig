@@ -1,8 +1,5 @@
-//! Which characters are drawn as color pictures by default.
-
 const std = @import("std");
 
-/// Ranges with the Unicode property Emoji_Presentation, as first and last.
 const ranges = [_][2]u21{
     .{ 0x231A, 0x231B },   .{ 0x23E9, 0x23EC },   .{ 0x23F0, 0x23F0 },   .{ 0x23F3, 0x23F3 },
     .{ 0x25FD, 0x25FE },   .{ 0x2614, 0x2615 },   .{ 0x2648, 0x2653 },   .{ 0x267F, 0x267F },

@@ -1,5 +1,3 @@
-//! One loaded document: its DOM, style sheets, and current layout.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -15,13 +13,9 @@ const TreeBuilder = @import("html/TreeBuilder.zig");
 const Page = @This();
 
 gpa: Allocator,
-/// Owns the document and style sheets.
 arena: std.heap.ArenaAllocator,
-/// Owns computed styles and layout. Reset on every relayout.
 layout_arena: std.heap.ArenaAllocator,
-/// Without a fragment.
 url: []const u8,
-/// What relative links resolve against, after any `<base href>`.
 base_url: []const u8,
 title: []const u8 = "",
 document: dom.Document,
@@ -32,13 +26,8 @@ tree: layout.Tree = .{ .root = null, .height = 0 },
 
 const home_page = @embedFile("home.html");
 const ua_css = @embedFile("css/ua.css");
-/// Extra defaults for documents without a modern doctype.
 const quirks_css = "table { text-align: left; font-weight: normal; font-style: normal; white-space: normal; line-height: normal }";
 
-/// Fetches and parses a page. Failures to load yield a page describing the
-/// error; only cancelation and memory exhaustion are reported as errors.
-///
-/// `viewport` decides which images to fetch, as style sheets may depend on it.
 pub fn load(gpa: Allocator, client: *std.http.Client, url: []const u8, viewport: css.Viewport) error{ OutOfMemory, Canceled }!*Page {
     const page = try gpa.create(Page);
     page.* = .{
@@ -105,7 +94,6 @@ pub fn deinit(page: *Page) void {
     gpa.destroy(page);
 }
 
-/// Wraps plain text so that the rest of the pipeline sees only HTML.
 fn asHtml(arena: Allocator, text: []const u8, content_type: []const u8) Allocator.Error![]const u8 {
     const kind = std.mem.trim(u8, content_type[0 .. std.mem.findScalar(u8, content_type, ';') orelse content_type.len], " ");
     if (kind.len == 0 or std.ascii.findIgnoreCase(kind, "html") != null) return text;
@@ -127,15 +115,11 @@ fn escapeHtml(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
 }
 
 const PendingSheet = struct {
-    /// Relative addresses inside the sheet start here.
     base_url: []const u8,
-    /// Null until loaded, or if loading failed.
     text: ?[]const u8 = null,
     media: []const u8,
 };
 
-/// Gathers `<style>` and `<link rel=stylesheet>` in document order, fetching
-/// linked sheets concurrently.
 fn loadStylesheets(page: *Page, client: *std.http.Client) error{ OutOfMemory, Canceled }!void {
     const io = client.io;
     const arena = page.arena.allocator();
@@ -174,14 +158,13 @@ fn loadStylesheets(page: *Page, client: *std.http.Client) error{ OutOfMemory, Ca
 fn fetchSheet(arena: Allocator, client: *std.http.Client, url: []const u8, sheet: *PendingSheet) Io.Cancelable!void {
     const response = net.fetch(arena, client, url) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return, // A page without one of its style sheets is still usable.
+        else => return,
     };
     if (response.status >= 400) return;
     sheet.base_url = response.url;
     sheet.text = response.body;
 }
 
-/// Resolves every `url(...)`, so that it keeps its meaning outside the sheet.
 fn absoluteUrls(arena: Allocator, text: []const u8, base: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var pos: usize = 0;
@@ -207,7 +190,6 @@ fn absoluteUrls(arena: Allocator, text: []const u8, base: []const u8) Allocator.
 
 const PendingImage = struct { url: []const u8, image: ?Image = null };
 
-/// Fetches the images the page shows at this viewport size.
 fn loadImages(page: *Page, client: *std.http.Client, viewport: css.Viewport) error{ OutOfMemory, Canceled }!void {
     const io = client.io;
     const arena = page.arena.allocator();
@@ -249,7 +231,7 @@ fn loadImages(page: *Page, client: *std.http.Client, viewport: css.Viewport) err
 fn fetchImage(arena: Allocator, client: *std.http.Client, pending: *PendingImage) Io.Cancelable!void {
     const response = net.fetch(arena, client, pending.url) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return, // The alternative text takes the image's place.
+        else => return,
     };
     if (response.status >= 400) return;
     pending.image = Image.decode(arena, response.body) catch return;
@@ -265,11 +247,9 @@ fn isStylesheetLink(node: *const dom.Node) bool {
     return is_sheet;
 }
 
-/// Recomputes styles and layout for a viewport size.
 pub fn relayout(page: *Page, lib: *Library, viewport: css.Viewport) Allocator.Error!void {
     _ = page.layout_arena.reset(.retain_capacity);
     const arena = page.layout_arena.allocator();
-    // The tree refers to it for inline SVG.
     const styles = try arena.create(css.StyleMap);
     styles.* = try page.computeStyles(arena, viewport);
     page.tree = try layout.layoutDocument(arena, lib, &page.document, styles, &page.images, viewport);
@@ -282,7 +262,6 @@ fn computeStyles(page: *Page, arena: Allocator, viewport: css.Viewport) Allocato
     }, viewport);
 }
 
-/// Absolute URL of the link containing `node`, if there is one.
 pub fn linkAt(page: *Page, arena: Allocator, node: *const dom.Node) Allocator.Error!?[]const u8 {
     var it: ?*const dom.Node = node;
     while (it) |n| : (it = n.parent) {

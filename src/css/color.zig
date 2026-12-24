@@ -20,7 +20,6 @@ pub const Color = struct {
     }
 };
 
-/// Parses a CSS color, except `currentcolor`, which callers must handle.
 pub fn parse(text: []const u8) ?Color {
     if (text.len == 0) return null;
     if (text[0] == '#') return parseHex(text[1..]);
@@ -83,7 +82,6 @@ fn parseFunction(name: []const u8, arguments: []const u8) ?Color {
     return .{ .r = out[0], .g = out[1], .b = out[2], .a = a };
 }
 
-/// A number, or a percentage of `full`.
 fn component(text: []const u8, full: f32) ?f32 {
     if (std.ascii.eqlIgnoreCase(text, "none")) return 0;
     const percent = std.mem.endsWith(u8, text, "%");

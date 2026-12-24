@@ -1,5 +1,3 @@
-//! The browser window: toolbar, navigation, history and input handling.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -22,7 +20,6 @@ io: Io,
 client: *std.http.Client,
 lib: *Library,
 window: *wayland.Window,
-/// An eventfd that loading tasks signal to interrupt `poll`.
 wake: posix.fd_t,
 
 page: ?*Page = null,
@@ -40,7 +37,6 @@ address: TextField = .{},
 address_focused: bool = false,
 mouse: ?[2]f32 = null,
 mouse_down: ?Target = null,
-/// Where on the scrollbar thumb a drag started.
 drag_offset: f32 = 0,
 hovered_link: ?[]const u8 = null,
 modifiers: wayland.Modifiers = .{},
@@ -56,7 +52,6 @@ const HistoryEntry = struct { url: []const u8, scroll: f32 = 0 };
 
 const Navigation = union(enum) {
     push,
-    /// Reload, or move to an existing history entry.
     traverse: usize,
 };
 
@@ -90,7 +85,6 @@ fn deinit(b: *Browser) void {
     _ = linux.close(b.wake);
 }
 
-/// Waits for something to happen, handles it, and repaints if necessary.
 fn step(b: *Browser) !void {
     if (b.needs_layout) try b.relayout();
     if (b.needs_paint) if (try b.window.acquire()) |buffer| {
@@ -160,8 +154,6 @@ fn handle(b: *Browser, event: wayland.Event) !void {
     }
 }
 
-// --- Navigation ---
-
 fn navigate(b: *Browser, url: []const u8, navigation: Navigation) !void {
     const document_url, const fragment = net.splitFragment(url);
     if (navigation == .push and fragment != null) if (b.page) |page| {
@@ -202,7 +194,6 @@ fn stopLoading(b: *Browser) void {
     b.needs_paint = true;
 }
 
-/// Switches to the page being loaded once it is ready.
 fn finishLoading(b: *Browser) !void {
     const l = b.loading orelse return;
     if (!l.done.load(.acquire)) return;
@@ -218,7 +209,6 @@ fn finishLoading(b: *Browser) !void {
     }
     b.page = page;
     b.scroll = 0;
-    // Redirects change the address, but keep the requested fragment.
     _, const fragment = net.splitFragment(l.url);
     const url = if (fragment) |f| try std.fmt.allocPrint(b.gpa, "{s}#{s}", .{ page.url, f }) else try b.gpa.dupe(u8, page.url);
     defer b.gpa.free(url);
@@ -272,12 +262,10 @@ fn followLink(b: *Browser, url: []const u8) !void {
     const schemes = [_][]const u8{ "http:", "https:", "file:", "about:" };
     for (schemes) |s| {
         if (std.ascii.startsWithIgnoreCase(url, s)) break;
-    } else return; // mailto:, javascript: and the like.
+    } else return;
     const from = if (b.page) |p| p.url else "about:";
     if (net.mayAccess(from, url)) try b.navigate(url, .push);
 }
-
-// --- Geometry ---
 
 fn relayout(b: *Browser) !void {
     b.needs_layout = false;
@@ -287,7 +275,6 @@ fn relayout(b: *Browser) !void {
     b.clampScroll();
 }
 
-/// Size of the content area in CSS pixels.
 fn viewport(b: *Browser) css.Viewport {
     return .{
         .width = @max(1, (@as(f32, @floatFromInt(b.window.width)) - scrollbar_width) / b.zoom),
@@ -295,7 +282,6 @@ fn viewport(b: *Browser) css.Viewport {
     };
 }
 
-/// Height of the content area in CSS pixels.
 fn viewHeight(b: *Browser) f32 {
     return @max(1, (@as(f32, @floatFromInt(b.window.height)) - toolbar_height) / b.zoom);
 }
@@ -333,7 +319,6 @@ fn scrollToFragment(b: *Browser, fragment: []const u8) void {
     if (page.tree.top(node)) |y| b.scrollTo(y);
 }
 
-/// Scrollbar thumb as offset and length in window pixels, or null if everything fits.
 fn thumb(b: *Browser) ?[2]f32 {
     const max = b.maxScroll();
     if (max <= 0) return null;
@@ -342,9 +327,6 @@ fn thumb(b: *Browser) ?[2]f32 {
     return .{ toolbar_height + (track - length) * b.scroll / max, length };
 }
 
-// --- Pointer ---
-
-/// What is under a point. The caller owns the URL in a `.content` target.
 fn targetAt(b: *Browser, p: [2]f32) !Target {
     const x, const y = p;
     if (y < toolbar_height) {
@@ -388,7 +370,6 @@ fn updateHover(b: *Browser) !void {
     try b.setHoveredLink(if (target == .content) target.content else null);
 }
 
-/// Takes ownership of `link`.
 fn setHoveredLink(b: *Browser, link: ?[]const u8) !void {
     const same = if (link) |new| (if (b.hovered_link) |old| std.mem.eql(u8, new, old) else false) else b.hovered_link == null;
     if (!same) b.needs_paint = true;
@@ -434,26 +415,21 @@ fn buttonEvent(b: *Browser, code: u32, pressed: bool) !void {
         },
         .content => |link| if (down == .content) {
             const url = link orelse return b.toggleDetails(p);
-            // Releasing over a different link than was pressed is not a click.
             if (down.content) |d| if (std.mem.eql(u8, d, url)) try b.followLink(url);
         },
         else => {},
     }
 }
 
-/// Opens or closes the `<details>` whose summary is at a point.
 fn toggleDetails(b: *Browser, p: [2]f32) !void {
     const page = b.page orelse return;
     const hit = page.tree.hit(p[0] / b.zoom, (p[1] - toolbar_height) / b.zoom + b.scroll) orelse return;
-    // Layout only hands out const nodes, but the document is ours to change.
     const summary = @constCast(hit).closest(.summary) orelse return;
     const details = summary.parent orelse return;
     if (!details.isTag(.details)) return;
     if (details.attr("open") != null) details.removeAttribute("open") else try details.setAttribute(page.arena.allocator(), "open", "");
     b.needs_layout = true;
 }
-
-// --- Keyboard ---
 
 fn keyPressed(b: *Browser, code: u32) !void {
     const m = b.modifiers;
@@ -497,7 +473,6 @@ fn keyPressed(b: *Browser, code: u32) !void {
 }
 
 fn setZoom(b: *Browser, zoom: f32) void {
-    // Keep the same part of the page at the top.
     const height = if (b.page) |p| p.tree.height else 0;
     const position = if (height > 0) b.scroll / height else 0;
     b.zoom = std.math.clamp(zoom, 0.3, 5);
@@ -535,7 +510,6 @@ fn addressKey(b: *Browser, code: u32) !void {
     }
 }
 
-/// Single-line text being edited. The cursor always sits on a UTF-8 boundary.
 const TextField = struct {
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -544,7 +518,6 @@ const TextField = struct {
     const Direction = enum { backward, forward };
 
     fn set(f: *TextField, gpa: Allocator, text: []const u8) !void {
-        // `text` may be the field's own contents.
         const copy = try gpa.dupe(u8, text);
         f.text.deinit(gpa);
         f.text = .fromOwnedSlice(copy);
@@ -598,8 +571,6 @@ const TextField = struct {
     }
 };
 
-// --- Painting ---
-
 fn paint(b: *Browser, buffer: *wayland.Buffer) !void {
     var canvas: Canvas = .init(buffer.pixels(), buffer.width, buffer.height);
     const everything = canvas.clip;
@@ -614,7 +585,6 @@ fn paint(b: *Browser, buffer: *wayland.Buffer) !void {
             .canvas = &canvas,
             .lib = b.lib,
             .scale = scale,
-            // Whole-pixel scrolling keeps text identical between frames.
             .y = @round(toolbar_height * ui.scale - b.scroll * scale),
         };
         try painter.document(page.tree);
@@ -655,7 +625,6 @@ fn paintAddress(b: *Browser, ui: Ui, x: f32, width: f32) !void {
 
     const text = b.address.text.items;
     const caret = try ui.textWidth(text[0..b.address.cursor]);
-    // Shift long text so that the caret stays visible while editing.
     const shift = if (b.address_focused) @max(0, caret - (width - 20)) else 0;
     const left = x + 8 - shift;
     if (b.address_focused and b.address.all_selected) {
@@ -665,7 +634,6 @@ fn paintAddress(b: *Browser, ui: Ui, x: f32, width: f32) !void {
     if (b.address_focused and !b.address.all_selected) ui.fill(left + caret, y + 4, 1, height - 8, .black);
 }
 
-/// Drawing helpers for the browser's own controls, in window coordinates.
 const Ui = struct {
     canvas: *Canvas,
     lib: *Library,

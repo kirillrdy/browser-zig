@@ -1,13 +1,9 @@
-//! URL handling and resource loading.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const Response = struct {
-    /// Final URL after redirects.
     url: []const u8,
-    /// Zero for schemes without status codes.
     status: u16 = 0,
     content_type: []const u8 = "",
     body: []const u8,
@@ -15,7 +11,6 @@ pub const Response = struct {
 
 const max_body = 32 << 20;
 
-/// Loads a resource. All results are allocated in `arena`.
 pub fn load(arena: Allocator, client: *std.http.Client, url: []const u8) ![]const u8 {
     return (try fetch(arena, client, url)).body;
 }
@@ -43,7 +38,6 @@ pub fn fetch(arena: Allocator, client: *std.http.Client, url: []const u8) !Respo
     try request.sendBodiless();
     var response = try request.receiveHead(try arena.alloc(u8, 16 * 1024));
 
-    // Reading the body invalidates the header strings, so copy them first.
     const status: u16 = @backingInt(response.head.status);
     const content_type = try arena.dupe(u8, response.head.content_type orelse "");
     const final_url = try std.fmt.allocPrint(arena, "{f}", .{request.uri.fmt(.{
@@ -63,20 +57,15 @@ pub fn fetch(arena: Allocator, client: *std.http.Client, url: []const u8) !Respo
     return .{ .url = final_url, .status = status, .content_type = content_type, .body = body };
 }
 
-/// Resolves a possibly relative reference from a page against its base URL.
-/// `arena` also receives intermediate strings, so it must be a real arena.
 pub fn resolve(arena: Allocator, base: []const u8, reference: []const u8) ![]const u8 {
     const cleaned = try escapeUnsafe(arena, reference);
-    // `resolveInPlace` builds merged paths in the space after the reference.
     const buffer = try arena.alloc(u8, cleaned.len + base.len + 16);
     @memcpy(buffer[0..cleaned.len], cleaned);
     var aux: []u8 = buffer;
     const base_uri = std.Uri.parse(base) catch return error.InvalidUrl;
     const uri = std.Uri.resolveInPlace(base_uri, cleaned.len, &aux) catch return error.InvalidUrl;
     const is_file = std.ascii.eqlIgnoreCase(uri.scheme, "file");
-    // Schemes like "mailto:" have no authority to normalize.
     if (uri.host == null and !is_file) return cleaned;
-    // Without a host, the formatter would write "file:/path" with no slashes.
     const prefix = if (is_file and uri.host == null) "file://" else "";
     return std.fmt.allocPrint(arena, "{s}{f}", .{ prefix, uri.fmt(.{
         .scheme = prefix.len == 0,
@@ -88,7 +77,6 @@ pub fn resolve(arena: Allocator, base: []const u8, reference: []const u8) ![]con
     }) });
 }
 
-/// Trims, drops newlines and tabs, and percent-encodes bytes not allowed in URLs.
 fn escapeUnsafe(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (std.mem.trim(u8, text, " \t\r\n\x0c")) |c| switch (c) {
@@ -99,14 +87,11 @@ fn escapeUnsafe(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// Splits off `#fragment`.
 pub fn splitFragment(url: []const u8) struct { []const u8, ?[]const u8 } {
     const i = std.mem.findScalar(u8, url, '#') orelse return .{ url, null };
     return .{ url[0..i], url[i + 1 ..] };
 }
 
-/// Interprets what a user typed: a URL, a local path, or a bare host name.
-/// `arena` also receives intermediate strings, so it must be a real arena.
 pub fn fromUserInput(arena: Allocator, io: Io, text: []const u8) ![]const u8 {
     const input = std.mem.trim(u8, text, " \t\r\n");
     if (std.mem.find(u8, input, "://") != null or std.mem.startsWith(u8, input, "about:")) return escapeUnsafe(arena, input);
@@ -117,7 +102,6 @@ pub fn fromUserInput(arena: Allocator, io: Io, text: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "{s}://{s}", .{ if (local) "http" else "https", try escapeUnsafe(arena, input) });
 }
 
-/// Converts a document to UTF-8, given its Content-Type header.
 pub fn decodeText(arena: Allocator, body: []const u8, content_type: []const u8) Allocator.Error![]const u8 {
     if (std.mem.startsWith(u8, body, "\xFF\xFE")) return decodeUtf16(arena, body[2..], .little);
     if (std.mem.startsWith(u8, body, "\xFE\xFF")) return decodeUtf16(arena, body[2..], .big);
@@ -126,7 +110,7 @@ pub fn decodeText(arena: Allocator, body: []const u8, content_type: []const u8) 
     for ([_][]const u8{ "windows-1252", "iso-8859-1", "latin1", "us-ascii", "iso-8859-15" }) |name| {
         if (std.ascii.eqlIgnoreCase(charset, name)) return decodeWindows1252(arena, body);
     }
-    return body; // Malformed sequences are handled when text is drawn.
+    return body;
 }
 
 fn findCharset(text: []const u8) ?[]const u8 {
@@ -138,7 +122,6 @@ fn findCharset(text: []const u8) ?[]const u8 {
     return if (end == 0) null else value[0..end];
 }
 
-/// Codepoints for bytes 0x80 to 0x9F; other bytes map to themselves.
 pub const windows_1252 = [32]u16{
     0x20AC, 0x81,   0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
     0x2039, 0x0152, 0x8D,   0x017D, 0x8F,   0x90,   0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
@@ -212,8 +195,6 @@ test decodeText {
     try std.testing.expectEqualStrings("<meta charset='latin1'>\u{ff}", try decodeText(a, "<meta charset='latin1'>\xff", ""));
 }
 
-/// Whether a page may link to or load `target`. Remote pages must not reach
-/// into the local file system.
 pub fn mayAccess(page_url: []const u8, target: []const u8) bool {
     if (!std.ascii.startsWithIgnoreCase(target, "file:")) return true;
     return std.ascii.startsWithIgnoreCase(page_url, "file:") or std.mem.startsWith(u8, page_url, "about:");

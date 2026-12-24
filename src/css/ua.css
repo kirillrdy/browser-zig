@@ -1,5 +1,3 @@
-/* Default styles, after the "Rendering" section of the HTML standard. */
-
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style,
 template, title, source, track, audio, video, canvas, iframe, object, embed, dialog:not([open]),
 input[type=hidden i], [hidden] { display: none }

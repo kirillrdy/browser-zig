@@ -1,5 +1,3 @@
-//! Media query evaluation for a light, screen-based, mouse-driven device.
-
 const std = @import("std");
 const parser = @import("parser.zig");
 const values = @import("values.zig");
@@ -54,7 +52,6 @@ fn feature(text: []const u8, viewport: Viewport) bool {
     return false;
 }
 
-/// `width >= 600px` and `400px <= width <= 700px`.
 fn range(text: []const u8, viewport: Viewport) bool {
     var pos: usize = 0;
     var left = operand(text, &pos, viewport) orelse return false;

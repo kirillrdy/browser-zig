@@ -1,5 +1,3 @@
-//! Lengths and `calc()` arithmetic.
-
 const std = @import("std");
 const parser = @import("parser.zig");
 const Viewport = @import("style.zig").Viewport;
@@ -14,12 +12,10 @@ pub const Length = union(enum) {
         return .{ .value = .{ .px = v } };
     }
 
-    /// Used value in pixels, with `auto` as zero.
     pub fn resolve(l: Length, base: f32) f32 {
         return l.resolveOrNull(base) orelse 0;
     }
 
-    /// Null for `auto`.
     pub fn resolveOrNull(l: Length, base: f32) ?f32 {
         return switch (l) {
             .auto => null,
@@ -28,7 +24,6 @@ pub const Length = union(enum) {
     }
 };
 
-/// What relative units resolve against.
 pub const Units = struct {
     em: f32,
     rem: f32,
@@ -42,18 +37,15 @@ pub fn isWideKeyword(value: []const u8) bool {
     return false;
 }
 
-/// Parses a length, percentage, or math function. Unitless numbers other than
-/// zero are rejected.
 pub fn parseLength(text: []const u8, units: Units) ?Length {
     var e: Evaluator = .{ .text = parser.trim(text), .units = units };
     const v = e.unary(0) orelse return null;
     if (e.pos != e.text.len) return null;
     if (v.number != 0 or !std.math.isFinite(v.px) or !std.math.isFinite(v.percent)) return null;
-    const limit = 1e7; // Keeps layout arithmetic well inside f32 and i32 range.
+    const limit = 1e7;
     return .{ .value = .{ .px = std.math.clamp(v.px, -limit, limit), .percent = std.math.clamp(v.percent, -limit, limit) } };
 }
 
-/// A linear combination; at most one of `number` and the lengths is in use.
 const Term = struct {
     number: f32 = 0,
     px: f32 = 0,
@@ -160,8 +152,6 @@ const Evaluator = struct {
         return best;
     }
 
-    /// Percentages have no base yet, so comparisons approximate it with the
-    /// viewport width, which is right for the usual `min(100%, 40rem)`.
     fn magnitude(e: *Evaluator, t: Term) f32 {
         return t.number + t.px + t.percent / 100 * e.units.viewport.width;
     }
@@ -176,7 +166,6 @@ const Evaluator = struct {
         const start = e.pos;
         if (e.peek() == '+' or e.peek() == '-') e.pos += 1;
         while (std.ascii.isDigit(e.peek()) or e.peek() == '.') e.pos += 1;
-        // An exponent, but not the start of "em" or "ex".
         if (std.ascii.toLower(e.peek()) == 'e' and e.pos + 1 < e.text.len) {
             const c = e.text[e.pos + 1];
             if (std.ascii.isDigit(c) or ((c == '-' or c == '+') and e.pos + 2 < e.text.len and std.ascii.isDigit(e.text[e.pos + 2]))) {

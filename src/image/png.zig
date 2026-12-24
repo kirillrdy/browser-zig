@@ -1,16 +1,11 @@
-//! PNG decoder covering every color type, bit depth and interlacing.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Bitmap = struct {
     width: u32,
     height: u32,
-    /// Premultiplied, as 0xAARRGGBB.
     pixels: []u32,
 
-    /// The bitmap, followed by versions each half the size of the one before,
-    /// down to a single pixel.
     pub fn levels(b: Bitmap, arena: Allocator) Allocator.Error![]const Bitmap {
         var out: std.ArrayList(Bitmap) = .empty;
         try out.append(arena, b);
@@ -18,8 +13,6 @@ pub const Bitmap = struct {
         return out.items;
     }
 
-    /// Averages pixels to get half the size, rounded down. Odd sizes use three
-    /// source pixels with weights 1, 2, 1, as Skia does.
     pub fn halved(b: Bitmap, gpa: Allocator) Allocator.Error!Bitmap {
         const width = @max(1, b.width / 2);
         const height = @max(1, b.height / 2);
@@ -89,13 +82,12 @@ pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
     var pos: usize = signature.len;
     var header: ?Header = null;
     var palette: [256][4]u8 = @splat(.{ 0, 0, 0, 255 });
-    // Color that a tRNS chunk makes transparent, for types without alpha.
     var transparent: ?[3]u16 = null;
     var compressed: std.ArrayList(u8) = .empty;
     defer compressed.deinit(gpa);
     while (pos + 12 <= data.len) {
         const len = std.mem.readInt(u32, data[pos..][0..4], .big);
-        if (len > data.len - pos - 12) break; // Truncated: show what there is.
+        if (len > data.len - pos - 12) break;
         const tag = data[pos + 4 ..][0..4];
         const body = data[pos + 8 ..][0..len];
         pos += 12 + len;
@@ -144,7 +136,6 @@ pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
         @memset(above, 0);
         var y = pass.y;
         while (y < h.height) : (y += pass.dy) {
-            // Keep the rows decoded so far if the data is cut short or damaged.
             const filter = inflate.reader.takeByte() catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
             inflate.reader.readSliceAll(row) catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
             try unfilter(filter, row, above, @max(1, h.channels() * h.depth / 8));
@@ -266,7 +257,6 @@ test "round trip through our own encoder, and damaged input" {
     for (0..300) |_| {
         const copy = try gpa.dupe(u8, out.written());
         defer gpa.free(copy);
-        // Leave the dimensions alone, to keep allocations small.
         for (0..3) |_| copy[prng.random().intRangeLessThan(usize, 24, copy.len)] = prng.random().int(u8);
         const end = prng.random().uintAtMost(usize, copy.len);
         if (decode(gpa, copy[0..end])) |b| gpa.free(b.pixels) else |_| {}

@@ -1,9 +1,3 @@
-//! Cuts the segments of a path at the borders of a rectangle.
-//!
-//! A port of `SkEdgeClipper.cpp` and `SkLineClipper.cpp`. Curves that cross the
-//! rectangle come out in more parts than others, which slightly changes how they
-//! are approximated later. Chromium draws pages in tiles, so this is visible.
-//!
 //! Copyright (c) 2009 The Android Open Source Project, used under Skia's
 //! BSD-style license, https://skia.org/license.
 
@@ -18,7 +12,6 @@ const EdgeClipper = @This();
 arena: Allocator,
 low: Point,
 high: Point,
-/// Whether edges beyond the right border can be left out.
 can_cull: bool,
 out: std.ArrayList(Path.Segment) = .empty,
 
@@ -96,7 +89,6 @@ fn line(c: *EdgeClipper, source: [2]Point) Allocator.Error!void {
     for (points[0 .. n - 1], points[1..n]) |a, b| try c.out.append(c.arena, .{ .line = .{ a, b } });
 }
 
-/// Where a line reaches a value on one axis, as a position on the other.
 fn crossing(p: [2]Point, axis: usize, value: f32) f32 {
     const from: f64 = p[0][axis];
     const to: f64 = p[1][axis];
@@ -111,7 +103,6 @@ fn vertical(c: *EdgeClipper, x: f32, from: f32, to: f32) Allocator.Error!void {
     try c.out.append(c.arena, .{ .line = .{ .{ x, from }, .{ x, to } } });
 }
 
-/// Clips a curve that is monotone in both directions.
 fn monotone(c: *EdgeClipper, comptime n: usize, source: [n]Point) Allocator.Error!void {
     const last = n - 1;
     var p = source;
@@ -154,7 +145,6 @@ fn curve(c: *EdgeClipper, comptime n: usize, source: [n]Point, reversed: bool) A
     try c.out.append(c.arena, if (n == 3) .{ .quad = p } else .{ .cubic = p });
 }
 
-/// Splits a curve that increases along `axis` where it reaches `value`.
 fn cut(comptime n: usize, p: [n]Point, axis: usize, value: f32) [2][n]Point {
     var low: f64 = 0;
     var high: f64 = 1;
@@ -181,7 +171,6 @@ fn cut(comptime n: usize, p: [n]Point, axis: usize, value: f32) [2][n]Point {
             second[n - 1 - level][k] = @floatCast(v[n - 1 - level]);
         }
     }
-    // Clean up what rounding left on the wrong side.
     first[n - 1][axis] = value;
     first[n - 2][axis] = @min(first[n - 2][axis], value);
     second[0][axis] = value;
@@ -193,7 +182,6 @@ fn mix(a: Point, b: Point, t: f32) Point {
     return .{ a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t };
 }
 
-/// n / d if that lies strictly between 0 and 1.
 fn unitDivide(n: f64, d: f64) ?f32 {
     const num, const den = if (n < 0) .{ -n, -d } else .{ n, d };
     if (den == 0 or num == 0 or num >= den) return null;
@@ -201,8 +189,6 @@ fn unitDivide(n: f64, d: f64) ?f32 {
     return if (v > 0 and v < 1) v else null;
 }
 
-/// Solves a t² + b t + c = 0 for t strictly between 0 and 1. Returns the number of
-/// solutions, which are in order.
 pub fn unitRoots(a: f32, b: f32, c: f32, roots: *[2]f32) usize {
     if (a == 0) {
         roots[0] = unitDivide(-c, b) orelse return 0;
@@ -224,8 +210,6 @@ pub fn unitRoots(a: f32, b: f32, c: f32, roots: *[2]f32) usize {
     return count;
 }
 
-/// Splits a curve where it turns around along an axis. Returns the number of
-/// parts.
 pub fn chopQuad(p: [3]Point, axis: usize, out: *[5]Point) usize {
     const a = p[0][axis];
     var b = p[1][axis];
@@ -249,7 +233,6 @@ pub fn chopQuad(p: [3]Point, axis: usize, out: *[5]Point) usize {
 }
 
 pub fn chopCubic(p: [4]Point, axis: usize, out: *[10]Point) usize {
-    // Roots of the derivative.
     const a = p[3][axis] - p[0][axis] + 3 * (p[1][axis] - p[2][axis]);
     const b = 2 * (p[0][axis] - p[1][axis] - p[1][axis] + p[2][axis]);
     const c = p[1][axis] - p[0][axis];
@@ -292,7 +275,6 @@ test "clipped curves stay inside and keep their direction" {
         var height: f32 = 0;
         for (clipper.out.items) |segment| switch (segment) {
             inline else => |points| {
-                // Control points may lie outside, but not the curve.
                 for (0..9) |step| {
                     const t = @as(f32, @floatFromInt(step)) / 8;
                     var v = points;

@@ -1,8 +1,3 @@
-//! Draws SVG elements from a parsed and styled document tree.
-//!
-//! Supports shapes, groups, transforms, solid fills and strokes. Gradients,
-//! clipping, masks, text and `<use>` are not implemented.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Canvas = @import("../Canvas.zig");
@@ -12,7 +7,6 @@ const Node = @import("../dom.zig").Node;
 const css = @import("../css/style.zig");
 const Transform = Path.Transform;
 
-/// Natural dimensions of an `<svg>` element, where it has them.
 pub const Size = struct { width: ?f32 = null, height: ?f32 = null, ratio: ?f32 = null };
 
 pub fn naturalSize(root: *const Node) Size {
@@ -33,15 +27,12 @@ fn dimension(node: *const Node, name: []const u8) ?f32 {
 }
 
 fn viewBox(root: *const Node) ?[4]f32 {
-    // The HTML tokenizer lowercases attribute names.
     var numbers: Numbers = .{ .text = root.attr("viewbox") orelse return null };
     var v: [4]f32 = undefined;
     for (&v) |*x| x.* = numbers.next() orelse return null;
     return if (v[2] > 0 and v[3] > 0) v else null;
 }
 
-/// Draws `root`, laid out for a viewport of `size`, stretched over a rectangle in
-/// device pixels.
 pub fn draw(
     gpa: Allocator,
     canvas: *Canvas,
@@ -59,7 +50,6 @@ pub fn draw(
     const natural = naturalSize(root);
     const box = viewBox(root) orelse [4]f32{ 0, 0, natural.width orelse width, natural.height orelse height };
     if (box[2] <= 0 or box[3] <= 0) return;
-    // preserveAspectRatio "xMidYMid meet", or "none".
     var sx = width / box[2];
     var sy = height / box[3];
     if (!std.mem.startsWith(u8, root.attr("preserveaspectratio") orelse "", "none")) {
@@ -99,7 +89,6 @@ const Drawing = struct {
         if (style.display == .none) return;
         const name = node.element().?.name;
         const Kind = enum { g, a, path, polygon, polyline, line, rect, circle, ellipse };
-        // Anything else either draws nothing itself or is unsupported.
         const kind = std.meta.stringToEnum(Kind, name) orelse return;
         const transform = if (node.attr("transform")) |t| outer.compose(parseTransform(t)) else outer;
         if (kind == .g or kind == .a) return d.children(node, transform);
@@ -165,7 +154,6 @@ fn number(node: *const Node, name: []const u8) f32 {
     return numbers.next() orelse 0;
 }
 
-/// Reads the compact number lists of SVG, where "1.5.5-2" is three numbers.
 const Numbers = struct {
     text: []const u8,
     pos: usize = 0,
@@ -204,7 +192,6 @@ const Numbers = struct {
         return .{ n.next() orelse return null, n.next() orelse return null };
     }
 
-    /// Arc flags may be run together, as in "a1 1 0 01.5.5".
     fn flag(n: *Numbers) ?bool {
         n.skip();
         if (n.pos >= n.text.len) return null;
@@ -246,12 +233,10 @@ fn parseTransform(text: []const u8) Transform {
     return result;
 }
 
-/// Interprets path data up to the first error, as the standard requires.
 fn parsePath(p: *Path, text: []const u8) Allocator.Error!void {
     var n: Numbers = .{ .text = text };
     var command: u8 = 0;
     var control: Path.Point = .{ 0, 0 };
-    // Which curve type `control` belongs to, for smooth continuation.
     var previous: u8 = 0;
     while (true) {
         n.skip();
@@ -317,7 +302,6 @@ test "compact path syntax" {
     var p: Path = .{ .gpa = std.testing.allocator };
     defer p.deinit();
     try parsePath(&p, "M1.5.5-2,3h2v-1l1e1 0zm1 1a1 1 0 011 1");
-    // The first pair moves; the pair after it is an implicit lineto.
     try std.testing.expectEqualSlices(Path.Point, &.{ .{ 1.5, 0.5 }, .{ -2, 3 }, .{ 0, 3 }, .{ 0, 2 }, .{ 10, 2 } }, p.points.items[0..5]);
     try std.testing.expectEqual(Path.Point{ 3.5, 2.5 }, p.pen);
     const t = parseTransform("translate(10 5) scale(2)");

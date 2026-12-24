@@ -1,5 +1,3 @@
-//! Draws a laid out document onto a canvas.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Canvas = @import("Canvas.zig");
@@ -14,21 +12,16 @@ const Color = css.Color;
 pub const Painter = struct {
     canvas: *Canvas,
     lib: *Library,
-    /// Device pixels per CSS pixel.
     scale: f32,
-    /// Device position of the document origin.
     x: f32 = 0,
     y: f32 = 0,
-    /// Set while inside an element with `filter: invert()`.
     invert: bool = false,
 
-    /// Paints the page, filling the canvas's clip area with its background.
     pub fn document(p: *Painter, tree: layout.Tree) Allocator.Error!void {
         p.canvas.tiles = .{ .top = Canvas.snap(p.y), .width = @intCast(p.canvas.width) };
         defer p.canvas.tiles = null;
         p.canvas.fill(p.canvas.clip, .white);
         const root = tree.root orelse return;
-        // The root's background, or else the body's, covers the whole viewport.
         var backdrop = root.style.background;
         if (backdrop.a == 0) for (root.children) |c| {
             if (c.node) |n| if (n.isTag(.body)) {
@@ -39,7 +32,6 @@ pub const Painter = struct {
         try p.box(root, backdrop.a == 255);
     }
 
-    /// `backdrop_done` skips the backgrounds already used for the viewport.
     fn box(p: *Painter, b: *const layout.Box, backdrop_done: bool) Allocator.Error!void {
         const s = b.style;
         const outer_invert = p.invert;
@@ -107,7 +99,6 @@ pub const Painter = struct {
             const width = try p.lib.textWidth(style, m.text);
             return p.text(s, b.x - width - s.font_size * 0.5, baseline, m.text);
         }
-        // Bullets are drawn as shapes, sized in whole pixels.
         const offset = @floor(ascent * 2 / 3);
         const size = @floor((offset + 1) / 2);
         const x = b.x - offset - 8 + 1;
@@ -130,8 +121,6 @@ pub const Painter = struct {
         return null;
     }
 
-    // --- Images ---
-
     fn replaced(p: *Painter, b: *const layout.Box, r: layout.Replaced) Allocator.Error!void {
         const s = b.style;
         const e = borderWidths(s);
@@ -142,7 +131,6 @@ pub const Painter = struct {
         var x = b.x + left;
         var y = b.y + top;
         if (r.content == .image and s.object_fit != .fill) if (r.natural.ratio) |ratio| {
-            // Limited by the width or by the height, in layout units.
             const by_width: [2]f32 = .{ width, layout.snap(width / ratio) };
             const by_height: [2]f32 = .{ layout.snap(height * ratio), height };
             const contained = if (by_width[1] <= height) by_width else by_height;
@@ -163,13 +151,11 @@ pub const Painter = struct {
         p.canvas.clip = outer.intersect(p.deviceRect(b.x + left, b.y + top, b.width - left, b.height - top));
         switch (r.content) {
             .image => |i| try p.image(i, x, y, width, height),
-            // The origin moves to a whole pixel, but the size stays.
             .svg => |v| try svg.draw(p.lib.gpa, p.canvas, v.root, v.styles, .{ width, height }, @round(x * p.scale + p.x), @round(y * p.scale + p.y), width * p.scale, height * p.scale, p.invert),
         }
     }
 
     fn image(p: *Painter, i: *const Image, x: f32, y: f32, w: f32, h: f32) Allocator.Error!void {
-        // Images cover whole pixels.
         const r = p.deviceRect(x, y, w, h);
         if (r.intersect(p.canvas.clip).isEmpty()) return;
         try i.draw(p.lib.gpa, p.canvas, .{ w, h }, @floatFromInt(r.left), @floatFromInt(r.top), @floatFromInt(r.right - r.left), @floatFromInt(r.bottom - r.top), p.invert);
@@ -205,7 +191,6 @@ pub const Painter = struct {
                 }
             },
         }
-        // Layout works in steps of 1/64 pixel.
         w = @trunc(w * 64) / 64;
         h = @trunc(h * 64) / 64;
         if (!(w > 0 and h > 0)) return;
@@ -216,14 +201,13 @@ pub const Painter = struct {
         if (clip.isEmpty()) return;
         var x = b.x + e[3] + s.background_position[0].resolve(area_w - w);
         var y = b.y + e[0] + s.background_position[1].resolve(area_h - h);
-        // Where the visible area starts and ends, in the document.
         const left = (@as(f32, @floatFromInt(clip.left)) - p.x) / p.scale;
         const top = (@as(f32, @floatFromInt(clip.top)) - p.y) / p.scale;
         const right = (@as(f32, @floatFromInt(clip.right)) - p.x) / p.scale;
         const bottom = (@as(f32, @floatFromInt(clip.bottom)) - p.y) / p.scale;
         if (s.background_repeat[0]) x += @floor((left - x) / w) * w;
         if (s.background_repeat[1]) y += @floor((top - y) / h) * h;
-        const limit = 200; // Tiles of a pixel or so are not worth the time.
+        const limit = 200;
         for (0..limit) |row| {
             const tile_y = y + @as(f32, @floatFromInt(row)) * h;
             if (tile_y >= bottom) break;
@@ -237,8 +221,6 @@ pub const Painter = struct {
         }
     }
 
-    // --- Rectangles ---
-
     fn deviceRect(p: *Painter, x: f32, y: f32, w: f32, h: f32) Canvas.Rect {
         return .{
             .left = Canvas.snap(x * p.scale + p.x),
@@ -251,7 +233,6 @@ pub const Painter = struct {
     fn rect(p: *Painter, x: f32, y: f32, w: f32, h: f32, c: Color) void {
         if (c.a == 0 or w <= 0 or h <= 0) return;
         var r = p.deviceRect(x, y, w, h);
-        // Thin lines must not vanish when their edges round together.
         if (r.bottom == r.top) r.bottom += 1;
         if (r.right == r.left) r.right += 1;
         p.canvas.fill(r, p.color(c));
@@ -286,7 +267,6 @@ pub const Painter = struct {
         return v;
     }
 
-    /// `ends` tells whether to draw the left and right sides.
     fn borders(p: *Painter, s: *const css.Style, x: f32, y: f32, w: f32, h: f32, ends: [2]bool) Allocator.Error!void {
         const widths = borderWidths(s);
         if (widths[0] + widths[1] + widths[2] + widths[3] == 0) return;
@@ -338,7 +318,6 @@ pub const Painter = struct {
             },
             .dashed, .dotted => {
                 const dash = if (style == .dotted) thick else thick * 3;
-                // Start near the visible area; a border can be very long.
                 const start = if (horizontal) r.left else r.top;
                 const end = if (horizontal) @min(r.right, p.canvas.clip.right) else @min(r.bottom, p.canvas.clip.bottom);
                 const hidden = @max(0, (if (horizontal) p.canvas.clip.left else p.canvas.clip.top) -| start);

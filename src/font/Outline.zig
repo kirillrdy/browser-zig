@@ -1,18 +1,13 @@
-//! A glyph shape made of closed quadratic contours, with y pointing up.
-
 const std = @import("std");
 const Path = @import("../Path.zig");
 
 const Outline = @This();
 
 points: []Point,
-/// Index one past the last point of each contour.
 ends: []const u32,
 
 pub const Point = struct { x: i32, y: i32, on: bool };
 
-/// Appends the outline, given in 1/64 pixels, to a path with y pointing down.
-/// Consecutive off-curve points imply an on-curve point halfway between them.
 pub fn addTo(o: Outline, path: *Path, offset: f32) std.mem.Allocator.Error!void {
     var start: usize = 0;
     for (o.ends) |end| {
@@ -49,7 +44,6 @@ fn place(p: Point, offset: f32) Path.Point {
     return .{ @as(f32, @floatFromInt(p.x)) / 64 + offset, -@as(f32, @floatFromInt(p.y)) / 64 };
 }
 
-/// Rounds towards zero, like FreeType and its descendants.
 fn middle(a: Point, b: Point) Point {
     return .{ .x = @divTrunc(a.x + b.x, 2), .y = @divTrunc(a.y + b.y, 2), .on = true };
 }

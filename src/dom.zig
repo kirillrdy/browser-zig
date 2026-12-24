@@ -1,11 +1,6 @@
-//! The document tree. Deliberately mutable and pointer-linked so that a script
-//! engine can later hold references to nodes and edit the tree in place.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Elements the engine treats specially. Everything else is `.unknown`, and is
-/// identified only by `Element.name`.
 pub const Tag = enum {
     unknown,
     a,
@@ -130,7 +125,6 @@ pub const Attribute = struct {
 
 pub const Element = struct {
     tag: Tag,
-    /// Lowercase tag name.
     name: []const u8,
     attributes: std.ArrayList(Attribute) = .empty,
 };
@@ -158,7 +152,6 @@ pub const Node = struct {
         };
     }
 
-    /// The node's tag, or null when it is not an element.
     pub fn tag(node: *const Node) ?Tag {
         return switch (node.data) {
             .element => |*e| e.tag,
@@ -199,7 +192,6 @@ pub const Node = struct {
         parent.insertBefore(child, null);
     }
 
-    /// Inserts `child` before `reference`, or last when `reference` is null.
     pub fn insertBefore(parent: *Node, child: *Node, reference: ?*Node) void {
         child.remove();
         child.parent = parent;
@@ -209,7 +201,6 @@ pub const Node = struct {
         if (reference) |r| r.prev = child else parent.last_child = child;
     }
 
-    /// Detaches the node from its parent, if it has one.
     pub fn remove(node: *Node) void {
         const parent = node.parent orelse return;
         if (node.prev) |p| p.next = node.next else parent.first_child = node.next;
@@ -231,7 +222,6 @@ pub const Node = struct {
         return null;
     }
 
-    /// Next node in document order, staying inside `root`.
     pub fn following(node: *Node, root: *const Node) ?*Node {
         return node.first_child orelse node.followingSkippingChildren(root);
     }
@@ -245,7 +235,6 @@ pub const Node = struct {
         return null;
     }
 
-    /// Nearest inclusive ancestor with the given tag.
     pub fn closest(node: *Node, t: Tag) ?*Node {
         var it: ?*Node = node;
         while (it) |n| : (it = n.parent) if (n.isTag(t)) return n;
@@ -261,7 +250,6 @@ pub const Node = struct {
 };
 
 pub const Document = struct {
-    /// Owns every node and string in the tree.
     arena: Allocator,
     root: *Node,
     quirks: bool = false,
@@ -297,7 +285,6 @@ pub const Document = struct {
         return null;
     }
 
-    /// Resolves a URL fragment: `id` first, then the legacy `<a name>`.
     pub fn findFragment(doc: *const Document, name: []const u8) ?*Node {
         inline for (.{ "id", "name" }) |key| {
             var it: ?*Node = doc.root;
@@ -308,7 +295,6 @@ pub const Document = struct {
         return null;
     }
 
-    /// Title text with whitespace collapsed, or null when absent or empty.
     pub fn title(doc: *const Document, gpa: Allocator) Allocator.Error!?[]const u8 {
         const node = doc.find(.title) orelse return null;
         var raw: std.ArrayList(u8) = .empty;

@@ -1,9 +1,3 @@
-//! Compares screenshots, to measure our rendering against another browser's.
-//!
-//!   pixels diff A.png B.png [OUT.png]     differences, and where they are
-//!   pixels crop IN.png X Y W H ZOOM OUT.png
-//!   pixels dump IN.png X Y W H [r|g|b|a]  one channel as numbers
-
 const std = @import("std");
 const Io = std.Io;
 const png = @import("browser").png;
@@ -31,7 +25,6 @@ pub fn main(init: std.process.Init) !void {
             var worst: u32 = 0;
             var sum: u64 = 0;
             const result = try arena.alloc(u32, @as(usize, a.width) * height);
-            // Consecutive differing rows form one band.
             var band: ?struct { top: usize, left: usize, right: usize, count: usize, max: u32 } = null;
             for (0..height + 1) |y| {
                 var left: usize = a.width;
@@ -41,7 +34,6 @@ pub fn main(init: std.process.Init) !void {
                 if (y < height) for (0..a.width) |x| {
                     const i = y * a.width + x;
                     const d = distance(a.pixels[i], b.pixels[i]);
-                    // Faint copy of the first image, with differences in red.
                     const gray = 200 + (a.pixels[i] >> 8 & 0xFF) * 55 / 255;
                     result[i] = if (d == 0) 0xFF000000 | gray * 0x10101 else 0xFFFF0000 | (200 -| d * 4) * 0x101;
                     if (d == 0) continue;

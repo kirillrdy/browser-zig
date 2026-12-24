@@ -1,5 +1,3 @@
-//! Selector parsing and matching.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Node = @import("../dom.zig").Node;
@@ -7,16 +5,13 @@ const scanTo = @import("parser.zig").scanTo;
 const trim = @import("parser.zig").trim;
 
 pub const Selector = struct {
-    /// Rightmost (subject) compound first.
     compounds: []const Compound,
     specificity: Specificity,
     pseudo_element: PseudoElement = .none,
 };
 
-/// `.other` covers those that are never generated.
 pub const PseudoElement = enum { none, before, after, other };
 
-/// Ids, then classes/attributes/pseudo-classes, then types.
 pub const Specificity = packed struct(u32) {
     types: u10 = 0,
     classes: u11 = 0,
@@ -29,7 +24,6 @@ pub const Specificity = packed struct(u32) {
 
 pub const Compound = struct {
     parts: []const Simple,
-    /// How this compound relates to the next one in the list (to its left).
     combinator: Combinator = .descendant,
 };
 
@@ -51,7 +45,6 @@ pub const Simple = union(enum) {
     not: []const Selector,
     is: []const Selector,
     lang: []const u8,
-    /// States that never hold in a static page, such as `:hover`.
     never,
 };
 
@@ -64,12 +57,10 @@ pub const Attribute = struct {
     pub const Op = enum { exists, equals, word, dash, prefix, suffix, contains };
 };
 
-/// Matches position a*n+b among siblings.
 pub const Nth = struct { a: i32, b: i32, from_end: bool = false, of_type: bool = false };
 
 const ParseError = Allocator.Error || error{Invalid};
 
-/// Returns null if any selector is invalid, which invalidates the whole rule.
 pub fn parseList(arena: Allocator, text: []const u8) Allocator.Error!?[]const Selector {
     return parseListDepth(arena, text, 0) catch |err| switch (err) {
         error.Invalid => null,
@@ -106,9 +97,8 @@ const Parser = struct {
         var compounds: std.ArrayList(Compound) = .empty;
         var combinator: Combinator = .descendant;
         while (true) {
-            if (p.pseudo_element != .none) return error.Invalid; // Only allowed at the end.
+            if (p.pseudo_element != .none) return error.Invalid;
             const parts = try p.compound();
-            // Stored on this compound: how it relates to the one before it.
             try compounds.append(p.arena, .{ .parts = parts, .combinator = combinator });
             const before = p.pos;
             p.skipWhitespace();
@@ -184,7 +174,6 @@ const Parser = struct {
         const raw = p.text[start..p.pos];
         if (raw.len == 0) return error.Invalid;
         if (!escaped) return raw;
-        // Only single-character escapes (".md\:flex"); hex escapes are rare.
         var out: std.ArrayList(u8) = .empty;
         var i: usize = 0;
         while (i < raw.len) : (i += 1) {
@@ -296,7 +285,6 @@ const Parser = struct {
                 }
                 return if (kind == .not) .{ .not = list } else .{ .is = list };
             },
-            // These four may be written with a single colon.
             .before => return p.pseudoElement(.before),
             .after => return p.pseudoElement(.after),
             .@"first-line", .@"first-letter" => return p.pseudoElement(.other),

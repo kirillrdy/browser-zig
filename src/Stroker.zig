@@ -1,9 +1,3 @@
-//! Turns the stroke along a path into an outline that can be filled.
-//!
-//! A port of `SkStroke.cpp` and `SkStrokerPriv.cpp`, without caps other than
-//! butt and joins other than miter. Offset curves are approximated by quadratic
-//! ones, split until they are close enough at the scale of the result.
-//!
 //! Copyright 2008 The Android Open Source Project, used under Skia's BSD-style
 //! license, https://skia.org/license.
 
@@ -15,28 +9,22 @@ const Point = Path.Point;
 
 const Stroker = @This();
 
-/// The finished part of the result, and the side to the left of the current
-/// subpath. The other side is added backwards at its end.
 outer: *Path,
 inner: Path,
 radius: f32,
-/// How far an approximation may be off.
 tolerance: f32,
 scale: f32,
 first: Point = .{ 0, 0 },
 pen: Point = .{ 0, 0 },
-/// Unit normals at the start of the subpath and at the pen.
 first_normal: Point = .{ 0, 0 },
 last_normal: Point = .{ 0, 0 },
 segments: usize = 0,
 last_is_line: bool = false,
 
-/// The default of SVG.
 const miter_limit = 4;
 
 const Side = enum { outer, inner };
 
-/// Adds the outline of the stroke along `source` to `out`, before transforms.
 pub fn stroke(out: *Path, source: *const Path, width: f32) Allocator.Error!void {
     const t = source.transform;
     const scale = @max(std.math.hypot(t.a, t.b), std.math.hypot(t.c, t.d));
@@ -85,14 +73,12 @@ fn line(s: *Stroker, to: Point) Allocator.Error!void {
     s.advance(to, unit);
 }
 
-/// Along a quadratic or cubic curve.
 fn curve(s: *Stroker, p: []const Point) Allocator.Error!void {
     const end = p[p.len - 1];
     var distinct: usize = 0;
     for (p[1..], p[0 .. p.len - 1]) |b, a| distinct += @intFromBool(!std.meta.eql(a, b));
     if (distinct < 2) return s.line(end);
     if (straight(p)) {
-        // It may still turn back beyond its ends.
         var turns: [3]f32 = undefined;
         for (turnsOf(p, &turns)) |t| try s.line(evaluate(p, t));
         return s.line(end);
@@ -166,7 +152,6 @@ fn miter(s: *Stroker, unit: Point, is_line: bool) Allocator.Error!void {
             middle = withLength(middle, s.radius / half_sine) orelse middle;
         }
         const tip = add(s.pen, middle);
-        // The line before can simply go on to the tip.
         if (s.last_is_line) outside.points.items[outside.points.items.len - 1] = tip else try outside.lineTo(tip);
     }
     const n = times(after, s.radius);
@@ -175,7 +160,6 @@ fn miter(s: *Stroker, unit: Point, is_line: bool) Allocator.Error!void {
     try inside.lineTo(sub(s.pen, n));
 }
 
-/// Ends the subpath, by joining its ends if `closed`.
 fn finish(s: *Stroker, closed: bool, is_line: bool) Allocator.Error!void {
     defer {
         s.segments = 0;
@@ -203,14 +187,11 @@ fn finish(s: *Stroker, closed: bool, is_line: bool) Allocator.Error!void {
     try s.outer.close();
 }
 
-/// One side of the stroke along a curve.
 const Offset = struct {
     s: *Stroker,
     curve: []const Point,
     side: Side,
     depth: u8 = 0,
-    /// Whether the end tangents of the current part met before. Until then, less
-    /// work is done.
     met: bool = false,
 
     const Part = struct {
@@ -220,7 +201,6 @@ const Offset = struct {
         end: ?Ray = null,
     };
 
-    /// A point beside the curve with the direction there.
     const Ray = struct { at: Point, direction: Point };
 
     const Verdict = union(enum) { split, line, quad: Point };
@@ -267,7 +247,6 @@ const Offset = struct {
         return .{ .at = .{ at[0] + flip * v[1], at[1] - flip * v[0] }, .direction = v };
     }
 
-    /// Finds the control point where the tangents at both ends cross.
     fn meet(o: *const Offset, start: Ray, end: Ray) Verdict {
         const denominator = cross(start.direction, end.direction);
         if (denominator == 0 or !std.math.isFinite(denominator)) return .line;
@@ -291,7 +270,6 @@ const Offset = struct {
             if (exact[i] + tolerance < @min(quad[0][i], quad[1][i], quad[2][i])) return false;
             if (exact[i] - tolerance > @max(quad[0][i], quad[1][i], quad[2][i])) return false;
         }
-        // Compare along the line from the curve through the exact point.
         const across = sub(evaluate(o.curve, middle), exact);
         var r: [3]f32 = undefined;
         for (&r, quad) |*v, q| v.* = cross(across, sub(q, exact));
@@ -340,7 +318,6 @@ fn withLength(v: Point, length: f32) ?Point {
     return if (result[0] == 0 and result[1] == 0) null else result;
 }
 
-/// Squared distance to the line between two points, or to `a` when beside it.
 fn toSegment(p: Point, a: Point, b: Point) f32 {
     const v = sub(b, a);
     const t = dot(v, sub(p, a)) / dot(v, v);
@@ -354,7 +331,6 @@ fn toTangent(p: Point, ray: Offset.Ray) f32 {
     return distance2(p, add(ray.at, times(ray.direction, t)));
 }
 
-/// Whether all points lie nearly on a line.
 fn straight(p: []const Point) bool {
     var ends: [2]usize = .{ 0, 1 };
     var size: f32 = -1;
@@ -374,7 +350,6 @@ fn straight(p: []const Point) bool {
     return true;
 }
 
-/// Where a straight curve reverses, in order.
 fn turnsOf(p: []const Point, out: *[3]f32) []const f32 {
     const v = sub(p[p.len - 1], p[0]);
     const axis: usize = if (@abs(v[0]) > @abs(v[1])) 0 else 1;
@@ -420,7 +395,6 @@ fn evaluate(p: []const Point, t: f32) Point {
     return out;
 }
 
-/// Its length has no meaning.
 fn tangent(p: []const Point, t: f32) Point {
     const n = p.len;
     if (t == 0 and std.meta.eql(p[0], p[1])) return sub(p[2], p[0]);
@@ -449,7 +423,6 @@ test "strokes" {
     try stroke(&p, &square, 4);
     try expectExtent(&p, 8, 22);
 
-    // Curves stay at an even distance.
     var circle: Path = .{ .gpa = gpa };
     defer circle.deinit();
     try circle.moveTo(.{ 30, 20 });
@@ -479,7 +452,6 @@ test "strokes of random paths" {
         defer source.deinit();
         for (0..random.uintLessThan(usize, 12)) |_| {
             var p: [3]Point = undefined;
-            // Few different values, to get degenerate cases.
             for (&p) |*q| q.* = .{ @floatFromInt(random.uintLessThan(u8, 4)), @floatFromInt(random.uintLessThan(u8, 4)) };
             switch (random.uintLessThan(u8, 5)) {
                 0 => try source.moveTo(p[0]),

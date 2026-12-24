@@ -1,6 +1,3 @@
-//! Outlines from the `CFF2` table: PostScript-style cubic curves that can vary
-//! along the axes of a variable font.
-
 const std = @import("std");
 const Table = @import("TrueType.zig").Table;
 const Path = @import("../Path.zig");
@@ -12,17 +9,14 @@ const Cff2 = @This();
 glyphs: Index,
 global_subroutines: Index,
 font_dicts: Index,
-/// Maps glyphs to font dictionaries. Empty if there is only one.
 selector: Table,
 table: Table,
 variations: Table,
-/// Position on the variation axes, from -1 to 1 each.
 coordinates: [max_axes]f32,
 
 pub const max_axes = 8;
 const max_stack = 513;
 const max_regions = 64;
-/// Bounds the work a malicious font can cause.
 const max_operators = 100_000;
 
 const Index = struct {
@@ -41,7 +35,6 @@ const Index = struct {
 
     fn get(i: Index, n: usize) Table {
         if (n >= i.count()) return .{};
-        // Offsets count from the byte before the data.
         const base = 5 + (@as(usize, i.count()) + 1) * i.table.u8At(4) - 1;
         const start = base + i.offset(n);
         const end = base + i.offset(n + 1);
@@ -75,13 +68,11 @@ pub fn init(table: Table, coordinates: [max_axes]f32) ?Cff2 {
     };
 }
 
-/// The last two operands of an operator in a dictionary.
 fn lookUp(dict: Table, wanted: u16) ?[2]f64 {
     const all = lastOperands(4, dict, wanted) orelse return null;
     return all[2..].*;
 }
 
-/// The last operands of an operator, filled up with zeros in front.
 fn lastOperands(comptime n: usize, dict: Table, wanted: u16) ?[n]f64 {
     var operands: [n]f64 = @splat(0);
     var at: usize = 0;
@@ -107,7 +98,7 @@ fn lastOperands(comptime n: usize, dict: Table, wanted: u16) ?[n]f64 {
                 at += 4;
                 break :blk @floatFromInt(@as(i32, @bitCast(dict.u32At(at - 4))));
             },
-            30 => { // Decimal number; none of the wanted operators use one.
+            30 => {
                 while (at < dict.bytes.len) {
                     const digits = dict.u8At(at);
                     at += 1;
@@ -152,9 +143,6 @@ fn dictOf(f: *const Cff2, glyph: u16) usize {
     }
 }
 
-/// Heights in font units become heights in 1/65536 pixels. Fonts made of CJK
-/// characters get their em box aligned to pixels, like in FreeType. Hints for
-/// single strokes are not supported.
 const Heights = struct {
     scale: i64,
     em_box: ?struct { bottom: i64, top: i64, scale: i64 } = null,
@@ -166,7 +154,6 @@ const Heights = struct {
     fn init(scale: i64, private: Table) Heights {
         const group = lookUp(private, 0x0C11) orelse return .{ .scale = scale };
         if (group[1] != 1) return .{ .scale = scale };
-        // Blue zones are given as differences. Real ones take precedence.
         if (lastOperands(4, private, 6)) |d| {
             const low = d[0] + d[1];
             if (!(d[0] < -120 and low < -120 and low + d[2] > 880 and low + d[2] + d[3] > 880)) return .{ .scale = scale };
@@ -188,10 +175,8 @@ const Heights = struct {
     }
 };
 
-/// Appends a glyph with y pointing down.
 pub fn addTo(f: *const Cff2, path: *Path, glyph: u16, pixel_size: f32, units_per_em: f32, x: f32) Allocator.Error!void {
     const dict = f.font_dicts.get(f.dictOf(glyph));
-    // In two steps, as the first one is rounded.
     const scale = (fixed.div(@as(i32, @intFromFloat(@min(pixel_size, 4096) * 64)), @as(i32, @intFromFloat(@max(units_per_em, 1)))) + 32) >> 6;
     var run: Run = .{ .font = f, .path = path, .heights = .{ .scale = scale }, .origin = x };
     if (lookUp(dict, 18)) |private| if (private[0] > 0 and private[1] > 0) {
@@ -210,7 +195,7 @@ pub fn addTo(f: *const Cff2, path: *Path, glyph: u16, pixel_size: f32, units_per
     if (run.region_count == null) run.setVariation(0);
     run.call(f.glyphs.get(glyph), 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Malformed => {}, // Draw what there is.
+        error.Malformed => {},
     };
     if (run.open) try path.close();
 }
@@ -227,7 +212,6 @@ const Run = struct {
     open: bool = false,
     stems: usize = 0,
     region_count: ?usize = null,
-    /// How much each region of the variation space contributes.
     scalars: [max_regions]f32 = undefined,
     budget: usize = max_operators,
 
@@ -293,7 +277,7 @@ const Run = struct {
             r.budget -= 1;
             const s = r.stack[0..r.len];
             switch (b) {
-                10, 29 => { // callsubr, callgsubr
+                10, 29 => {
                     const index = if (b == 10) r.subroutines else r.font.global_subroutines;
                     const bias: f32 = if (index.count() < 1240) 107 else if (index.count() < 33900) 1131 else 32768;
                     const n = (try r.pop()) + bias;
@@ -301,11 +285,11 @@ const Run = struct {
                     try r.call(index.get(@intFromFloat(n)), depth + 1);
                     continue;
                 },
-                15 => { // vsindex
+                15 => {
                     const n = try r.pop();
                     r.setVariation(if (n >= 0 and n < 65536) @intFromFloat(n) else return error.Malformed);
                 },
-                16 => { // blend
+                16 => {
                     try r.blend();
                     continue;
                 },
@@ -406,7 +390,6 @@ const Run = struct {
         }
     }
 
-    /// Replaces default values and their deltas with the varied values.
     fn blend(r: *Run) Error!void {
         const wanted = try r.pop();
         const regions = r.region_count orelse 0;
@@ -442,7 +425,6 @@ const Run = struct {
         return .{ toPixels(fixed.mul(x, r.heights.scale)) + r.origin, -toPixels(r.heights.place(y)) };
     }
 
-    /// Drops everything below 1/64 pixels.
     fn toPixels(v: i64) f32 {
         return @as(f32, @floatFromInt(v >> 10)) / 64;
     }
@@ -478,7 +460,6 @@ test "damaged tables" {
     for (0..2000) |_| {
         var data: [400]u8 = undefined;
         random.bytes(&data);
-        // Enough structure to reach the glyph programs.
         data[0..5].* = .{ 2, 0, 5, 0, 7 };
         data[5..12].* = .{ 28, 0, 40, 17, 28, 0, 100 };
         data[12] = 24;
@@ -490,7 +471,6 @@ test "damaged tables" {
 }
 
 test "em box alignment" {
-    // Language group 1, and no blue zones.
     const h: Heights = .init(1049, .{ .bytes = &.{ 140, 12, 17 } });
     try std.testing.expectEqual(-5 * 65536 / 2, h.place(Heights.bottom));
     try std.testing.expectEqual(29 * 65536 / 2, h.place(Heights.top));

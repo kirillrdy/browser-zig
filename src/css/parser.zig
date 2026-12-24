@@ -1,6 +1,3 @@
-//! Parses style sheets into rules. Declaration values stay as raw text here and
-//! are interpreted in `style.zig`, since `var()` can only be resolved per element.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const selector = @import("selector.zig");
@@ -8,7 +5,6 @@ const Property = @import("style.zig").Property;
 
 pub const Declaration = struct {
     property: Property,
-    /// Full `--name` for custom properties, otherwise empty.
     custom_name: []const u8 = "",
     value: []const u8,
     important: bool = false,
@@ -17,7 +13,6 @@ pub const Declaration = struct {
 pub const Rule = struct {
     selectors: []const selector.Selector,
     declarations: []const Declaration,
-    /// Index into `Stylesheet.media`, or null when unconditional.
     media: ?u32,
 };
 
@@ -53,7 +48,7 @@ const Parser = struct {
             const prelude_end = scanTo(text, pos, if (text[pos] == '@') "{;" else "{");
             const prelude = trim(text[pos..prelude_end]);
             if (prelude_end >= text.len) return;
-            if (text[prelude_end] == ';') { // @import, @charset, ...
+            if (text[prelude_end] == ';') {
                 pos = prelude_end + 1;
                 continue;
             }
@@ -82,7 +77,6 @@ const Parser = struct {
         } else if (std.ascii.eqlIgnoreCase(name, "layer")) {
             try p.ruleList(body, media, depth + 1);
         } else if (std.ascii.eqlIgnoreCase(name, "supports")) {
-            // Feature queries mostly guard things we lack, so take the fallback.
             if (std.ascii.startsWithIgnoreCase(condition, "not")) try p.ruleList(body, media, depth + 1);
         }
     }
@@ -93,7 +87,7 @@ pub fn parseDeclarations(arena: Allocator, text: []const u8) Allocator.Error![]c
     var pos: usize = 0;
     while (pos < text.len) {
         const end = scanTo(text, pos, ";{");
-        if (end < text.len and text[end] == '{') { // A nested rule, which is unsupported.
+        if (end < text.len and text[end] == '{') {
             pos = @min(scanTo(text, end + 1, "}") + 1, text.len);
             continue;
         }
@@ -123,8 +117,6 @@ pub fn trim(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \t\r\n\x0c");
 }
 
-/// Index of the first top-level occurrence of one of `stops`, skipping strings,
-/// escapes and balanced brackets. Returns `text.len` when there is none.
 pub fn scanTo(text: []const u8, start: usize, stops: []const u8) usize {
     var i = start;
     var depth: usize = 0;
@@ -147,7 +139,6 @@ pub fn scanTo(text: []const u8, start: usize, stops: []const u8) usize {
     return text.len;
 }
 
-/// Splits on top-level whitespace: `1px rgb(0, 0, 0)` has two parts.
 pub const ValueIterator = struct {
     text: []const u8,
     pos: usize = 0,

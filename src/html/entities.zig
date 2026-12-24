@@ -1,12 +1,8 @@
-//! Named character references, from the WHATWG table in entities.txt.
-//! Each line is `name[;] codepoint [codepoint]`, sorted by byte value.
-
 const std = @import("std");
 
 const table = @embedFile("entities.txt");
 
 pub const Match = struct {
-    /// Bytes of the name consumed, including any trailing semicolon.
     len: usize,
     codepoints: [2]u21,
 
@@ -17,7 +13,6 @@ pub const Match = struct {
 
 const max_name_len = 32;
 
-/// Finds the longest entity name that prefixes `text` (the input after `&`).
 pub fn longestMatch(text: []const u8) ?Match {
     var end: usize = 0;
     while (end < text.len and end < max_name_len and std.ascii.isAlphanumeric(text[end])) end += 1;
@@ -55,7 +50,6 @@ test longestMatch {
     try std.testing.expectEqual(4, longestMatch("notit;").?.len + 1);
     try std.testing.expectEqual(0x2209, longestMatch("notin;").?.codepoints[0]);
     try std.testing.expectEqual(null, longestMatch("bogus;"));
-    // First and last lines of the table, and a two-codepoint entry.
     try std.testing.expectEqual(198, longestMatch("AElig").?.codepoints[0]);
     try std.testing.expectEqual(8204, longestMatch("zwnj;").?.codepoints[0]);
     try std.testing.expectEqual(2, longestMatch("NotEqualTilde;").?.slice().len);

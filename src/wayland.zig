@@ -1,8 +1,3 @@
-//! A Wayland client for a single window, speaking the wire protocol directly.
-//!
-//! Every message is `object id, size << 16 | opcode, arguments...` in 32-bit
-//! words of native byte order. File descriptors travel as ancillary data.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -10,20 +5,15 @@ const linux = std.os.linux;
 const posix = std.posix;
 
 pub const Event = union(enum) {
-    /// The window's size (logical pixels) or scale changed.
     resize,
-    /// The compositor is ready for another frame.
     frame,
     close,
     pointer_move: struct { x: f32, y: f32 },
     pointer_leave,
     button: struct { code: u32, pressed: bool },
-    /// In logical pixels; positive moves the content up.
     scroll: f32,
-    /// `code` is a Linux evdev key code.
     key: struct { code: u32, pressed: bool },
     modifiers: Modifiers,
-    /// Keyboard focus was lost, so no release events will follow.
     keyboard_leave,
     repeat_info: struct { rate: u32, delay_ms: u32 },
 };
@@ -35,10 +25,8 @@ pub const Cursor = enum(u32) { default = 1, pointer = 4, text = 9 };
 pub const Buffer = struct {
     id: u32,
     memory: []align(std.heap.page_size_min) u8,
-    /// Device pixels.
     width: u32,
     height: u32,
-    /// Being read by the compositor.
     busy: bool = false,
 
     pub fn pixels(b: *Buffer) []u32 {
@@ -58,7 +46,6 @@ pub const Window = struct {
 
     next_id: u32 = 2,
     free_ids: std.ArrayList(u32) = .empty,
-    // Object ids; zero means the object does not exist.
     registry: u32 = 0,
     sync: u32 = 0,
     compositor: u32 = 0,
@@ -79,7 +66,6 @@ pub const Window = struct {
     frame_callback: u32 = 0,
 
     buffers: std.ArrayList(*Buffer) = .empty,
-    /// Logical pixels.
     width: u32,
     height: u32,
     pending_width: u32 = 0,
@@ -117,19 +103,19 @@ pub const Window = struct {
         try w.request(w.wm_base, 2, .{ w.xdg_surface, w.surface });
         w.toplevel = try w.newId();
         try w.request(w.xdg_surface, 1, .{w.toplevel});
-        try w.request(w.toplevel, 3, .{@as([]const u8, "browser-zig")}); // set_app_id
+        try w.request(w.toplevel, 3, .{@as([]const u8, "browser-zig")});
         if (w.decoration_manager != 0) {
             w.decoration = try w.newId();
             try w.request(w.decoration_manager, 1, .{ w.decoration, w.toplevel });
-            try w.request(w.decoration, 1, .{@as(u32, 2)}); // Ask for server-side.
+            try w.request(w.decoration, 1, .{@as(u32, 2)});
         }
-        try w.request(w.surface, 6, .{}); // The first commit asks for a configure.
+        try w.request(w.surface, 6, .{});
         while (!w.configured) try w.wait();
         return w;
     }
 
     pub fn close(w: *Window) void {
-        w.stream.close(w.io); // The compositor cleans up everything we made.
+        w.stream.close(w.io);
         for (w.buffers.items) |b| {
             posix.munmap(b.memory);
             w.gpa.destroy(b);
@@ -151,7 +137,6 @@ pub const Window = struct {
     }
 
     pub fn setTitle(w: *Window, title: []const u8) !void {
-        // Messages are limited to 4 KiB. Cut on a character boundary.
         var len: usize = @min(title.len, 256);
         while (len > 0 and len < title.len and title[len] & 0xC0 == 0x80) len -= 1;
         if (std.mem.findScalar(u8, title[0..len], 0)) |nul| len = nul;
@@ -165,10 +150,6 @@ pub const Window = struct {
         try w.request(w.cursor_device, 1, .{ w.pointer_serial, @as(u32, @backingInt(cursor)) });
     }
 
-    // --- Frames ---
-
-    /// A buffer to draw the next frame into, or null while the compositor is
-    /// still busy with earlier ones. Finish with `present`.
     pub fn acquire(w: *Window) !?*Buffer {
         if (w.frame_callback != 0) return null;
         const width = w.width * w.scale;
@@ -180,7 +161,7 @@ pub const Window = struct {
                 i += 1;
             } else if (b.width == width and b.height == height) {
                 return b;
-            } else { // Left over from another window size.
+            } else {
                 try w.request(b.id, 0, .{});
                 posix.munmap(b.memory);
                 w.gpa.destroy(b);
@@ -208,14 +189,14 @@ pub const Window = struct {
             return err;
         };
         errdefer posix.munmap(memory);
-        try w.out_fds.append(w.gpa, fd); // Closed once sent.
+        try w.out_fds.append(w.gpa, fd);
 
         const pool = try w.newId();
         try w.request(w.shm, 0, .{ pool, @as(u32, @intCast(size)) });
         const b = try w.gpa.create(Buffer);
         errdefer w.gpa.destroy(b);
         b.* = .{ .id = try w.newId(), .memory = memory, .width = width, .height = height };
-        try w.request(pool, 0, .{ b.id, @as(u32, 0), width, height, stride, @as(u32, 1) }); // XRGB8888
+        try w.request(pool, 0, .{ b.id, @as(u32, 0), width, height, stride, @as(u32, 1) });
         try w.request(pool, 1, .{});
         return b;
     }
@@ -230,8 +211,6 @@ pub const Window = struct {
         try w.request(w.surface, 6, .{});
     }
 
-    // --- Wire protocol: sending ---
-
     fn newId(w: *Window) !u32 {
         if (w.free_ids.pop()) |id| return id;
         defer w.next_id += 1;
@@ -242,7 +221,7 @@ pub const Window = struct {
         const start = w.out.items.len;
         errdefer w.out.shrinkRetainingCapacity(start);
         try w.word(object);
-        try w.word(0); // Patched below.
+        try w.word(0);
         inline for (args) |arg| switch (@TypeOf(arg)) {
             u32 => try w.word(arg),
             []const u8 => {
@@ -298,8 +277,6 @@ pub const Window = struct {
         w.out.clearRetainingCapacity();
     }
 
-    // --- Wire protocol: receiving ---
-
     const max_fds = 28;
 
     fn roundtrip(w: *Window) !void {
@@ -308,7 +285,6 @@ pub const Window = struct {
         while (w.sync != 0) try w.wait();
     }
 
-    /// Blocks until at least one batch of messages has been handled.
     fn wait(w: *Window) !void {
         try w.flush();
         var poll = [_]posix.pollfd{.{ .fd = w.handle(), .events = posix.POLL.IN }};
@@ -316,7 +292,6 @@ pub const Window = struct {
         try w.receive();
     }
 
-    /// Reads what is available and appends to `events`. Call when readable.
     pub fn receive(w: *Window) !void {
         try w.in.ensureUnusedCapacity(w.gpa, 16 * 1024);
         const space = w.in.unusedCapacitySlice();
@@ -373,7 +348,6 @@ pub const Window = struct {
         fn int(a: *Args) !i32 {
             return @bitCast(try a.uint());
         }
-        /// 24.8 fixed point.
         fn fixed(a: *Args) !f32 {
             return @as(f32, @floatFromInt(try a.int())) / 256;
         }
@@ -409,7 +383,7 @@ pub const Window = struct {
             w.frame_callback = 0;
             try w.emit(.frame);
         } else if (object == w.wm_base) {
-            try w.request(w.wm_base, 3, .{try args.uint()}); // Answer a ping.
+            try w.request(w.wm_base, 3, .{try args.uint()});
         } else if (object == w.toplevel) switch (opcode) {
             0 => {
                 w.pending_width = try args.uint();
@@ -428,7 +402,7 @@ pub const Window = struct {
                 try w.emit(.resize);
             }
         } else if (object == w.surface) {
-            if (opcode == 2) { // preferred_buffer_scale
+            if (opcode == 2) {
                 const scale = std.math.clamp(try args.uint(), 1, 8);
                 if (scale != w.scale) {
                     w.scale = scale;
@@ -478,8 +452,6 @@ pub const Window = struct {
                 try w.request(w.cursor_manager, 1, .{ w.cursor_device, w.pointer });
             }
         }
-        // When a device goes away its object goes stale, and a new one is needed once
-        // the capability returns.
         if (capabilities & 1 == 0 and w.pointer != 0) {
             if (w.cursor_device != 0) try w.request(w.cursor_device, 0, .{});
             if (w.seat_version >= 3) try w.request(w.pointer, 1, .{});
@@ -500,25 +472,25 @@ pub const Window = struct {
 
     fn pointerEvent(w: *Window, opcode: u16, args: *Args) !void {
         switch (opcode) {
-            0 => { // enter: serial, surface, x, y
+            0 => {
                 w.pointer_serial = try args.uint();
                 _ = try args.uint();
-                w.cursor = null; // Undefined until set after each enter.
+                w.cursor = null;
                 try w.setCursor(.default);
                 try w.emit(.{ .pointer_move = .{ .x = try args.fixed(), .y = try args.fixed() } });
             },
             1 => try w.emit(.pointer_leave),
-            2 => { // motion: time, x, y
+            2 => {
                 _ = try args.uint();
                 try w.emit(.{ .pointer_move = .{ .x = try args.fixed(), .y = try args.fixed() } });
             },
-            3 => { // button: serial, time, button, state
+            3 => {
                 _ = try args.uint();
                 _ = try args.uint();
                 const code = try args.uint();
                 try w.emit(.{ .button = .{ .code = code, .pressed = try args.uint() == 1 } });
             },
-            4 => { // axis: time, axis, value
+            4 => {
                 _ = try args.uint();
                 const vertical = try args.uint() == 0;
                 const value = try args.fixed();
@@ -526,7 +498,7 @@ pub const Window = struct {
                 if (w.seat_version < 5) try w.scrollFrame();
             },
             5 => try w.scrollFrame(),
-            9 => { // axis_value120: axis, value
+            9 => {
                 const vertical = try args.uint() == 0;
                 const value = try args.int();
                 if (vertical) w.axis_wheel += @as(f32, @floatFromInt(value)) / 120;
@@ -535,8 +507,6 @@ pub const Window = struct {
         }
     }
 
-    /// Combines the scroll events of one pointer frame. Wheels report both whole
-    /// clicks and a distance; only the clicks count then.
     fn scrollFrame(w: *Window) !void {
         const pixels_per_click = 90;
         const distance = if (w.axis_wheel != 0) w.axis_wheel * pixels_per_click else w.axis * 1.5;
@@ -547,21 +517,20 @@ pub const Window = struct {
 
     fn keyboardEvent(w: *Window, opcode: u16, args: *Args) !void {
         switch (opcode) {
-            0 => { // keymap: format, fd, size. Unused, but the descriptor is ours to close.
+            0 => {
                 if (w.in_fds.items.len > 0) _ = linux.close(w.in_fds.orderedRemove(0));
             },
             2 => try w.emit(.keyboard_leave),
-            3 => { // key: serial, time, key, state
+            3 => {
                 _ = try args.uint();
                 _ = try args.uint();
                 const code = try args.uint();
                 const state = try args.uint();
                 if (state <= 1) try w.emit(.{ .key = .{ .code = code, .pressed = state == 1 } });
             },
-            4 => { // modifiers: serial, depressed, latched, locked, group
+            4 => {
                 _ = try args.uint();
                 const active = try args.uint() | try args.uint();
-                // Bit positions every xkb keymap in practice agrees on.
                 try w.emit(.{ .modifiers = .{ .shift = active & 1 != 0, .ctrl = active & 4 != 0, .alt = active & 8 != 0 } });
             },
             5 => {

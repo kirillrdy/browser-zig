@@ -1,6 +1,3 @@
-//! Arithmetic on 16.16 fixed-point numbers, rounded like in FreeType.
-
-/// a * b / 2^16, rounding halves away from zero.
 pub fn mul(a: i64, b: i64) i64 {
     const ab = a * b;
     return (ab + 0x8000 - @intFromBool(ab < 0)) >> 16;
