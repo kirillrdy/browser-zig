@@ -519,7 +519,24 @@ const error_kinds = [_]struct { []const u8, Realm.Intrinsic }{
     .{ "RangeError", .range_error_prototype },         .{ "SyntaxError", .syntax_error_prototype },
     .{ "ReferenceError", .reference_error_prototype }, .{ "EvalError", .eval_error_prototype },
     .{ "URIError", .uri_error_prototype },             .{ "AggregateError", .aggregate_error_prototype },
+    .{ "CompileError", .compile_error_prototype },     .{ "LinkError", .link_error_prototype },
+    .{ "RuntimeError", .runtime_error_prototype },
 };
+const wasm_errors = error_kinds.len - 3;
+
+fn installError(vm: *Vm, holder: *Object, i: usize) Error!*Object {
+    const title, const which = error_kinds[i];
+    const p = vm.realm.get(which);
+    const e = try helpers.constructorOn(vm, holder, title, errorConstructor, if (which == .aggregate_error_prototype) 2 else 1, p, @intCast(i));
+    try vm.define(p, vm.name(.name), try vm.newString(title), .method);
+    try vm.define(p, vm.name(.message), vm.name(.empty), .method);
+    return e;
+}
+
+pub fn installWasmErrors(vm: *Vm, holder: *Object) Error!void {
+    const base = try vm.get(.object(vm.realm.get(.error_prototype)), vm.name(.constructor));
+    for (wasm_errors..error_kinds.len) |i| try (try installError(vm, holder, i)).setPrototypeRaw(&vm.heap, base.asObject());
+}
 
 fn errorConstructor(vm: *Vm, c: *const Call) Error!Value {
     const kind = error_kinds[c.native().magic];
@@ -720,14 +737,11 @@ pub fn install(vm: *Vm) Error!void {
     _ = try magicMethod(vm, bp, "valueOf", booleanValueOf, 0, 1);
 
     var error_constructor: ?*Object = null;
-    for (error_kinds, 0..) |k, i| {
-        const ep = r.get(k[1]);
-        const e = try helpers.constructorMagic(vm, k[0], errorConstructor, if (k[1] == .aggregate_error_prototype) 2 else 1, ep, @intCast(i));
-        try vm.define(ep, vm.name(.name), try vm.newString(k[0]), .method);
-        try vm.define(ep, vm.name(.message), vm.name(.empty), .method);
+    for (0..wasm_errors) |i| {
+        const e = try installError(vm, r.global, i);
         if (error_constructor) |base| try e.setPrototypeRaw(&vm.heap, base) else {
             error_constructor = e;
-            try helpers.methods(vm, ep, &.{.{ "toString", errorToString, 0 }});
+            try helpers.methods(vm, r.get(.error_prototype), &.{.{ "toString", errorToString, 0 }});
             try helpers.methods(vm, e, &.{ .{ "captureStackTrace", captureStackTrace, 2 }, .{ "isError", isError, 1 } });
             try vm.define(e, try vm.keyFrom("stackTraceLimit"), .int(10), .data);
         }

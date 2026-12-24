@@ -65,6 +65,7 @@ joining: std.ArrayList(*Object) = .empty,
 lookups: [2048]Lookup = @splat(.{}),
 absent: ?*Object = null,
 realm_count: u32 = 0,
+wasm: @import("../wasm/store.zig").State,
 
 pub const Host = struct {
     context: ?*anyopaque = null,
@@ -133,7 +134,7 @@ const max_depth = 12000;
 
 pub fn create(gpa: Allocator) Allocator.Error!*Vm {
     const vm = try gpa.create(Vm);
-    vm.* = .{ .gpa = gpa, .heap = .{ .gpa = gpa }, .stack = &.{}, .frames = &.{} };
+    vm.* = .{ .gpa = gpa, .heap = .{ .gpa = gpa }, .stack = &.{}, .frames = &.{}, .wasm = .{ .types = .{ .gpa = gpa } } };
     vm.stack = try gpa.alloc(Value, stack_size);
     @memset(vm.stack, .undefined);
     vm.frames = try gpa.alloc(Frame, max_depth + 16);
@@ -154,6 +155,7 @@ pub fn create(gpa: Allocator) Allocator.Error!*Vm {
 pub fn destroy(vm: *Vm) void {
     const gpa = vm.gpa;
     vm.heap.deinit();
+    vm.wasm.deinit();
     vm.atoms.deinit(gpa);
     vm.symbol_registry.deinit(gpa);
     vm.jobs.deinit(gpa);
@@ -266,6 +268,7 @@ pub noinline fn collect(vm: *Vm) void {
         var u = f.upvalues;
         while (u) |x| : (u = x.next) h.markCell(x);
     }
+    vm.wasm.trace(h);
     h.mark(vm.exception);
     if (vm.has_realm) h.markCell(vm.realm);
     h.markAll(vm.roots.items);
@@ -317,7 +320,7 @@ pub fn throw(vm: *Vm, v: Value) Error {
     return error.JsException;
 }
 
-pub const ErrorKind = enum { error_, type_error, range_error, syntax_error, reference_error, eval_error, uri_error };
+pub const ErrorKind = enum { error_, type_error, range_error, syntax_error, reference_error, eval_error, uri_error, compile_error, link_error, runtime_error };
 
 pub fn throwError(vm: *Vm, kind: ErrorKind, comptime format: []const u8, args: anytype) Error {
     @branchHint(.cold);

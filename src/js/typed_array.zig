@@ -77,13 +77,15 @@ pub const Buffer = struct {
     max_length: ?usize = null,
     detached: bool = false,
     shared: bool = false,
+    /// The WebAssembly memory that the bytes belong to
+    owner: ?*anyopaque = null,
 
     pub fn trace(b: *Buffer, h: *Heap) void {
-        h.countExternal(b.memory.len);
+        if (b.owner) |o| h.markCell(o) else h.countExternal(b.memory.len);
     }
 
     pub fn finalize(b: *Buffer, gpa: Allocator) void {
-        gpa.free(b.memory);
+        if (b.owner == null) gpa.free(b.memory);
     }
 
     pub fn bytes(b: *const Buffer) []align(8) u8 {
@@ -115,7 +117,8 @@ pub const View = struct {
     }
 
     pub fn bytes(v: *const View) []u8 {
-        return v.buffer.cell(Buffer).memory[v.offset..][0 .. v.length() * v.kind.size()];
+        const n = v.length() * v.kind.size();
+        return if (n == 0) &.{} else v.buffer.cell(Buffer).memory[v.offset..][0..n];
     }
 };
 
@@ -226,6 +229,13 @@ fn allocate(vm: *Vm, length: usize, max: ?usize, prototype: *Object, shared: boo
     return vm.newCellObject(prototype, .array_buffer, b);
 }
 
+/// A buffer over the memory of a cell, which stays alive with it.
+pub fn borrowedBuffer(vm: *Vm, memory: []align(8) u8, owner: *anyopaque) Error!*Object {
+    const b = try vm.heap.create(Buffer);
+    b.* = .{ .memory = memory, .length = memory.len, .owner = owner };
+    return vm.newCellObject(vm.realm.get(.array_buffer_prototype), .array_buffer, b);
+}
+
 pub fn newArray(vm: *Vm, kind: Kind, length: usize) Error!*Object {
     return newView(vm, kind, try newBuffer(vm, length * kind.size()), 0, length, vm.realm.get(kind.prototype()));
 }
@@ -325,16 +335,17 @@ fn bufferTransfer(vm: *Vm, c: *const Call) Error!Value {
     const b = try bufferOf(vm, c, false);
     const n = if (c.arg(0) == .undefined) b.length else try toIndex(vm, c.arg(0));
     if (b.detached) return vm.throwType("Cannot transfer a detached ArrayBuffer", .{});
+    if (b.owner != null) return vm.throwType("Cannot transfer the ArrayBuffer of a WebAssembly.Memory", .{});
     const keep = c.native().magic == 0;
     const r = try allocate(vm, n, if (keep) b.max_length else null, vm.realm.get(.array_buffer_prototype), false);
     const k = @min(n, b.length);
     @memcpy(r.cell(Buffer).memory[0..k], b.memory[0..k]);
-    detach(vm, b);
+    detach(vm.gpa, b);
     return .object(r);
 }
 
-pub fn detach(vm: *Vm, b: *Buffer) void {
-    vm.gpa.free(b.memory);
+pub fn detach(gpa: Allocator, b: *Buffer) void {
+    if (b.owner == null) gpa.free(b.memory);
     b.memory = &.{};
     b.length = 0;
     b.detached = true;

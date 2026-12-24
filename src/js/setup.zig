@@ -19,7 +19,7 @@ fn throwTypeError(vm: *Vm, _: *const Call) Error!Value {
 
 fn parentOf(which: Realm.Intrinsic) Realm.Intrinsic {
     return switch (which) {
-        .type_error_prototype, .range_error_prototype, .syntax_error_prototype, .reference_error_prototype, .eval_error_prototype, .uri_error_prototype, .aggregate_error_prototype => .error_prototype,
+        .type_error_prototype, .range_error_prototype, .syntax_error_prototype, .reference_error_prototype, .eval_error_prototype, .uri_error_prototype, .aggregate_error_prototype, .compile_error_prototype, .link_error_prototype, .runtime_error_prototype => .error_prototype,
         .array_iterator_prototype, .string_iterator_prototype, .regexp_iterator_prototype, .map_iterator_prototype, .set_iterator_prototype, .generator_prototype => .iterator_prototype,
         .async_generator_prototype => .async_iterator_prototype,
         .generator_function_prototype, .async_function_prototype, .async_generator_function_prototype => .function_prototype,
@@ -98,6 +98,7 @@ pub fn newRealm(vm: *Vm) Error!*Realm {
     try @import("promise.zig").install(vm);
     try @import("generator.zig").install(vm);
     try @import("proxy.zig").install(vm);
+    try @import("../wasm/api.zig").install(vm);
 
     try helpers.constant(vm, global, "undefined", .undefined);
     try helpers.constant(vm, global, "NaN", .number(std.math.nan(f64)));

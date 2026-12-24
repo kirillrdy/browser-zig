@@ -30,4 +30,10 @@ pub const types = .{
     @import("regexp.zig").RegExp,
     @import("regexp.zig").Program,
     @import("regexp.zig").StringIterator,
+    @import("../wasm/store.zig").Compiled,
+    @import("../wasm/store.zig").Instance,
+    @import("../wasm/store.zig").Function,
+    @import("../wasm/store.zig").Memory,
+    @import("../wasm/store.zig").Table,
+    @import("../wasm/store.zig").Global,
 };

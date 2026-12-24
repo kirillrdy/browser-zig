@@ -32,11 +32,15 @@ pub fn constructor(vm: *Vm, name: []const u8, f: function.NativeFn, length: u32,
 }
 
 pub fn constructorMagic(vm: *Vm, name: []const u8, f: function.NativeFn, length: u32, prototype: *Object, magic: u32) Error!*Object {
+    return constructorOn(vm, vm.realm.global, name, f, length, prototype, magic);
+}
+
+pub fn constructorOn(vm: *Vm, holder: *Object, name: []const u8, f: function.NativeFn, length: u32, prototype: *Object, magic: u32) Error!*Object {
     const key = try vm.keyFrom(name);
     const o = try vm.newNative(key, f, .{ .length = length, .constructor = true, .magic = magic });
     try vm.define(o, vm.name(.prototype), .object(prototype), .constant);
     try vm.define(prototype, vm.name(.constructor), .object(o), .method);
-    try vm.define(vm.realm.global, key, .object(o), .method);
+    try vm.define(holder, key, .object(o), .method);
     return o;
 }
 

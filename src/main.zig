@@ -68,8 +68,9 @@ fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, u
         if (page.loader.phase == .complete) {
             const at = settled orelse engine.now();
             settled = at;
-            const wait = engine.timeout();
-            if (wait == null or engine.now() - at > 1000) break;
+            const waited = engine.now() - at;
+            const idle = engine.timeout() == null or waited > 1000;
+            if (idle and engine.loads.items.len == 0 or waited > 10_000) break;
         }
         const wait = @min(5, @ceil(engine.timeout() orelse 5));
         if (wait > 0) try io.sleep(.fromMilliseconds(@intFromFloat(wait)), .awake);

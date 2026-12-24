@@ -17,6 +17,7 @@ compositor and Zig 0.17.1.
 | Load over HTTP(S) or from disk, convert to UTF-8 | `net.zig`, `web/loading.zig` |
 | Tokenize HTML and build the document tree | `html/`, `dom.zig` |
 | Compile and run JavaScript | `js/` |
+| Validate, compile and run WebAssembly | `wasm/` |
 | Connect scripts to the page: DOM, events, timers, fetch, canvas | `web/` |
 | Parse style sheets, match selectors, cascade | `css/` |
 | Build boxes, break lines, assign positions | `layout.zig`, `layout/` |
@@ -35,6 +36,9 @@ keep their layout.
 
 The JavaScript engine compiles to register bytecode and interprets it; there is no JIT. Values are
 NaN-boxed, objects have shapes with inline caches, and the garbage collector is mark and sweep.
+
+WebAssembly is validated and turned into register instructions in one pass, then interpreted. It covers
+version 2.0 without SIMD, enough for the documentation that `zig std` serves.
 
 ## Speedometer
 
@@ -58,6 +62,8 @@ those files. Text on an ordinary page depends on the installed fonts.
 ## Not there yet
 
 - In JavaScript: a JIT, `Intl` beyond basic English formatting, and about 2.6% of the test262 tests that apply
+- In WebAssembly: SIMD, threads, 64-bit and multiple memories, exceptions, garbage collection, tail calls
+- Multi-column layout
 - WebP, GIF and AVIF images; audio, video, WebGL, workers and web sockets
 - The system clipboard (copy and paste work inside the browser), tabs, sending cookies, a cache on disk
 - OpenType fonts with `CFF` outlines (`CFF2` works), stroke hints in `CFF2`, complex scripts, right-to-left text

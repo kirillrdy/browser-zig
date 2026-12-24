@@ -327,6 +327,92 @@ test "mouse and keyboard reach the page" {
     try std.testing.expectEqual(100, page.scroll[1]);
 }
 
+/// Compiled from this, with functions named after what they do:
+///   imports env.note (i32) -> i32 and env.base, an immutable i32 global
+///   memory of 1 to 3 pages with "hello" at 8, a table of fac, swap, note and null, a mutable global count
+///   old(x) = x + 7 * 10, with x still on the stack when its local becomes 7
+///   pick(x) = br_table over three blocks: 111, 110 or 100; read(x) = the signed byte at x + 8
+///   tell(x) = note(x) after adding base to count; apply(i, x) = call_indirect i64 -> i64
+const wasm_module = "AGFzbQEAAAABIQZgAn9+An5/YAF/AX9gAX4BfmACf34BfmACf38Bf2AAAAIYAgNlbnYEbm90ZQABA2VudgRiYXNlA38AAwwLAAIBAQEBAQEDBAUEBAFwAAQFBAEBAQMGBgF/AUEACwdkDgZtZW1vcnkCAAV0YWJsZQEABWNvdW50AwEEc3dhcAABA2ZhYwACA3N1bQADA29sZAAEBHBpY2sABQRyZWFkAAYEZ3JvdwAHBHRlbGwACAVhcHBseQAJA2RpdgAKBGRlZXAACwkJAQBBAAsDAgEACpcBCwYAIAEgAAsVACAAUAR+QgEFIAAgAEIBfRACfgsLGQEBfwNAIAEgAGohASAAQQFrIgANAAsgAQsOACAAQQchACAAQQpsagsbAAJ/An8Cf0HkACAADgIAAQILQQFqC0EKagsLBwAgACwACAsGACAAQAALDQAjASMAaiQBIAAQAAsJACABIAARAgALBwAgACABbQsEABALCwsLAQBBCAsFaGVsbG8=";
+
+test "WebAssembly modules compile, link and run" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 400, 300);
+    try h.expect("var bytes = Uint8Array.from(atob('" ++ wasm_module ++
+        \\'), c => c.charCodeAt(0));
+        \\var told = [], module = new WebAssembly.Module(bytes);
+        \\var env = { base: 5, note(x) { told.push(x); if (x < 0) throw new Error("no " + x); return x * 2; } };
+        \\var w = new WebAssembly.Instance(module, { env }).exports;
+        \\var fails = f => { try { return "fine " + f(); } catch (e) { return e.name + ": " + e.message; } };
+        \\WebAssembly.Module.imports(module).map(i => i.module + "." + i.name + " " + i.kind).join()
+    , "env.note function,env.base global");
+    try h.expect("[w.swap(1, 2n), w.fac(20n), w.fac(21n), w.sum(1000), w.old(3), w.pick(0), w.pick(1), w.pick(9)].join()", "2,1,2432902008176640000,-4249290049419214848,500500,73,111,110,100");
+    try h.expect("[w.tell(4), w.count.value, fails(() => w.tell(-1)), w.count.value, told].join()", "8,5,Error: no -1,10,4,-1");
+    try h.expect("[w.apply(0, 5n), fails(() => w.apply(1, 5n)), fails(() => w.apply(3, 5n)), fails(() => w.apply(4, 5n))].join()", "120,RuntimeError: null function or function signature mismatch,RuntimeError: null function or function signature mismatch,RuntimeError: table index is out of bounds");
+    try h.expect("[fails(() => w.div(1, 0)), fails(() => w.div(-2147483648, -1)), fails(w.deep), w.div(-7, 2)].join()", "RuntimeError: divide by zero,RuntimeError: divide result unrepresentable,RangeError: Maximum call stack size exceeded,-3");
+    try h.expect("w.table.get(0) === w.fac && w.table.get(3) === null && (w.table.set(3, w.fac), w.apply(3, 3n))", "6");
+    try h.expect("[fails(() => new WebAssembly.Instance(module, {})), fails(() => new WebAssembly.Instance(module, { env: { note: 1 } }))].map(m => m.split(':')[0]).join()", "TypeError,LinkError");
+}
+
+test "growing a WebAssembly memory detaches its buffer" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 400, 300);
+    try h.expect("var w = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('" ++ wasm_module ++
+        \\'), c => c.charCodeAt(0))), { env: { base: 1, note: x => x } }).exports;
+        \\var old = new Uint8Array(w.memory.buffer, 8, 5), text = String.fromCharCode(...old);
+        \\old[0] = 200;
+        \\[text, w.read(0), w.memory.buffer === w.memory.buffer, w.grow(1), old.length, old[0], old.slice === undefined, w.read(0), w.memory.buffer.byteLength].join()
+    , "hello,-56,true,1,0,,false,-56,131072");
+    try h.expect("[w.grow(2), w.memory.grow(1), w.grow(1), w.read(3 * 65536 - 9), (() => { try { w.read(3 * 65536 - 8) } catch (e) { return e instanceof WebAssembly.RuntimeError && e.message } })()].join()", "-1,2,-1,0,memory access out of bounds");
+    h.engine.vm.collect();
+    try h.expect("String.fromCharCode(...new Uint8Array(w.memory.buffer, 9, 4)) + (() => { try { w.memory.buffer.transfer() } catch (e) { return e.name } })()", "elloTypeError");
+}
+
+test "WebAssembly can be streamed from a response of the right type" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<script>var log = [], bytes = Uint8Array.from(atob('" ++ wasm_module ++
+        \\'), c => c.charCodeAt(0)), env = { base: 1, note: x => x };
+        \\const get = type => fetch(URL.createObjectURL(new Blob([bytes], { type })));
+        \\WebAssembly.instantiateStreaming(get("application/wasm"), { env }).then(r => log.push(r.instance.exports.sum(4)));
+        \\WebAssembly.instantiateStreaming(get("text/plain"), { env }).catch(e => log.push(e.name));
+        \\WebAssembly.compile(bytes.subarray(1)).catch(e => log.push(e.name));</script>
+    , 400, 300);
+    for (0..20) |_| try h.settle();
+    try h.expect("log.sort().join()", "10,CompileError,TypeError");
+}
+
+test "damaged WebAssembly modules are refused or compile" {
+    const Module = @import("../wasm/Module.zig");
+    var types: @import("../wasm/Types.zig") = .{ .gpa = gpa };
+    defer types.deinit();
+    var original: [wasm_module.len / 4 * 3]u8 = undefined;
+    const decoder = std.base64.standard.Decoder;
+    const bytes = original[0..try decoder.calcSizeForSlice(wasm_module)];
+    try decoder.decode(bytes, wasm_module);
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    var damaged: [original.len]u8 = undefined;
+    var compiled: usize = 0;
+    for (0..20_000) |_| {
+        const copy = damaged[0..if (r.uintLessThan(u32, 4) == 0) r.uintAtMost(usize, bytes.len) else bytes.len];
+        @memcpy(copy, bytes[0..copy.len]);
+        for (0..r.uintLessThan(usize, 4)) |_| if (copy.len > 8) {
+            copy[r.intRangeLessThan(usize, 8, copy.len)] = r.int(u8);
+        };
+        var failure: @import("../wasm/Reader.zig").Failure = .{};
+        var m = Module.parse(gpa, &types, copy, &failure) catch |err| {
+            try std.testing.expect(err == error.Invalid and failure.message.len > 0);
+            continue;
+        };
+        m.deinit();
+        compiled += 1;
+    }
+    try std.testing.expect(compiled > 1000);
+}
+
 test "random documents survive scripts, layout and painting" {
     const h = try Harness.init();
     defer h.deinit();

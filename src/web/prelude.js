@@ -356,6 +356,19 @@
     });
   });
 
+  const wasmSource = async (source) => {
+    const r = await source;
+    if (!(r instanceof Response)) throw new TypeError("WebAssembly: Argument 0 must be a Response or a Promise resolving to one");
+    if (!r.ok) throw new TypeError("WebAssembly: HTTP status code is not ok");
+    if ((r.headers.get("content-type") ?? "").trim().toLowerCase() !== "application/wasm") throw new TypeError("WebAssembly: Incorrect response MIME type. Expected 'application/wasm'.");
+    return r.arrayBuffer();
+  };
+  const { compile, instantiate } = WebAssembly;
+  for (const f of [
+    async function compileStreaming(source) { return compile(await wasmSource(source)); },
+    async function instantiateStreaming(source, imports) { return instantiate(await wasmSource(source), imports); },
+  ]) Object.defineProperty(WebAssembly, f.name, { value: f, writable: true, configurable: true, enumerable: false });
+
   class XMLHttpRequestEventTarget extends EventTarget {}
   handler(XMLHttpRequestEventTarget, "load", "loadend", "loadstart", "error", "abort", "progress", "timeout");
   tag(XMLHttpRequestEventTarget);

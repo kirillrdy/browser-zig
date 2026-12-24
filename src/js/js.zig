@@ -22,4 +22,7 @@ test {
     _ = @import("number.zig");
     _ = @import("unicode.zig");
     _ = @import("Pattern.zig");
+    _ = @import("../wasm/code.zig");
+    _ = @import("../wasm/Reader.zig");
+    _ = @import("../wasm/numeric.zig");
 }
