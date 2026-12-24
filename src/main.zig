@@ -16,39 +16,43 @@ const height = 800;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    const arena = init.arena.allocator();
+    const gpa = init.gpa;
 
-    var url: []const u8 = "about:home";
+    var input: []const u8 = "about:home";
     var screenshot_path: ?[]const u8 = null;
-    const args = try init.minimal.args.toSlice(arena);
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
+    var args = init.minimal.args.iterate();
+    _ = args.skip();
+    while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--screenshot")) {
-            i += 1;
-            if (i >= args.len) std.process.fatal("--screenshot needs a file\n{s}", .{usage});
-            screenshot_path = args[i];
+            screenshot_path = args.next() orelse std.process.fatal("--screenshot needs a file\n{s}", .{usage});
         } else if (std.mem.startsWith(u8, arg, "--")) {
             std.process.fatal("unknown option {s}\n{s}", .{ arg, usage });
         } else {
-            url = try net.fromUserInput(arena, io, arg);
+            input = arg;
         }
     }
+    const url = try net.fromUserInput(gpa, io, input);
+    defer gpa.free(url);
 
-    var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
-    try client.initDefaultProxies(arena, init.environ_map);
+    defer for ([_]?*std.http.Client.Proxy{ client.http_proxy, client.https_proxy }) |proxy| if (proxy) |p| {
+        if (p.authorization) |a| gpa.free(a);
+        gpa.free(p.host.bytes);
+        gpa.destroy(p);
+    };
+    try client.initDefaultProxies(gpa, init.environ_map);
 
-    const lib = try Library.init(init.gpa, io, init.environ_map);
+    const lib = try Library.init(gpa, io, init.environ_map);
     defer lib.deinit();
     if (screenshot_path) |path| return screenshot(init, &client, lib, url, path);
 
-    const window = wayland.Window.open(init.gpa, io, init.environ_map, width, height) catch |err| switch (err) {
+    const window = wayland.Window.open(gpa, io, init.environ_map, width, height) catch |err| switch (err) {
         error.NoWaylandDisplay => std.process.fatal("cannot connect to a Wayland compositor; use --screenshot to render without one", .{}),
         else => |e| return e,
     };
     defer window.close();
-    try Browser.run(init.gpa, io, &client, lib, window, url);
+    try Browser.run(gpa, io, &client, lib, window, url);
 }
 
 fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, url: []const u8, path: []const u8) !void {

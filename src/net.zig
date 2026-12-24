@@ -77,14 +77,15 @@ pub fn resolve(arena: Allocator, base: []const u8, reference: []const u8) ![]con
     }) });
 }
 
-fn escapeUnsafe(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+fn escapeUnsafe(gpa: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
     for (std.mem.trim(u8, text, " \t\r\n\x0c")) |c| switch (c) {
         '\t', '\n', '\r' => {},
-        0...8, 0x0B, 0x0C, 0x0E...0x20, '"', '<', '>', '`', '{', '}', '|', '\\', '^', 0x7F...0xFF => try out.print(arena, "%{X:0>2}", .{c}),
-        else => try out.append(arena, c),
+        0...8, 0x0B, 0x0C, 0x0E...0x20, '"', '<', '>', '`', '{', '}', '|', '\\', '^', 0x7F...0xFF => try out.print(gpa, "%{X:0>2}", .{c}),
+        else => try out.append(gpa, c),
     };
-    return out.items;
+    return out.toOwnedSlice(gpa);
 }
 
 pub fn splitFragment(url: []const u8) struct { []const u8, ?[]const u8 } {
@@ -92,14 +93,19 @@ pub fn splitFragment(url: []const u8) struct { []const u8, ?[]const u8 } {
     return .{ url[0..i], url[i + 1 ..] };
 }
 
-pub fn fromUserInput(arena: Allocator, io: Io, text: []const u8) ![]const u8 {
+pub fn fromUserInput(gpa: Allocator, io: Io, text: []const u8) ![]const u8 {
     const input = std.mem.trim(u8, text, " \t\r\n");
-    if (std.mem.find(u8, input, "://") != null or std.mem.startsWith(u8, input, "about:")) return escapeUnsafe(arena, input);
-    if (Io.Dir.cwd().realPathFileAlloc(io, input, arena)) |path| {
-        return std.fmt.allocPrint(arena, "file://{s}", .{try escapeUnsafe(arena, path)});
+    if (std.mem.find(u8, input, "://") != null or std.mem.startsWith(u8, input, "about:")) return escapeUnsafe(gpa, input);
+    if (Io.Dir.cwd().realPathFileAlloc(io, input, gpa)) |path| {
+        defer gpa.free(path);
+        const escaped = try escapeUnsafe(gpa, path);
+        defer gpa.free(escaped);
+        return std.fmt.allocPrint(gpa, "file://{s}", .{escaped});
     } else |_| {}
     const local = std.mem.startsWith(u8, input, "localhost") or std.mem.startsWith(u8, input, "127.0.0.1");
-    return std.fmt.allocPrint(arena, "{s}://{s}", .{ if (local) "http" else "https", try escapeUnsafe(arena, input) });
+    const escaped = try escapeUnsafe(gpa, input);
+    defer gpa.free(escaped);
+    return std.fmt.allocPrint(gpa, "{s}://{s}", .{ if (local) "http" else "https", escaped });
 }
 
 pub fn decodeText(arena: Allocator, body: []const u8, content_type: []const u8) Allocator.Error![]const u8 {
