@@ -3,6 +3,8 @@
 A web browser written from scratch in Zig. Zero dependencies, not even libc: the HTML, CSS, layout, text,
 JavaScript, WebAssembly, image, video and audio code is all here, on top of Zig's standard library.
 
+https://github.com/user-attachments/assets/96b21b96-2e29-47ab-8382-c3806374a8a6
+
     zig build run -Doptimize=safe -- https://ziglang.org
 
 Needs Linux, a Wayland compositor and Zig 0.17.1.
