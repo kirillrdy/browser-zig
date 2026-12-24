@@ -5,6 +5,9 @@ const Path = @import("../Path.zig");
 const Stroker = @import("../Stroker.zig");
 const Node = @import("../dom.zig").Node;
 const css = @import("../css/style.zig");
+const Library = @import("../font/Library.zig");
+const sizes = @import("../layout/sizes.zig");
+const web_canvas = @import("../web/canvas.zig");
 const Transform = Path.Transform;
 
 pub const Size = struct { width: ?f32 = null, height: ?f32 = null, ratio: ?f32 = null };
@@ -27,17 +30,35 @@ fn dimension(node: *const Node, name: []const u8) ?f32 {
 }
 
 fn viewBox(root: *const Node) ?[4]f32 {
-    var numbers: Numbers = .{ .text = root.attr("viewbox") orelse return null };
+    var numbers: Numbers = .{ .text = root.attr("viewBox") orelse return null };
     var v: [4]f32 = undefined;
     for (&v) |*x| x.* = numbers.next() orelse return null;
     return if (v[2] > 0 and v[3] > 0) v else null;
 }
 
+pub fn fitOf(root: *const Node, width: f32, height: f32) ?Transform {
+    const natural = naturalSize(root);
+    const box = viewBox(root) orelse [4]f32{ 0, 0, natural.width orelse width, natural.height orelse height };
+    if (box[2] <= 0 or box[3] <= 0) return null;
+    if (viewBox(root) == null) return .{};
+    var sx = width / box[2];
+    var sy = height / box[3];
+    if (!std.mem.startsWith(u8, root.attr("preserveAspectRatio") orelse "", "none")) {
+        sx = @min(sx, sy);
+        sy = sx;
+    }
+    return .{
+        .a = sx,
+        .d = sy,
+        .e = (width - box[2] * sx) / 2 - box[0] * sx,
+        .f = (height - box[3] * sy) / 2 - box[1] * sy,
+    };
+}
+
 pub fn draw(
-    gpa: Allocator,
+    lib: *Library,
     canvas: *Canvas,
     root: *const Node,
-    styles: *const css.StyleMap,
     size: [2]f32,
     x: f32,
     y: f32,
@@ -47,95 +68,365 @@ pub fn draw(
 ) Allocator.Error!void {
     const width, const height = size;
     if (!(width > 0 and height > 0 and device_width > 0 and device_height > 0)) return;
-    const natural = naturalSize(root);
-    const box = viewBox(root) orelse [4]f32{ 0, 0, natural.width orelse width, natural.height orelse height };
-    if (box[2] <= 0 or box[3] <= 0) return;
-    var sx = width / box[2];
-    var sy = height / box[3];
-    if (!std.mem.startsWith(u8, root.attr("preserveaspectratio") orelse "", "none")) {
-        sx = @min(sx, sy);
-        sy = sx;
-    }
-    const fit: Transform = .{
-        .a = sx,
-        .d = sy,
-        .e = (width - box[2] * sx) / 2 - box[0] * sx,
-        .f = (height - box[3] * sy) / 2 - box[1] * sy,
-    };
+    const fit = fitOf(root, width, height) orelse return;
     const place: Transform = .{ .a = device_width / width, .d = device_height / height, .e = x, .f = y };
     const base = place.compose(fit);
     const saved = canvas.clip;
     defer canvas.clip = saved;
-    canvas.clip = canvas.clip.intersect(.{ .left = Canvas.snap(x), .top = Canvas.snap(y), .right = Canvas.snap(x + device_width), .bottom = Canvas.snap(y + device_height) });
+    const overflows = if (styleOf(root)) |s| s.overflow[0] == .visible and s.display != .@"inline" else false;
+    if (!overflows) canvas.clip = canvas.clip.intersect(.{ .left = Canvas.snap(x), .top = Canvas.snap(y), .right = Canvas.snap(x + device_width), .bottom = Canvas.snap(y + device_height) });
     if (canvas.clip.isEmpty()) return;
-    var d: Drawing = .{ .canvas = canvas, .styles = styles, .path = .{ .gpa = gpa }, .invert = invert };
+    var d: Drawing = .{ .canvas = canvas, .lib = lib, .path = .{ .gpa = lib.gpa }, .invert = invert, .root = root };
     defer d.path.deinit();
-    try d.children(root, base);
+    try d.children(root, base, 1);
+}
+
+fn styleOf(node: *const Node) ?*const css.Style {
+    const computed: *const css.Computed = @ptrCast(@alignCast(node.computed orelse return null));
+    return computed.style;
+}
+
+const Shape = enum { path, polygon, polyline, line, rect, circle, ellipse };
+
+fn trace(p: *Path, node: *const Node, kind: Shape) Allocator.Error!void {
+    switch (kind) {
+        .path => try parsePath(p, node.attr("d") orelse return),
+        .polygon, .polyline => {
+            var numbers: Numbers = .{ .text = node.attr("points") orelse return };
+            var first = true;
+            while (numbers.point()) |at| {
+                if (first) try p.moveTo(at) else try p.lineTo(at);
+                first = false;
+            }
+            if (kind == .polygon) try p.close();
+        },
+        .line => {
+            try p.moveTo(.{ number(node, "x1"), number(node, "y1") });
+            try p.lineTo(.{ number(node, "x2"), number(node, "y2") });
+        },
+        .rect => {
+            const x = number(node, "x");
+            const y = number(node, "y");
+            const r = if (node.attr("rx") != null) number(node, "rx") else number(node, "ry");
+            const width = side(node, "width");
+            const height = side(node, "height");
+            if (width <= 0 or height <= 0) return;
+            try p.roundedRect(x, y, x + width, y + height, @splat(@max(0, r)));
+        },
+        .circle, .ellipse => {
+            const rx = number(node, if (kind == .circle) "r" else "rx");
+            const ry = number(node, if (kind == .circle) "r" else "ry");
+            if (rx <= 0 or ry <= 0) return;
+            try p.ellipse(.{ number(node, "cx"), number(node, "cy") }, rx, ry);
+        },
+    }
+}
+
+fn side(node: *const Node, name: []const u8) f32 {
+    const text = node.attr(name) orelse return 0;
+    if (!std.mem.endsWith(u8, text, "%")) return number(node, name);
+    var it = node.parent;
+    while (it) |n| : (it = n.parent) if (n.isTag(.svg)) {
+        const share = number(node, name) / 100;
+        const axis: usize = if (std.mem.eql(u8, name, "width")) 0 else 1;
+        if (viewBox(n)) |v| return share * v[2 + axis];
+        const size = naturalSize(n);
+        return share * ((if (axis == 0) size.width else size.height) orelse 0);
+    };
+    return 0;
+}
+
+pub fn placeOf(node: *const Node) Transform {
+    var t: Transform = if (node.attr("transform")) |text| parseTransform(text) else .{};
+    if (styleOf(node)) |s| if (s.transform.len > 0) {
+        t = .{};
+        for (s.transform) |op| t = t.compose(switch (op) {
+            .translate => |v| .{ .e = v[0].resolve(0), .f = v[1].resolve(0) },
+            .matrix => |m| .{ .a = m[0], .b = m[1], .c = m[2], .d = m[3], .e = m[4], .f = m[5] },
+        });
+    };
+    return t;
+}
+
+pub fn bounds(lib: *Library, node: *const Node) Allocator.Error!?[4]f32 {
+    var path: Path = .{ .gpa = lib.gpa };
+    defer path.deinit();
+    try gather(lib, &path, node, .{}, true);
+    if (path.points.items.len == 0) return null;
+    var min: Path.Point = @splat(std.math.inf(f32));
+    var max: Path.Point = @splat(-std.math.inf(f32));
+    for (path.points.items) |q| for (0..2) |i| {
+        min[i] = @min(min[i], q[i]);
+        max[i] = @max(max[i], q[i]);
+    };
+    return .{ min[0], min[1], max[0] - min[0], max[1] - min[1] };
+}
+
+fn gather(lib: *Library, out: *Path, node: *const Node, outer: Transform, is_top: bool) Allocator.Error!void {
+    const e = node.element() orelse return;
+    if (styleOf(node)) |s| if (s.display == .none) return;
+    const t = if (is_top) outer else outer.compose(placeOf(node));
+    if (std.meta.stringToEnum(Shape, e.name)) |kind| {
+        var own: Path = .{ .gpa = lib.gpa };
+        defer own.deinit();
+        try trace(&own, node, kind);
+        for (own.points.items) |*q| q.* = t.apply(q.*);
+        if (own.points.items.len == 0) return;
+        try out.verbs.appendSlice(lib.gpa, own.verbs.items);
+        try out.points.appendSlice(lib.gpa, own.points.items);
+        return;
+    }
+    if (std.mem.eql(u8, e.name, "text") or std.mem.eql(u8, e.name, "tspan")) {
+        var runs: Runs = .{ .lib = lib };
+        defer runs.list.deinit(lib.gpa);
+        try runs.collect(node);
+        for (runs.list.items) |r| {
+            const style = try sizes.textStyle(lib, r.style);
+            const font = style.face.font();
+            const scale = style.face.scale(style.size);
+            const top = r.y - @round(font.ascent * scale);
+            const bottom = r.y + @round(font.descent * scale);
+            try out.moveTo(t.apply(.{ r.x, top }));
+            for ([_]Path.Point{ .{ r.x + r.width, top }, .{ r.x + r.width, bottom }, .{ r.x, bottom } }) |q| try out.lineTo(t.apply(q));
+        }
+        return;
+    }
+    if (isHidden(e.name)) return;
+    var child = node.first_child;
+    while (child) |c| : (child = c.next) try gather(lib, out, c, t, false);
+}
+
+fn isHidden(name: []const u8) bool {
+    for ([_][]const u8{ "defs", "clipPath", "mask", "pattern", "symbol", "linearGradient", "radialGradient", "title", "desc", "style", "script", "marker", "filter", "metadata" }) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+pub fn lengthOf(gpa: Allocator, node: *const Node) Allocator.Error!f32 {
+    const kind = std.meta.stringToEnum(Shape, (node.element() orelse return 0).name) orelse return 0;
+    var path: Path = .{ .gpa = gpa };
+    defer path.deinit();
+    try trace(&path, node, kind);
+    var total: f32 = 0;
+    var it = path.iterator();
+    while (it.next()) |segment| {
+        const steps = 16;
+        var previous = switch (segment) {
+            inline else => |s| s[0],
+        };
+        for (1..steps + 1) |i| {
+            const k = @as(f32, @floatFromInt(i)) / steps;
+            const j = 1 - k;
+            const q: Path.Point = switch (segment) {
+                .line => |s| .{ s[0][0] * j + s[1][0] * k, s[0][1] * j + s[1][1] * k },
+                .quad => |s| .{ s[0][0] * j * j + 2 * s[1][0] * j * k + s[2][0] * k * k, s[0][1] * j * j + 2 * s[1][1] * j * k + s[2][1] * k * k },
+                .cubic => |s| .{
+                    s[0][0] * j * j * j + 3 * s[1][0] * j * j * k + 3 * s[2][0] * j * k * k + s[3][0] * k * k * k,
+                    s[0][1] * j * j * j + 3 * s[1][1] * j * j * k + 3 * s[2][1] * j * k * k + s[3][1] * k * k * k,
+                },
+            };
+            const dx = q[0] - previous[0];
+            const dy = q[1] - previous[1];
+            total += @sqrt(dx * dx + dy * dy);
+            previous = q;
+        }
+    }
+    return total;
+}
+
+pub fn hit(lib: *Library, node: *Node, outer: Transform, x: f32, y: f32) Allocator.Error!?*Node {
+    var child = node.last_child;
+    while (child) |c| : (child = c.prev) {
+        const e = c.element() orelse continue;
+        const s = styleOf(c) orelse continue;
+        if (s.display == .none or isHidden(e.name)) continue;
+        const t = outer.compose(placeOf(c));
+        if (std.meta.stringToEnum(Shape, e.name)) |kind| {
+            if (!s.visible or !s.pointer_events) continue;
+            var path: Path = .{ .gpa = lib.gpa, .transform = t };
+            defer path.deinit();
+            try trace(&path, c, kind);
+            if (s.fill != .none and try path.contains(.{ x, y })) return c;
+            if (s.stroke != .none and s.stroke_width > 0) {
+                var outline: Path = .{ .gpa = lib.gpa, .transform = t };
+                defer outline.deinit();
+                try Stroker.stroke(&outline, &path, s.stroke_width);
+                if (try outline.contains(.{ x, y })) return c;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, e.name, "text")) {
+            if (!s.visible or !s.pointer_events) continue;
+            const r = (try bounds(lib, c)) orelse continue;
+            const inverse = web_canvas.invert(t) orelse continue;
+            const at = inverse.apply(.{ x, y });
+            if (at[0] >= r[0] and at[0] < r[0] + r[2] and at[1] >= r[1] and at[1] < r[1] + r[3]) return c;
+            continue;
+        }
+        if (try hit(lib, c, t, x, y)) |n| return n;
+    }
+    return null;
+}
+
+const Run = struct { text: []const u8, x: f32, y: f32, width: f32, style: *const css.Style };
+
+const Runs = struct {
+    lib: *Library,
+    list: std.ArrayList(Run) = .empty,
+    x: f32 = 0,
+    y: f32 = 0,
+    chunk: usize = 0,
+
+    fn collect(r: *Runs, node: *const Node) Allocator.Error!void {
+        try r.walk(node);
+        r.endChunk(node);
+    }
+
+    fn walk(r: *Runs, node: *const Node) Allocator.Error!void {
+        const style = styleOf(node) orelse return;
+        if (style.display == .none) return;
+        const em = style.font_size;
+        if (node.attr("x") != null or node.attr("y") != null) {
+            r.endChunk(node);
+            if (node.attr("x") != null) r.x = coordinate(node, "x", em);
+            if (node.attr("y") != null) r.y = coordinate(node, "y", em);
+        }
+        r.x += coordinate(node, "dx", em);
+        r.y += coordinate(node, "dy", em);
+        var child = node.first_child;
+        while (child) |c| : (child = c.next) switch (c.data) {
+            .text => |t| {
+                const text = std.mem.trim(u8, t.items, "\t\r\n");
+                if (text.len == 0) continue;
+                const face = try sizes.textStyle(r.lib, style);
+                const width = try r.lib.textWidth(face, text);
+                try r.list.append(r.lib.gpa, .{ .text = text, .x = r.x, .y = r.y + baselineOffset(style, face), .width = width, .style = style });
+                r.x += width;
+            },
+            .element => |e| if (std.mem.eql(u8, e.name, "tspan") or std.mem.eql(u8, e.name, "a") or std.mem.eql(u8, e.name, "textPath")) try r.walk(c),
+            else => {},
+        };
+    }
+
+    fn endChunk(r: *Runs, node: *const Node) void {
+        defer r.chunk = r.list.items.len;
+        const runs = r.list.items[r.chunk..];
+        if (runs.len == 0) return;
+        _ = node;
+        const last = runs[runs.len - 1];
+        const total = last.x + last.width - runs[0].x;
+        const shift: f32 = switch (runs[0].style.text_anchor) {
+            .start => 0,
+            .middle => -total / 2,
+            .end => -total,
+        };
+        for (runs) |*run| run.x += shift;
+    }
+
+    fn baselineOffset(s: *const css.Style, style: Library.TextStyle) f32 {
+        const font = style.face.font();
+        const scale = style.face.scale(style.size);
+        return switch (s.dominant_baseline) {
+            .auto, .alphabetic => 0,
+            .middle => font.x_height * scale / 2,
+            .central, .mathematical => (font.ascent - font.descent) * scale / 2,
+            .hanging, .text_before_edge => font.ascent * scale,
+            .text_after_edge, .ideographic => -font.descent * scale,
+        };
+    }
+};
+
+fn coordinate(node: *const Node, name: []const u8, em: f32) f32 {
+    var numbers: Numbers = .{ .text = node.attr(name) orelse return 0 };
+    const v = numbers.next() orelse return 0;
+    return if (std.mem.startsWith(u8, numbers.text[numbers.pos..], "em")) v * em else v;
 }
 
 const Drawing = struct {
     canvas: *Canvas,
-    styles: *const css.StyleMap,
+    lib: *Library,
     path: Path,
     invert: bool,
+    root: *const Node,
 
-    fn children(d: *Drawing, node: *const Node, transform: Transform) Allocator.Error!void {
+    fn children(d: *Drawing, node: *const Node, transform: Transform, opacity: f32) Allocator.Error!void {
         var child = node.first_child;
-        while (child) |c| : (child = c.next) if (c.data == .element) try d.element(c, transform);
+        while (child) |c| : (child = c.next) if (c.data == .element) try d.element(c, transform, opacity);
     }
 
-    fn element(d: *Drawing, node: *const Node, outer: Transform) Allocator.Error!void {
-        const style = (d.styles.get(node) orelse return).style;
+    fn element(d: *Drawing, node: *const Node, outer: Transform, outer_opacity: f32) Allocator.Error!void {
+        const style = styleOf(node) orelse return;
         if (style.display == .none) return;
         const name = node.element().?.name;
-        const Kind = enum { g, a, path, polygon, polyline, line, rect, circle, ellipse };
-        const kind = std.meta.stringToEnum(Kind, name) orelse return;
-        const transform = if (node.attr("transform")) |t| outer.compose(parseTransform(t)) else outer;
-        if (kind == .g or kind == .a) return d.children(node, transform);
+        const opacity = outer_opacity * style.opacity;
+        if (opacity <= 0) return;
+        const transform = outer.compose(placeOf(node));
+        const saved = d.canvas.clip;
+        defer d.canvas.clip = saved;
+        if (node.attr("clip-path")) |reference| try d.clipTo(reference, transform);
+        if (d.canvas.clip.isEmpty()) return;
+        const kind = std.meta.stringToEnum(Shape, name) orelse {
+            const Group = enum { g, a, svg, text, @"switch" };
+            switch (std.meta.stringToEnum(Group, name) orelse return) {
+                .g, .a, .@"switch" => return d.children(node, transform, opacity),
+                .svg => {
+                    const x = number(node, "x");
+                    const y = number(node, "y");
+                    const size = naturalSize(node);
+                    const width = size.width orelse side(node, "width");
+                    const height = size.height orelse side(node, "height");
+                    const fit = fitOf(node, width, height) orelse return;
+                    return d.children(node, transform.compose(.{ .e = x, .f = y }).compose(fit), opacity);
+                },
+                .text => return d.text(node, transform, opacity),
+            }
+        };
         if (!style.visible) return;
 
         const p = &d.path;
         p.* = .{ .gpa = p.gpa, .verbs = p.verbs, .points = p.points, .transform = transform };
         p.clear();
-        switch (kind) {
-            .g, .a => unreachable,
-            .path => try parsePath(p, node.attr("d") orelse return),
-            .polygon, .polyline => {
-                var numbers: Numbers = .{ .text = node.attr("points") orelse return };
-                var first = true;
-                while (numbers.point()) |at| {
-                    if (first) try p.moveTo(at) else try p.lineTo(at);
-                    first = false;
-                }
-                if (kind == .polygon) try p.close();
-            },
-            .line => {
-                try p.moveTo(.{ number(node, "x1"), number(node, "y1") });
-                try p.lineTo(.{ number(node, "x2"), number(node, "y2") });
-            },
-            .rect => {
-                const x = number(node, "x");
-                const y = number(node, "y");
-                const r = if (node.attr("rx") != null) number(node, "rx") else number(node, "ry");
-                try p.roundedRect(x, y, x + number(node, "width"), y + number(node, "height"), @splat(@max(0, r)));
-            },
-            .circle, .ellipse => {
-                const cx = number(node, "cx");
-                const cy = number(node, "cy");
-                const rx = number(node, if (kind == .circle) "r" else "rx");
-                const ry = number(node, if (kind == .circle) "r" else "ry");
-                try p.ellipse(.{ cx, cy }, rx, ry);
-            },
-        }
-        if (d.paint(style, style.fill, style.fill_opacity)) |color| {
+        try trace(p, node, kind);
+        if (p.points.items.len == 0) return;
+        if (d.paint(style, style.fill, style.fill_opacity * opacity)) |color| {
             try p.fill(d.canvas, if (style.fill_evenodd) .evenodd else .nonzero, color, !style.crisp_edges);
         }
-        if (d.paint(style, style.stroke, style.stroke_opacity)) |color| if (style.stroke_width > 0) {
+        if (d.paint(style, style.stroke, style.stroke_opacity * opacity)) |color| if (style.stroke_width > 0) {
             var outline: Path = .{ .gpa = p.gpa, .transform = transform };
             defer outline.deinit();
-            try Stroker.stroke(&outline, p, style.stroke_width);
+            if (style.stroke_dasharray.len > 0) {
+                var dashes: Path = .{ .gpa = p.gpa };
+                defer dashes.deinit();
+                try web_canvas.dash(&dashes, p, style.stroke_dasharray, 0);
+                try Stroker.stroke(&outline, &dashes, style.stroke_width);
+            } else try Stroker.stroke(&outline, p, style.stroke_width);
             try outline.fill(d.canvas, .nonzero, color, !style.crisp_edges);
         };
+    }
+
+    fn clipTo(d: *Drawing, reference: []const u8, transform: Transform) Allocator.Error!void {
+        const start = std.mem.findScalar(u8, reference, '#') orelse return;
+        const id = std.mem.trim(u8, reference[start + 1 ..], ")\"' ");
+        var it: ?*Node = d.root.document.root;
+        const node = while (it) |n| : (it = n.following(d.root.document.root)) {
+            if (n.attr("id")) |v| if (std.mem.eql(u8, v, id)) break n;
+        } else return;
+        const r = (try bounds(d.lib, node)) orelse return;
+        var path: Path = .{ .gpa = d.path.gpa, .transform = transform };
+        defer path.deinit();
+        try path.moveTo(.{ r[0], r[1] });
+        for ([_]Path.Point{ .{ r[0] + r[2], r[1] }, .{ r[0] + r[2], r[1] + r[3] }, .{ r[0], r[1] + r[3] } }) |q| try path.lineTo(q);
+        d.canvas.clip = d.canvas.clip.intersect(path.extent());
+    }
+
+    fn text(d: *Drawing, node: *const Node, transform: Transform, opacity: f32) Allocator.Error!void {
+        var runs: Runs = .{ .lib = d.lib };
+        defer runs.list.deinit(d.lib.gpa);
+        try runs.collect(node);
+        for (runs.list.items) |r| {
+            if (!r.style.visible) continue;
+            const color = d.paint(r.style, r.style.fill, r.style.fill_opacity * opacity) orelse continue;
+            try web_canvas.drawTextTransformed(d.canvas, d.lib, try sizes.textStyle(d.lib, r.style), transform, r.x, r.y, r.text, color);
+        }
     }
 
     fn paint(d: *Drawing, style: *const css.Style, value: css.Paint, opacity: f32) ?css.Color {
@@ -233,7 +524,7 @@ fn parseTransform(text: []const u8) Transform {
     return result;
 }
 
-fn parsePath(p: *Path, text: []const u8) Allocator.Error!void {
+pub fn parsePath(p: *Path, text: []const u8) Allocator.Error!void {
     var n: Numbers = .{ .text = text };
     var command: u8 = 0;
     var control: Path.Point = .{ 0, 0 };

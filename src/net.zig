@@ -6,7 +6,15 @@ pub const Response = struct {
     url: []const u8,
     status: u16 = 0,
     content_type: []const u8 = "",
+    headers: []const u8 = "",
     body: []const u8,
+};
+
+pub const Request = struct {
+    url: []const u8,
+    method: []const u8 = "GET",
+    body: ?[]const u8 = null,
+    headers: []const std.http.Header = &.{},
 };
 
 const max_body = 32 << 20;
@@ -16,30 +24,65 @@ pub fn load(arena: Allocator, client: *std.http.Client, url: []const u8) ![]cons
 }
 
 pub fn fetch(arena: Allocator, client: *std.http.Client, url: []const u8) !Response {
+    return send(arena, client, .{ .url = url });
+}
+
+const content_types = [_][2][]const u8{
+    .{ ".txt", "text/plain; charset=utf-8" }, .{ ".md", "text/plain; charset=utf-8" }, .{ ".js", "text/javascript" },
+    .{ ".mjs", "text/javascript" },           .{ ".css", "text/css" },                 .{ ".json", "application/json" },
+    .{ ".svg", "image/svg+xml" },             .{ ".png", "image/png" },                .{ ".jpg", "image/jpeg" },
+    .{ ".woff2", "font/woff2" },              .{ ".wasm", "application/wasm" },
+};
+
+fn contentTypeOf(path: []const u8) []const u8 {
+    for (content_types) |t| if (std.ascii.endsWithIgnoreCase(path, t[0])) return t[1];
+    return "text/html";
+}
+
+fn decodeData(arena: Allocator, url: []const u8) !Response {
+    const rest = url["data:".len..];
+    const comma = std.mem.findScalar(u8, rest, ',') orelse return error.InvalidUrl;
+    const kind = rest[0..comma];
+    const text = std.Uri.percentDecodeInPlace(try arena.dupe(u8, rest[comma + 1 ..]));
+    if (!std.ascii.endsWithIgnoreCase(kind, ";base64")) return .{ .url = url, .body = text, .content_type = if (kind.len == 0) "text/plain" else kind };
+    const decoder = std.base64.standard_no_pad.decoderWithIgnore(" \t\r\n=");
+    const body = try arena.alloc(u8, decoder.calcSizeUpperBound(text.len));
+    const len = decoder.decode(body, text) catch return error.InvalidUrl;
+    return .{ .url = url, .body = body[0..len], .content_type = kind[0 .. kind.len - ";base64".len] };
+}
+
+pub fn send(arena: Allocator, client: *std.http.Client, options: Request) !Response {
+    const url = options.url;
+    if (std.ascii.startsWithIgnoreCase(url, "data:")) return decodeData(arena, url);
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "file")) {
         const path = try uri.path.toRawMaybeAlloc(arena);
-        const body = try Io.Dir.cwd().readFileAlloc(client.io, path, arena, .limited(max_body));
-        const is_text = std.ascii.endsWithIgnoreCase(path, ".txt") or std.ascii.endsWithIgnoreCase(path, ".md");
-        return .{ .url = url, .body = body, .content_type = if (is_text) "text/plain; charset=utf-8" else "text/html" };
+        const name = if (std.mem.endsWith(u8, path, "/")) try std.mem.concat(arena, u8, &.{ path, "index.html" }) else path;
+        const body = try Io.Dir.cwd().readFileAlloc(client.io, name, arena, .limited(max_body));
+        return .{ .url = url, .body = body, .content_type = contentTypeOf(name) };
     }
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return error.UnsupportedScheme;
     if (uri.host == null) return error.InvalidUrl;
 
-    var request = try client.request(.GET, uri, .{
+    const method = std.meta.stringToEnum(std.http.Method, options.method) orelse return error.UnsupportedMethod;
+    const accept = [_]std.http.Header{.{ .name = "accept", .value = "text/html,text/css,text/plain;q=0.9,*/*;q=0.5" }};
+    var request = try client.request(method, uri, .{
         .redirect_behavior = .init(10),
         .headers = .{
             .user_agent = .{ .override = "Mozilla/5.0 (X11; Linux x86_64)" },
             .accept_encoding = .{ .override = "gzip, deflate" },
         },
-        .extra_headers = &.{.{ .name = "accept", .value = "text/html,text/css,text/plain;q=0.9,*/*;q=0.5" }},
+        .extra_headers = try std.mem.concat(arena, std.http.Header, &.{ &accept, options.headers }),
     });
     defer request.deinit();
-    try request.sendBodiless();
+    if (options.body) |body| try request.sendBodyComplete(try arena.dupe(u8, body)) else try request.sendBodiless();
     var response = try request.receiveHead(try arena.alloc(u8, 16 * 1024));
 
     const status: u16 = @backingInt(response.head.status);
     const content_type = try arena.dupe(u8, response.head.content_type orelse "");
+    var headers: std.ArrayList(u8) = .empty;
+    var it = response.head.iterateHeaders();
+    while (it.next()) |h| try headers.print(arena, "{s}: {s}\r\n", .{ h.name, h.value });
     const final_url = try std.fmt.allocPrint(arena, "{f}", .{request.uri.fmt(.{
         .scheme = true,
         .authority = true,
@@ -54,12 +97,14 @@ pub fn fetch(arena: Allocator, client: *std.http.Client, url: []const u8) !Respo
         error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
         else => |e| return e,
     };
-    return .{ .url = final_url, .status = status, .content_type = content_type, .body = body };
+    const framed = response.head.content_length != null or response.head.transfer_encoding == .chunked;
+    if (framed and request.reader.state != .ready) _ = request.reader.interface.discardRemaining() catch {};
+    return .{ .url = final_url, .status = status, .content_type = content_type, .headers = headers.items, .body = body };
 }
 
 pub fn resolve(arena: Allocator, base: []const u8, reference: []const u8) ![]const u8 {
     const cleaned = try escapeUnsafe(arena, reference);
-    const buffer = try arena.alloc(u8, cleaned.len + base.len + 16);
+    const buffer = try arena.alloc(u8, 2 * cleaned.len + base.len + 16);
     @memcpy(buffer[0..cleaned.len], cleaned);
     var aux: []u8 = buffer;
     const base_uri = std.Uri.parse(base) catch return error.InvalidUrl;

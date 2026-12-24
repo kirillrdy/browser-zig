@@ -1,0 +1,318 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Heap = @import("Heap.zig");
+const Value = @import("value.zig").Value;
+const String = @import("string.zig").String;
+const object = @import("object.zig");
+
+pub const Op = enum(u8) {
+    data,
+    nop,
+    load_constant,
+    load_int,
+    load_value,
+    move,
+    get_upvalue,
+    get_upvalue_checked,
+    set_upvalue,
+    set_upvalue_checked,
+    init_upvalue,
+    check_initialized,
+    throw_constant,
+    get_global,
+    set_global,
+    init_global,
+    declare_global,
+    get_property,
+    set_property,
+    get_index,
+    set_index,
+    get_super,
+    set_super,
+    get_private,
+    set_private,
+    define_private,
+    has_private,
+    delete_index,
+    delete_global,
+    add,
+    sub,
+    mul,
+    div,
+    mod,
+    exp,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shl,
+    shr,
+    ushr,
+    eq,
+    ne,
+    seq,
+    sne,
+    lt,
+    le,
+    gt,
+    ge,
+    in,
+    instanceof,
+    negate,
+    not,
+    bit_not,
+    typeof,
+    to_number,
+    to_numeric,
+    to_string,
+    to_key,
+    increment,
+    decrement,
+    jump,
+    jump_if_true,
+    jump_if_false,
+    jump_if_nullish,
+    jump_if_undefined,
+    jump_if_defined,
+    jump_lt,
+    jump_le,
+    jump_gt,
+    jump_ge,
+    jump_seq,
+    jump_eq,
+    call,
+    call_spread,
+    construct,
+    construct_spread,
+    super_call,
+    super_call_spread,
+    ret,
+    throw,
+    new_object,
+    new_array,
+    array_push,
+    array_hole,
+    array_spread,
+    define_field,
+    define_index,
+    define_method,
+    set_literal_prototype,
+    copy_properties,
+    closure,
+    set_home,
+    set_name,
+    class,
+    set_fields,
+    init_fields,
+    new_private_name,
+    regexp,
+    template_object,
+    load_this,
+    load_callee,
+    load_new_target,
+    create_arguments,
+    create_rest,
+    get_iterator,
+    iterator_next,
+    iterator_step,
+    iterator_close,
+    iterator_result_value,
+    for_in_start,
+    for_in_next,
+    initial_yield,
+    yield,
+    yield_star,
+    yield_star_result,
+    resume_yield,
+    resume_delegate,
+    generator_return,
+    await,
+    close_upvalues,
+    require_object,
+    with_has,
+    to_object,
+    import_call,
+    import_meta,
+    rethrow,
+};
+
+pub const Instruction = packed struct(u64) {
+    op: Op,
+    x: u8 = 0,
+    a: u16 = 0,
+    b: u16 = 0,
+    c: u16 = 0,
+
+    pub fn wide(op: Op, x: u8, a: u16, operand: i32) Instruction {
+        const bits: u32 = @bitCast(operand);
+        return .{ .op = op, .x = x, .a = a, .b = @truncate(bits), .c = @truncate(bits >> 16) };
+    }
+
+    pub fn bc(i: Instruction) i32 {
+        return @bitCast(@as(u32, @truncate(@as(u64, @bitCast(i)) >> 32)));
+    }
+
+    pub fn index(i: Instruction) u32 {
+        return @bitCast(i.bc());
+    }
+};
+
+pub const Cache = struct {
+    key: Value,
+    shape: ?*object.Shape = null,
+    holder: ?*object.Object = null,
+    next_shape: ?*object.Shape = null,
+    slot: u32 = 0,
+    epoch: u32 = 0,
+};
+
+pub const Handler = struct { start: u32, end: u32, target: u32, register: u16, is_catch: bool };
+
+pub const UpvalueSource = struct { from_parent_register: bool, index: u16 };
+
+pub const Source = struct {
+    text: []const u8,
+    url: []const u8,
+
+    pub fn finalize(s: *Source, gpa: Allocator) void {
+        gpa.free(s.text);
+        gpa.free(s.url);
+    }
+
+    pub fn trace(s: *Source, h: *Heap) void {
+        h.countExternal(s.text.len);
+    }
+
+    pub fn location(s: *const Source, position: u32) struct { line: u32, column: u32 } {
+        var line: u32 = 1;
+        var start: usize = 0;
+        for (s.text[0..@min(position, s.text.len)], 0..) |c, i| if (c == '\n') {
+            line += 1;
+            start = i + 1;
+        };
+        return .{ .line = line, .column = @intCast(position - start + 1) };
+    }
+};
+
+pub const RegExpLiteral = struct { pattern: *String, flags: *String };
+pub const TemplateLiteral = struct { cooked: []const Value, raw: []const Value, object: ?*object.Object = null, realm: u32 = 0 };
+
+pub const Code = struct {
+    instructions: []const Instruction = &.{},
+    positions: []const u32 = &.{},
+    constants: []const Value = &.{},
+    caches: []Cache = &.{},
+    functions: []const *Code = &.{},
+    handlers: []const Handler = &.{},
+    upvalues: []const UpvalueSource = &.{},
+    regexps: []const RegExpLiteral = &.{},
+    templates: []TemplateLiteral = &.{},
+    source: *Source,
+    name: *String,
+    start: u32 = 0,
+    end: u32 = 0,
+    register_count: u32 = 0,
+    parameter_count: u16 = 0,
+    length: u16 = 0,
+    strict: bool = false,
+    kind: Kind = .normal,
+    is_async: bool = false,
+    is_generator: bool = false,
+    is_class_constructor: bool = false,
+    is_derived: bool = false,
+
+    pub const Kind = enum { normal, arrow, method, constructor };
+
+    pub fn hasPrototype(c: *const Code) bool {
+        return (c.kind == .normal and !c.is_async) or c.is_generator;
+    }
+
+    pub fn isConstructor(c: *const Code) bool {
+        return (c.kind == .normal or c.kind == .constructor) and !c.is_async and !c.is_generator;
+    }
+
+    pub fn trace(c: *Code, h: *Heap) void {
+        h.markCell(c.source);
+        h.markCell(c.name);
+        h.markAll(c.constants);
+        for (c.caches) |*k| {
+            h.mark(k.key);
+            k.shape = null;
+            k.holder = null;
+            k.next_shape = null;
+        }
+        for (c.functions) |f| h.markCell(f);
+        for (c.regexps) |r| {
+            h.markCell(r.pattern);
+            h.markCell(r.flags);
+        }
+        for (c.templates) |t| {
+            h.markAll(t.cooked);
+            h.markAll(t.raw);
+            h.markOptional(t.object);
+        }
+        h.countExternal(c.instructions.len * 12 + c.caches.len * @sizeOf(Cache));
+    }
+
+    pub fn finalize(c: *Code, gpa: Allocator) void {
+        gpa.free(c.instructions);
+        gpa.free(c.positions);
+        gpa.free(c.constants);
+        gpa.free(c.caches);
+        gpa.free(c.functions);
+        gpa.free(c.handlers);
+        gpa.free(c.upvalues);
+        gpa.free(c.regexps);
+        for (c.templates) |t| {
+            gpa.free(t.cooked);
+            gpa.free(t.raw);
+        }
+        gpa.free(c.templates);
+    }
+};
+
+pub const Upvalue = struct {
+    location: *Value,
+    closed: Value = .empty,
+    owner: ?*@import("generator.zig").Generator = null,
+    next: ?*Upvalue = null,
+
+    pub fn trace(u: *Upvalue, h: *Heap) void {
+        h.mark(u.location.*);
+        if (u.location != &u.closed) h.markOptional(u.owner);
+    }
+
+    pub fn close(u: *Upvalue) void {
+        u.closed = u.location.*;
+        u.location = &u.closed;
+    }
+};
+
+pub const Closure = struct {
+    code: *Code,
+    home: ?*object.Object = null,
+    fields: ?*object.Object = null,
+    realm: *@import("Realm.zig"),
+    module: ?*@import("Module.zig") = null,
+    upvalue_count: u32 = 0,
+    external: ?[]*Upvalue = null,
+    owned: ?[]*Upvalue = null,
+
+    pub fn finalize(c: *Closure, gpa: Allocator) void {
+        if (c.owned) |o| gpa.free(o);
+    }
+
+    pub inline fn upvalues(c: *Closure) []*Upvalue {
+        if (c.external) |e| return e;
+        const tail: [*]*Upvalue = @ptrFromInt(@intFromPtr(c) + @sizeOf(Closure));
+        return tail[0..c.upvalue_count];
+    }
+
+    pub fn trace(c: *Closure, h: *Heap) void {
+        h.markCell(c.code);
+        h.markOptional(c.home);
+        h.markOptional(c.fields);
+        h.markCell(c.realm);
+        h.markOptional(c.module);
+        for (c.upvalues()) |u| h.markCell(u);
+    }
+};

@@ -1,7 +1,8 @@
 # browser
 
 A web browser written from scratch in Zig, using nothing but the standard library: no libc, no
-windowing toolkit, no font or parsing libraries. Needs Linux, a Wayland compositor and Zig 0.17.1.
+windowing toolkit, no font or parsing libraries, and its own JavaScript engine. Needs Linux, a Wayland
+compositor and Zig 0.17.1.
 
     zig build run -Doptimize=safe -- https://example.com
     zig build test
@@ -13,19 +14,34 @@ windowing toolkit, no font or parsing libraries. Needs Linux, a Wayland composit
 
 | Stage | Code |
 | --- | --- |
-| Load over HTTP(S) or from disk, convert to UTF-8 | `net.zig`, `Page.zig` |
+| Load over HTTP(S) or from disk, convert to UTF-8 | `net.zig`, `web/loading.zig` |
 | Tokenize HTML and build the document tree | `html/`, `dom.zig` |
+| Compile and run JavaScript | `js/` |
+| Connect scripts to the page: DOM, events, timers, fetch, canvas | `web/` |
 | Parse style sheets, match selectors, cascade | `css/` |
-| Build boxes, break lines, assign positions | `layout.zig` |
-| Decode PNG and SVG images | `Image.zig`, `image/` |
+| Build boxes, break lines, assign positions | `layout.zig`, `layout/` |
+| Decode PNG, JPEG and SVG images | `Image.zig`, `image/` |
 | Parse fonts, fit glyphs to the pixel grid | `font/` |
 | Turn strokes into shapes, and shapes into antialiased masks | `Path.zig`, `Stroker.zig`, `EdgeClipper.zig`, `Rasterizer.zig` |
 | Draw backgrounds, borders, images and text | `paint.zig`, `Canvas.zig` |
 | Window and input over the Wayland socket | `wayland.zig`, `keys.zig` |
-| Toolbar, history, scrolling, links | `Browser.zig` |
+| Mouse and keyboard to DOM events and their default actions | `web/input.zig` |
+| Toolbar, history, scrolling | `Browser.zig` |
 
-Pages load on a background task; everything else runs on the main thread. Each page owns an arena for
-its document and another for styles and layout, which is reset on every relayout.
+Requests run on background tasks; everything else runs on the main thread, in `Engine.turn`: finished
+loads, queued tasks, timers, then at most 60 times a second animation frames, styles and layout.
+Styles are only recomputed for elements a change can affect, and boxes whose contents did not change
+keep their layout.
+
+The JavaScript engine compiles to register bytecode and interprets it; there is no JIT. Values are
+NaN-boxed, objects have shapes with inline caches, and the garbage collector is mark and sweep.
+
+## Speedometer
+
+[Speedometer 3.1](https://browserbench.org/Speedometer3.1/) runs all its 20 default suites. Build with
+optimizations for a sensible score:
+
+    zig build run -Doptimize=fast -- https://browserbench.org/Speedometer3.1/
 
 ## Matching Chromium
 
@@ -41,10 +57,8 @@ those files. Text on an ordinary page depends on the installed fonts.
 
 ## Not there yet
 
-- JavaScript (planned as our own engine)
-- JPEG, WebP, GIF and AVIF images; gradients, text and round caps or joins in SVG
-- Images that only become visible after resizing the window: reload to fetch them
-- Tables, and positioning: laid out as part of the normal flow
-- Form input and submission, text selection, clipboard, tabs, cookies, cache
+- In JavaScript: a JIT, `Intl` beyond basic English formatting, and about 2.6% of the test262 tests that apply
+- WebP, GIF and AVIF images; audio, video, WebGL, workers and web sockets
+- The system clipboard (copy and paste work inside the browser), tabs, sending cookies, a cache on disk
 - OpenType fonts with `CFF` outlines (`CFF2` works), stroke hints in `CFF2`, complex scripts, right-to-left text
 - Keyboard layouts other than US

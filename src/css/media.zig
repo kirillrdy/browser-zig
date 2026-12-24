@@ -44,6 +44,14 @@ fn feature(text: []const u8, viewport: Viewport) bool {
     if (eql(name, "max-width")) return viewport.width <= (length(value, viewport) orelse return false);
     if (eql(name, "min-height")) return viewport.height >= (length(value, viewport) orelse return false);
     if (eql(name, "max-height")) return viewport.height <= (length(value, viewport) orelse return false);
+    if (std.ascii.endsWithIgnoreCase(name, "device-pixel-ratio") or std.ascii.endsWithIgnoreCase(name, "resolution")) {
+        const digits = std.mem.findNone(u8, value, "0123456789.") orelse value.len;
+        var wanted = std.fmt.parseFloat(f32, value[0..digits]) catch return false;
+        if (eql(value[digits..], "dpi")) wanted /= 96;
+        if (std.ascii.findIgnoreCase(name, "min-") != null) return 1 >= wanted;
+        if (std.ascii.findIgnoreCase(name, "max-") != null) return 1 <= wanted;
+        return wanted == 1;
+    }
     if (eql(name, "prefers-color-scheme")) return eql(value, "light");
     if (eql(name, "prefers-reduced-motion")) return eql(value, "reduce");
     if (eql(name, "hover") or eql(name, "any-hover")) return eql(value, "hover");
@@ -96,6 +104,7 @@ test matches {
         .{ "(width >= 800px)", true },                             .{ "(400px < width < 800px)", false },
         .{ "(prefers-color-scheme: dark)", false },                .{ "not all and (min-width: 1px)", false },
         .{ "(max-width: 1px) or (orientation: landscape)", true }, .{ "", true },
+        .{ "(-webkit-min-device-pixel-ratio: 0)", true },          .{ "(min-resolution: 192dpi)", false },
     }) |case| {
         std.testing.expectEqual(case[1], matches(case[0], v)) catch |err| {
             std.debug.print("media: {s}\n", .{case[0]});

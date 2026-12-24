@@ -4,6 +4,7 @@ const Library = @import("font/Library.zig");
 const contrast = @import("font/contrast.zig");
 const Bitmap = @import("image/png.zig").Bitmap;
 const Mask = @import("Rasterizer.zig").Mask;
+const Transform = @import("Path.zig").Transform;
 
 const Canvas = @This();
 
@@ -128,12 +129,17 @@ pub fn fill(c: *Canvas, rect: Rect, color: Color) void {
     }
 }
 
-fn pack(color: Color) u32 {
+pub fn pack(color: Color) u32 {
     var out: u32 = @as(u32, color.a) << 24;
     inline for (.{ color.r, color.g, color.b }, .{ 16, 8, 0 }) |v, shift| {
         out |= (@as(u32, v) * color.a + 127) / 255 << shift;
     }
     return out;
+}
+
+pub fn put(c: *Canvas, x: i32, y: i32, pixel: u32, coverage: u8) void {
+    const p = &c.pixels[@as(usize, @intCast(y)) * c.width + @as(usize, @intCast(x))];
+    p.* = blend(p.*, pixel, coverage);
 }
 
 fn blend(under: u32, color: u32, coverage: u8) u32 {
@@ -320,7 +326,8 @@ const Samples = struct {
 
 fn over(under: u32, pixel: u32, invert: bool) u32 {
     const alpha = pixel >> 24;
-    var out: u32 = 0xFF000000;
+    const behind = under >> 24;
+    var out: u32 = if (behind == 255) 0xFF000000 else @as(u32, @min(255, alpha + (behind * (256 - alpha) >> 8))) << 24;
     inline for (.{ 16, 8, 0 }) |shift| {
         var v = pixel >> shift & 0xFF;
         if (invert) v = alpha -| v;
@@ -328,6 +335,113 @@ fn over(under: u32, pixel: u32, invert: bool) u32 {
         out |= @as(u32, @min(v, 255)) << shift;
     }
     return out;
+}
+
+pub fn drawLayer(c: *Canvas, layer: Bitmap, area: [4]f32, alpha: f32) void {
+    const x, const y, const width, const height = area;
+    if (width <= 0 or height <= 0 or layer.width == 0 or layer.height == 0) return;
+    const coverage: u8 = @intFromFloat(@round(std.math.clamp(alpha, 0, 1) * 255));
+    const r = (Rect{ .left = snap(x), .top = snap(y), .right = snap(x + width), .bottom = snap(y + height) }).intersect(c.clip);
+    if (r.isEmpty()) return;
+    const same = snap(width) == layer.width and snap(height) == layer.height;
+    const columns: Samples = .init(layer.width, x, width, 0, 0, 1);
+    const rows: Samples = .init(layer.height, y, height, 0, 0, 1);
+    for (@intCast(r.top)..@intCast(r.bottom)) |py| {
+        const target = c.pixels[py * c.width ..][@intCast(r.left)..@intCast(r.right)];
+        if (same) {
+            const row: usize = @intCast(@as(i32, @intCast(py)) - snap(y));
+            const start: usize = @intCast(r.left - snap(x));
+            for (target, layer.pixels[row * layer.width + start ..][0..target.len]) |*p, source| if (source >> 24 != 0) {
+                p.* = blend(p.*, source, coverage);
+            };
+            continue;
+        }
+        const v = rows.at(@intCast(py));
+        for (target, @intCast(r.left)..) |*p, px| {
+            const u = columns.at(@intCast(px));
+            p.* = blend(p.*, sample(layer, u, v), coverage);
+        }
+    }
+}
+
+fn sample(layer: Bitmap, u: Samples.Sample, v: Samples.Sample) u32 {
+    const upper = layer.pixels[v.first * layer.width ..];
+    const lower = layer.pixels[v.second * layer.width ..];
+    const top = mix(@floatFromInt(channels(upper[u.first])), @floatFromInt(channels(upper[u.second])), u.fraction);
+    const bottom = mix(@floatFromInt(channels(lower[u.first])), @floatFromInt(channels(lower[u.second])), u.fraction);
+    return @bitCast(@as(@Vector(4, u8), @trunc(mix(top, bottom, v.fraction) + @as(Precise, @splat(0.5)))));
+}
+
+pub fn drawTransformed(c: *Canvas, layer: Bitmap, inverse: Transform, bounds: Rect, alpha: f32) void {
+    const coverage: u8 = @intFromFloat(@round(std.math.clamp(alpha, 0, 1) * 255));
+    const r = bounds.intersect(c.clip);
+    if (r.isEmpty()) return;
+    const width: i64 = layer.width;
+    const height: i64 = layer.height;
+    for (@intCast(r.top)..@intCast(r.bottom)) |py| {
+        for (c.pixels[py * c.width ..][@intCast(r.left)..@intCast(r.right)], @intCast(r.left)..) |*p, px| {
+            const at = inverse.apply(.{ @as(f32, @floatFromInt(px)) + 0.5, @as(f32, @floatFromInt(py)) + 0.5 });
+            const sx = at[0] - 0.5;
+            const sy = at[1] - 0.5;
+            if (!(sx > -1 and sy > -1 and sx < @as(f32, @floatFromInt(width)) and sy < @as(f32, @floatFromInt(height)))) continue;
+            const x0: i64 = @intFromFloat(@floor(sx));
+            const y0: i64 = @intFromFloat(@floor(sy));
+            const get = struct {
+                fn get(l: Bitmap, x: i64, y: i64) Precise {
+                    if (x < 0 or y < 0 or x >= l.width or y >= l.height) return @splat(0);
+                    return @floatFromInt(channels(l.pixels[@as(usize, @intCast(y)) * l.width + @as(usize, @intCast(x))]));
+                }
+            }.get;
+            const fx = sx - @floor(sx);
+            const top = mix(get(layer, x0, y0), get(layer, x0 + 1, y0), fx);
+            const bottom = mix(get(layer, x0, y0 + 1), get(layer, x0 + 1, y0 + 1), fx);
+            const pixel: u32 = @bitCast(@as(@Vector(4, u8), @trunc(mix(top, bottom, sy - @floor(sy)) + @as(Precise, @splat(0.5)))));
+            if (pixel >> 24 != 0) p.* = blend(p.*, pixel, coverage);
+        }
+    }
+}
+
+pub fn fillShadow(c: *Canvas, area: [4]f32, hole: Rect, deviation: f32, color: Color) void {
+    const reach = deviation * 3;
+    const r = (Rect{ .left = snap(area[0] - reach), .top = snap(area[1] - reach), .right = snap(area[2] + reach), .bottom = snap(area[3] + reach) }).intersect(c.clip);
+    if (r.isEmpty()) return;
+    const source = pack(color);
+    var left = r.left;
+    while (left < r.right) {
+        var across: [512]f32 = undefined;
+        const right = @min(r.right, left + @as(i32, across.len));
+        const columns = across[0..@intCast(right - left)];
+        for (columns, 0..) |*v, i| v.* = covered(@as(f32, @floatFromInt(left + @as(i32, @intCast(i)))) + 0.5, area[0], area[2], deviation);
+        for (@intCast(r.top)..@intCast(r.bottom)) |py| {
+            const y: i32 = @intCast(py);
+            const down = covered(@as(f32, @floatFromInt(y)) + 0.5, area[1], area[3], deviation) * 255;
+            if (down < 0.5) continue;
+            const row = c.pixels[py * c.width ..][@intCast(left)..@intCast(right)];
+            const cut: [2]usize = if (y >= hole.top and y < hole.bottom and hole.left < right and hole.right > left)
+                .{ @intCast(@max(hole.left, left) - left), @intCast(@min(hole.right, right) - left) }
+            else
+                .{ row.len, row.len };
+            for (row[0..cut[0]], columns[0..cut[0]]) |*p, v| blendShadow(p, source, down * v);
+            for (row[cut[1]..], columns[cut[1]..]) |*p, v| blendShadow(p, source, down * v);
+        }
+        left = right;
+    }
+}
+
+fn blendShadow(p: *u32, source: u32, amount: f32) void {
+    const coverage: u8 = @intFromFloat(@round(amount));
+    if (coverage > 0) p.* = blend(p.*, source, coverage);
+}
+
+fn covered(at: f32, from: f32, to: f32, deviation: f32) f32 {
+    return std.math.clamp(normal((at - from) / deviation) - normal((at - to) / deviation), 0, 1);
+}
+
+fn normal(x: f32) f32 {
+    const z = @abs(x);
+    const t = 1 / (1 + 0.2316419 * z);
+    const tail = 0.3989423 * @exp(-z * z / 2) * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+    return if (x > 0) 1 - tail else tail;
 }
 
 pub fn drawText(c: *Canvas, lib: *Library, style: Library.TextStyle, x: f32, y: f32, text: []const u8, color: Color) std.mem.Allocator.Error!void {

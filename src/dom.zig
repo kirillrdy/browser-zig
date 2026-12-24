@@ -9,6 +9,7 @@ pub const Tag = enum {
     area,
     article,
     aside,
+    audio,
     b,
     base,
     basefont,
@@ -18,6 +19,7 @@ pub const Tag = enum {
     body,
     br,
     button,
+    canvas,
     caption,
     center,
     code,
@@ -53,15 +55,20 @@ pub const Tag = enum {
     html,
     i,
     iframe,
+    image,
     img,
     input,
+    label,
+    legend,
     li,
     link,
     listing,
     main,
     marquee,
+    map,
     menu,
     meta,
+    meter,
     nav,
     nobr,
     noembed,
@@ -71,17 +78,22 @@ pub const Tag = enum {
     ol,
     optgroup,
     option,
+    output,
     p,
     param,
+    picture,
     plaintext,
     pre,
+    progress,
     s,
     script,
     search,
     section,
     select,
+    slot,
     small,
     source,
+    span,
     strike,
     strong,
     style,
@@ -103,6 +115,7 @@ pub const Tag = enum {
     tt,
     u,
     ul,
+    video,
     wbr,
     xmp,
 
@@ -123,10 +136,32 @@ pub const Attribute = struct {
     value: []const u8,
 };
 
+pub const Namespace = enum { html, svg, mathml, none };
+
 pub const Element = struct {
     tag: Tag,
     name: []const u8,
     attributes: std.ArrayList(Attribute) = .empty,
+    namespace: Namespace = .html,
+};
+
+pub const State = struct {
+    value: ?[]const u8 = null,
+    checked: ?bool = null,
+    indeterminate: bool = false,
+    selection: [2]u32 = .{ 0, 0 },
+    selection_set: bool = false,
+    selection_backward: bool = false,
+    scroll: [2]f32 = .{ 0, 0 },
+    frame: ?*anyopaque = null,
+    canvas: ?*anyopaque = null,
+    sheet: ?*anyopaque = null,
+    adopted: ?*anyopaque = null,
+    load: ?*anyopaque = null,
+    script_done: bool = false,
+    custom: ?*anyopaque = null,
+    custom_state: enum(u8) { none, upgraded, failed } = .none,
+    closed: bool = false,
 };
 
 pub const Node = struct {
@@ -136,9 +171,31 @@ pub const Node = struct {
     prev: ?*Node = null,
     next: ?*Node = null,
     data: Data,
+    document: *Document,
+    wrapper: ?*anyopaque = null,
+    listeners: ?*anyopaque = null,
+    state: ?*State = null,
+    shadow: ?*Node = null,
+    host: ?*Node = null,
+    content: ?*Node = null,
+    computed: ?*const anyopaque = null,
+    style_generation: u32 = 0,
+    box: ?*anyopaque = null,
+    box_generation: u32 = 0,
+    dirty: packed struct(u8) {
+        style: bool = true,
+        subtree: bool = false,
+        child: bool = false,
+        layout: bool = true,
+        custom: bool = false,
+        observed: bool = false,
+        lead: bool = false,
+        padding: u1 = 0,
+    } = .{},
 
     pub const Data = union(enum) {
         document,
+        fragment,
         doctype: []const u8,
         element: Element,
         text: std.ArrayList(u8),
@@ -173,6 +230,7 @@ pub const Node = struct {
 
     pub fn setAttribute(node: *Node, gpa: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
         const list = &node.data.element.attributes;
+        if (std.mem.eql(u8, name, "id")) node.document.noteId(value);
         for (list.items) |*a| if (std.mem.eql(u8, a.name, name)) {
             a.value = value;
             return;
@@ -194,6 +252,7 @@ pub const Node = struct {
 
     pub fn insertBefore(parent: *Node, child: *Node, reference: ?*Node) void {
         child.remove();
+        if (child.data == .element) if (child.attr("id")) |id| parent.document.noteId(id);
         child.parent = parent;
         child.next = reference;
         child.prev = if (reference) |r| r.prev else parent.last_child;
@@ -235,6 +294,95 @@ pub const Node = struct {
         return null;
     }
 
+    pub fn ensureState(node: *Node) Allocator.Error!*State {
+        if (node.state) |s| return s;
+        const s = try node.document.arena.create(State);
+        s.* = .{};
+        node.state = s;
+        return s;
+    }
+
+    pub fn isChecked(node: *const Node) bool {
+        if (node.state) |s| if (s.checked) |c| return c;
+        return node.attr(if (node.isTag(.option)) "selected" else "checked") != null;
+    }
+
+    pub fn topmost(node: *Node) *Node {
+        var it = node;
+        while (it.parent) |p| it = p;
+        return it;
+    }
+
+    pub fn contains(node: *const Node, other: *const Node) bool {
+        var it: ?*const Node = other;
+        while (it) |n| : (it = n.parent) if (n == node) return true;
+        return false;
+    }
+
+    pub fn isShadowRoot(node: *const Node) bool {
+        return node.data == .fragment and node.host != null and node.host.?.shadow == node;
+    }
+
+    pub fn isConnected(node: *Node) bool {
+        var it = node;
+        while (true) {
+            it = it.topmost();
+            if (it.data == .document) return true;
+            if (!it.isShadowRoot()) return false;
+            it = it.host.?;
+        }
+    }
+
+    pub fn flatParent(node: *const Node) ?*Node {
+        const parent = node.parent orelse return null;
+        if (parent.isShadowRoot()) return parent.host;
+        if (parent.shadow) |shadow| return findSlot(shadow, node.attr("slot") orelse "");
+        return parent;
+    }
+
+    fn findSlot(shadow: *Node, name: []const u8) ?*Node {
+        var it: ?*Node = shadow;
+        while (it) |n| : (it = n.following(shadow)) {
+            if (n.isTag(.slot) and std.mem.eql(u8, n.attr("name") orelse "", name)) return n;
+        }
+        return null;
+    }
+
+    pub const FlatChildren = struct {
+        node: ?*Node,
+        slot: ?[]const u8 = null,
+
+        pub fn next(it: *FlatChildren) ?*Node {
+            while (it.node) |n| {
+                it.node = n.next;
+                const name = it.slot orelse return n;
+                if (isSlottable(n, name)) return n;
+            }
+            return null;
+        }
+    };
+
+    fn isSlottable(n: *const Node, name: []const u8) bool {
+        return switch (n.data) {
+            .text => name.len == 0,
+            .element => std.mem.eql(u8, n.attr("slot") orelse "", name),
+            else => false,
+        };
+    }
+
+    pub fn flatChildren(node: *Node) FlatChildren {
+        if (node.shadow) |s| return .{ .node = s.first_child };
+        if (node.isTag(.slot)) {
+            const top = node.topmost();
+            if (top.isShadowRoot()) {
+                const name = node.attr("name") orelse "";
+                var child = top.host.?.first_child;
+                while (child) |c| : (child = c.next) if (isSlottable(c, name)) return .{ .node = c, .slot = name };
+            }
+        }
+        return .{ .node = node.first_child };
+    }
+
     pub fn closest(node: *Node, t: Tag) ?*Node {
         var it: ?*Node = node;
         while (it) |n| : (it = n.parent) if (n.isTag(t)) return n;
@@ -253,30 +401,93 @@ pub const Document = struct {
     arena: Allocator,
     root: *Node,
     quirks: bool = false,
+    page: ?*anyopaque = null,
+    has_view: bool = false,
+    version: u32 = 0,
+    ids: std.StringHashMapUnmanaged(*Node) = .empty,
+    known_ids: std.StaticBitSet(4096) = .empty,
+    focused: ?*Node = null,
+    hovered: ?*Node = null,
+    active: ?*Node = null,
+    target: ?*Node = null,
 
-    pub fn init(arena: Allocator) Allocator.Error!Document {
-        const root = try arena.create(Node);
-        root.* = .{ .data = .document };
-        return .{ .arena = arena, .root = root };
+    pub fn create(arena: Allocator) Allocator.Error!*Document {
+        const doc = try arena.create(Document);
+        doc.* = .{ .arena = arena, .root = undefined };
+        doc.root = try doc.createNode(.document);
+        return doc;
     }
 
-    pub fn createElement(doc: *Document, name: []const u8) Allocator.Error!*Node {
+    pub fn createNode(doc: *Document, data: Node.Data) Allocator.Error!*Node {
         const node = try doc.arena.create(Node);
-        node.* = .{ .data = .{ .element = .{ .tag = .fromName(name), .name = name } } };
+        node.* = .{ .data = data, .document = doc };
         return node;
     }
 
+    pub fn noteId(doc: *Document, id: []const u8) void {
+        doc.known_ids.set(std.hash.Wyhash.hash(0, id) % 4096);
+    }
+
+    pub fn mayHaveId(doc: *const Document, id: []const u8) bool {
+        return doc.known_ids.isSet(std.hash.Wyhash.hash(0, id) % 4096);
+    }
+
+    pub fn createElement(doc: *Document, name: []const u8) Allocator.Error!*Node {
+        const node = try doc.createNode(.{ .element = .{ .tag = .fromName(name), .name = name } });
+        if (node.isTag(.template)) try doc.addTemplateContent(node);
+        return node;
+    }
+
+    pub fn createForeign(doc: *Document, namespace: Namespace, name: []const u8) Allocator.Error!*Node {
+        const is_svg = namespace == .svg;
+        const tag: Tag = if (is_svg and std.mem.eql(u8, name, "svg")) .svg else if (is_svg and std.mem.eql(u8, name, "style")) .style else .unknown;
+        return doc.createNode(.{ .element = .{ .tag = tag, .name = name, .namespace = namespace } });
+    }
+
+    fn addTemplateContent(doc: *Document, node: *Node) Allocator.Error!void {
+        const content = try doc.createNode(.fragment);
+        content.host = node;
+        node.content = content;
+    }
+
     pub fn createText(doc: *Document, text: []const u8) Allocator.Error!*Node {
-        const node = try doc.arena.create(Node);
-        node.* = .{ .data = .{ .text = .empty } };
+        const node = try doc.createNode(.{ .text = .empty });
         try node.data.text.appendSlice(doc.arena, text);
         return node;
     }
 
     pub fn createComment(doc: *Document, text: []const u8) Allocator.Error!*Node {
-        const node = try doc.arena.create(Node);
-        node.* = .{ .data = .{ .comment = text } };
-        return node;
+        return doc.createNode(.{ .comment = text });
+    }
+
+    pub fn clone(doc: *Document, node: *const Node, deep: bool) Allocator.Error!*Node {
+        const copy = try doc.createNode(switch (node.data) {
+            .document => .document,
+            .fragment => .fragment,
+            .doctype => |d| .{ .doctype = d },
+            .comment => |c| .{ .comment = c },
+            .text => |t| .{ .text = blk: {
+                var list: std.ArrayList(u8) = .empty;
+                try list.appendSlice(doc.arena, t.items);
+                break :blk list;
+            } },
+            .element => |e| .{ .element = .{ .tag = e.tag, .name = e.name, .namespace = e.namespace, .attributes = blk: {
+                var list: std.ArrayList(Attribute) = .empty;
+                try list.appendSlice(doc.arena, e.attributes.items);
+                break :blk list;
+            } } },
+        });
+        if (node.content) |content| {
+            try doc.addTemplateContent(copy);
+            if (deep) try doc.cloneChildren(content, copy.content.?);
+        }
+        if (deep) try doc.cloneChildren(node, copy);
+        return copy;
+    }
+
+    fn cloneChildren(doc: *Document, from: *const Node, to: *Node) Allocator.Error!void {
+        var child = from.first_child;
+        while (child) |c| : (child = c.next) to.append(try doc.clone(c, true));
     }
 
     pub fn find(doc: *const Document, t: Tag) ?*Node {
@@ -315,7 +526,7 @@ pub const Document = struct {
 test "insert, move and remove keep links consistent" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var doc: Document = try .init(arena.allocator());
+    const doc: *Document = try .create(arena.allocator());
     const a = try doc.createElement("a");
     const b = try doc.createElement("b");
     const c = try doc.createElement("x-custom");

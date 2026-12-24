@@ -495,3 +495,33 @@ test "shape queries" {
     try p.ellipse(.{ 10, 10 }, 2, 2);
     try std.testing.expect(!p.isConvex());
 }
+
+pub fn extent(p: *const Path) Canvas.Rect {
+    return p.bounds();
+}
+
+pub fn contains(p: *const Path, at: Point) Allocator.Error!bool {
+    const x: i32 = @intFromFloat(@floor(std.math.clamp(at[0], -15000, 15000)));
+    const y: i32 = @intFromFloat(@floor(std.math.clamp(at[1], -15000, 15000)));
+    const placed = try p.place(.{ 0, 0 });
+    defer p.gpa.free(placed.points.allocatedSlice());
+    const mask = try Rasterizer.render(p.gpa, &placed, .nonzero, .{ .left = x, .top = y, .right = x + 1, .bottom = y + 1 }, null);
+    defer mask.deinit(p.gpa);
+    return mask.width > 0 and mask.coverage[0] >= 128;
+}
+
+pub fn shade(p: *const Path, canvas: *Canvas, rule: FillRule, gradient: anytype, alpha: f32) Allocator.Error!void {
+    if (canvas.clip.isEmpty()) return;
+    const placed = try p.place(.{ 0, 0 });
+    defer p.gpa.free(placed.points.allocatedSlice());
+    const mask = try Rasterizer.render(p.gpa, &placed, rule, canvas.clip, null);
+    defer mask.deinit(p.gpa);
+    for (0..mask.height) |row| for (0..mask.width) |column| {
+        const coverage = mask.coverage[row * mask.width + column];
+        if (coverage == 0) continue;
+        const x = mask.left + @as(i32, @intCast(column));
+        const y = mask.top + @as(i32, @intCast(row));
+        const pixel = gradient.at(@floatFromInt(x), @floatFromInt(y));
+        canvas.put(x, y, pixel, @intFromFloat(@round(@as(f32, @floatFromInt(coverage)) * alpha)));
+    };
+}

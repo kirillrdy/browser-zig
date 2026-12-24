@@ -24,20 +24,43 @@ pub const Media = struct {
 pub const Stylesheet = struct {
     rules: []const Rule,
     media: []const Media,
+    imports: []const Import = &.{},
 };
+
+pub const Import = struct { url: []const u8, media: []const u8 };
 
 const max_nesting = 32;
 
 pub fn parseStylesheet(arena: Allocator, source: []const u8) Allocator.Error!Stylesheet {
+    return parseWithMedia(arena, source, "");
+}
+
+pub fn parseWithMedia(arena: Allocator, source: []const u8, query: []const u8) Allocator.Error!Stylesheet {
     var p: Parser = .{ .arena = arena };
-    try p.ruleList(try stripComments(arena, source), null, 0);
-    return .{ .rules = p.rules.items, .media = p.media.items };
+    if (query.len > 0) try p.media.append(arena, .{ .query = query, .parent = null });
+    try p.ruleList(try stripComments(arena, source), if (query.len > 0) 0 else null, 0);
+    return .{ .rules = p.rules.items, .media = p.media.items, .imports = p.imports.items };
+}
+
+fn parseImport(text: []const u8) ?Import {
+    var it: ValueIterator = .{ .text = text };
+    const first = it.next() orelse return null;
+    const inner = if (std.ascii.startsWithIgnoreCase(first, "url(")) first[4 .. first.len - @intFromBool(first[first.len - 1] == ')')] else first;
+    const url = std.mem.trim(u8, inner, " \t\r\n\"'");
+    if (url.len == 0) return null;
+    var rest = trim(text[it.pos..]);
+    if (std.ascii.startsWithIgnoreCase(rest, "layer")) {
+        _ = it.next();
+        rest = trim(text[it.pos..]);
+    }
+    return .{ .url = url, .media = rest };
 }
 
 const Parser = struct {
     arena: Allocator,
     rules: std.ArrayList(Rule) = .empty,
     media: std.ArrayList(Media) = .empty,
+    imports: std.ArrayList(Import) = .empty,
 
     fn ruleList(p: *Parser, text: []const u8, media: ?u32, depth: usize) Allocator.Error!void {
         if (depth > max_nesting) return;
@@ -50,6 +73,9 @@ const Parser = struct {
             if (prelude_end >= text.len) return;
             if (text[prelude_end] == ';') {
                 pos = prelude_end + 1;
+                if (depth == 0 and p.rules.items.len == 0 and std.ascii.startsWithIgnoreCase(prelude, "@import")) {
+                    if (parseImport(prelude["@import".len..])) |i| try p.imports.append(p.arena, i);
+                }
                 continue;
             }
             const body_end = scanTo(text, prelude_end + 1, "}");
@@ -77,10 +103,45 @@ const Parser = struct {
         } else if (std.ascii.eqlIgnoreCase(name, "layer")) {
             try p.ruleList(body, media, depth + 1);
         } else if (std.ascii.eqlIgnoreCase(name, "supports")) {
-            if (std.ascii.startsWithIgnoreCase(condition, "not")) try p.ruleList(body, media, depth + 1);
+            if (supports(condition)) try p.ruleList(body, media, depth + 1);
         }
     }
 };
+
+pub fn supports(condition: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(condition, "not")) return !supports(trim(condition[3..]));
+    if (std.ascii.startsWithIgnoreCase(condition, "selector(")) return true;
+    var it: ValueIterator = .{ .text = condition };
+    var result = false;
+    var joined = true;
+    while (it.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(part, "and")) {
+            if (!result) return false;
+            joined = true;
+        } else if (std.ascii.eqlIgnoreCase(part, "or")) {
+            if (result) return true;
+            joined = true;
+        } else if (joined and part.len > 2 and part[0] == '(') {
+            const inner = trim(part[1 .. part.len - 1]);
+            if (inner[0] == '(' or std.ascii.startsWithIgnoreCase(inner, "not")) {
+                result = supports(inner);
+            } else {
+                const property, const value = std.mem.cutScalar(u8, inner, ':') orelse return false;
+                result = std.mem.startsWith(u8, trim(property), "--") or supportsDeclaration(trim(property), trim(value));
+            }
+            joined = false;
+        }
+    }
+    return result;
+}
+
+pub fn supportsDeclaration(property: []const u8, value: []const u8) bool {
+    if (value.len == 0) return false;
+    for ([_][]const u8{ "subgrid", "masonry", "-webkit-hyphens" }) |unsupported| {
+        if (std.mem.eql(u8, value, unsupported) or std.mem.eql(u8, property, unsupported)) return false;
+    }
+    return Property.fromName(property) != null;
+}
 
 pub fn parseDeclarations(arena: Allocator, text: []const u8) Allocator.Error![]const Declaration {
     var out: std.ArrayList(Declaration) = .empty;
@@ -152,7 +213,7 @@ pub const ValueIterator = struct {
     }
 };
 
-fn stripComments(arena: Allocator, source: []const u8) Allocator.Error![]const u8 {
+pub fn stripComments(arena: Allocator, source: []const u8) Allocator.Error![]const u8 {
     if (std.mem.find(u8, source, "/*") == null) return source;
     var out: std.ArrayList(u8) = try .initCapacity(arena, source.len);
     var i: usize = 0;
@@ -188,6 +249,7 @@ test "rules, comments, at-rules and recovery" {
         \\@font-face { font-family: x }
         \\q { background: url("a;b}c"); --My-Var: { x } ; color: green
     );
+    try std.testing.expectEqualStrings("x.css", sheet.imports[0].url);
     try std.testing.expectEqual(4, sheet.rules.len);
     try std.testing.expectEqual(2, sheet.rules[0].selectors.len);
     try std.testing.expectEqual(2, sheet.rules[0].declarations.len);

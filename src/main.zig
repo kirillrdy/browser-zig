@@ -5,7 +5,7 @@ const Browser = @import("Browser.zig");
 const wayland = @import("wayland.zig");
 const Canvas = @import("Canvas.zig");
 const Library = @import("font/Library.zig");
-const Page = @import("Page.zig");
+const Engine = @import("web/Engine.zig");
 const css = @import("css/style.zig");
 const Painter = @import("paint.zig").Painter;
 
@@ -58,9 +58,23 @@ pub fn main(init: std.process.Init) !void {
 fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, url: []const u8, path: []const u8) !void {
     const io = init.io;
     const viewport: css.Viewport = .{ .width = width, .height = height };
-    const page = try Page.load(init.gpa, client, url, viewport);
-    defer page.deinit();
-    try page.relayout(lib, viewport);
+    const engine = try Engine.create(init.gpa, io, client, lib, null);
+    defer engine.destroy();
+    const page = try engine.open(url, viewport);
+    const start = engine.now();
+    var settled: ?f64 = null;
+    while (engine.now() - start < 30_000) {
+        try engine.turn();
+        if (page.loader.phase == .complete) {
+            const at = settled orelse engine.now();
+            settled = at;
+            const wait = engine.timeout();
+            if (wait == null or engine.now() - at > 1000) break;
+        }
+        const wait = @min(5, @ceil(engine.timeout() orelse 5));
+        if (wait > 0) try io.sleep(.fromMilliseconds(@intFromFloat(wait)), .awake);
+    }
+    try page.ensureLayout();
 
     const full_height: u32 = @intFromFloat(std.math.clamp(@ceil(page.tree.height), height, 32768));
     const pixels = try init.gpa.alloc(u32, @as(usize, width) * full_height);
@@ -88,6 +102,11 @@ test {
     _ = @import("css/values.zig");
     _ = @import("css/media.zig");
     _ = @import("css/style.zig");
+    _ = @import("css/cascade.zig");
+    _ = @import("image/jpeg.zig");
+    _ = @import("js/js.zig");
+    _ = @import("web/url.zig");
+    _ = @import("web/test.zig");
     _ = @import("Rasterizer.zig");
     _ = @import("EdgeClipper.zig");
     _ = @import("Stroker.zig");

@@ -15,31 +15,154 @@ formatting: std.ArrayList(?*Node) = .empty,
 mode: Mode = .initial,
 head: ?*Node = null,
 skip_newline: bool = false,
+is_fragment: bool = false,
+floor: usize = 1,
+inserted: ?Hook = null,
+
+pub const Hook = struct {
+    context: *anyopaque,
+    call: *const fn (*anyopaque, *Node) Allocator.Error!void,
+};
+
+pub const Step = union(enum) { more, script: *Node, end };
 
 const Mode = enum { initial, before_head, in_head, after_head, in_body };
 
 const max_depth = 400;
 
-pub fn parse(arena: Allocator, input: []const u8) Allocator.Error!dom.Document {
-    var doc: dom.Document = try .init(arena);
+pub fn init(doc: *dom.Document, input: []const u8) TreeBuilder {
     const bom = "\xEF\xBB\xBF";
-    var b: TreeBuilder = .{
-        .arena = arena,
-        .doc = &doc,
-        .tokenizer = .{ .arena = arena, .input = std.mem.cutPrefix(u8, input, bom) orelse input },
+    return .{
+        .arena = doc.arena,
+        .doc = doc,
+        .tokenizer = .{ .arena = doc.arena, .input = std.mem.cutPrefix(u8, input, bom) orelse input },
     };
-    while (true) {
-        const token = try b.tokenizer.next();
-        if (b.skip_newline) {
-            b.skip_newline = false;
-            if (token == .text and std.mem.startsWith(u8, token.text, "\n")) {
-                if (token.text.len > 1) try b.process(.{ .text = token.text[1..] });
-                continue;
-            }
+}
+
+pub fn parse(arena: Allocator, input: []const u8) Allocator.Error!*dom.Document {
+    const doc: *dom.Document = try .create(arena);
+    var b: TreeBuilder = .init(doc, input);
+    while (try b.step() != .end) {}
+    return doc;
+}
+
+pub fn step(b: *TreeBuilder) Allocator.Error!Step {
+    const token = try b.tokenizer.next();
+    if (b.skip_newline) {
+        b.skip_newline = false;
+        if (token == .text and std.mem.startsWith(u8, token.text, "\n")) {
+            if (token.text.len > 1) try b.process(.{ .text = token.text[1..] });
+            return .more;
         }
-        try b.process(token);
-        if (token == .eof) return doc;
     }
+    const script: ?*Node = if (token == .end_tag and b.stack.items.len > 0 and b.current().isTag(.script) and std.mem.eql(u8, token.end_tag, "script")) b.current() else null;
+    try b.process(token);
+    if (token == .eof) return .end;
+    return if (script) |s| .{ .script = s } else .more;
+}
+
+pub fn insertAhead(b: *TreeBuilder, text: []const u8) Allocator.Error!void {
+    b.tokenizer.input = try std.mem.concat(b.arena, u8, &.{ text, b.tokenizer.input[b.tokenizer.pos..] });
+    b.tokenizer.pos = 0;
+}
+
+pub fn parseFragment(doc: *dom.Document, context: *const Node, input: []const u8) Allocator.Error!*Node {
+    var b: TreeBuilder = .init(doc, input);
+    b.is_fragment = true;
+    b.mode = .in_body;
+    const html = try doc.createElement("html");
+    try b.stack.append(b.arena, html);
+    const chain: []const []const u8 = switch (context.tag() orelse .unknown) {
+        .tbody => &.{ "table", "tbody" },
+        .thead => &.{ "table", "thead" },
+        .tfoot => &.{ "table", "tfoot" },
+        .tr => &.{ "table", "tbody", "tr" },
+        .colgroup => &.{ "table", "colgroup" },
+        .table => &.{"table"},
+        .template => &.{"template"},
+        .select => &.{"select"},
+        else => &.{"div"},
+    };
+    for (chain) |name| {
+        const node = try doc.createElement(name);
+        b.current().append(node);
+        try b.stack.append(b.arena, node);
+    }
+    if (context.element()) |e| if (e.namespace != .html and !isIntegrationPoint(e)) {
+        const node = try doc.createForeign(e.namespace, e.name);
+        b.current().append(node);
+        try b.stack.append(b.arena, node);
+    };
+    const base = b.current();
+    b.floor = b.stack.items.len;
+    switch (context.tag() orelse .unknown) {
+        .script, .style, .xmp, .iframe, .noembed, .noframes => b.tokenizer.raw = .{ .end_tag = "\x00", .decode = false },
+        .title, .textarea => b.tokenizer.raw = .{ .end_tag = "\x00", .decode = true },
+        else => {},
+    }
+    while (try b.step() != .end) {}
+    const out = try doc.createNode(.fragment);
+    const from = base.content orelse base;
+    if (chain[0][0] == 't' and chain[0][1] == 'a') while (html.first_child) |c| {
+        if (c == html.last_child and c.isTag(.table)) break;
+        out.append(c);
+    };
+    while (from.first_child) |c| out.append(c);
+    while (base.next) |c| out.append(c);
+    return out;
+}
+
+fn isIntegrationPoint(e: *const dom.Element) bool {
+    if (e.namespace != .svg) return false;
+    for ([_][]const u8{ "foreignObject", "desc", "title" }) |n| if (std.mem.eql(u8, e.name, n)) return true;
+    return false;
+}
+
+fn inForeign(b: *TreeBuilder) bool {
+    const e = b.current().element() orelse return false;
+    return e.namespace != .html and !isIntegrationPoint(e);
+}
+
+const svg_names = std.StaticStringMap([]const u8).initComptime(blk: {
+    @setEvalBranchQuota(20000);
+    const names = [_][]const u8{
+        "altGlyph",            "altGlyphDef",         "altGlyphItem",      "animateColor",
+        "animateMotion",       "animateTransform",    "clipPath",          "feBlend",
+        "feColorMatrix",       "feComponentTransfer", "feComposite",       "feConvolveMatrix",
+        "feDropShadow",        "feFlood",             "feFuncA",           "feFuncB",
+        "feFuncG",             "feFuncR",             "feGaussianBlur",    "feImage",
+        "feMerge",             "feMergeNode",         "feMorphology",      "feOffset",
+        "feTile",              "feTurbulence",        "foreignObject",     "glyphRef",
+        "linearGradient",      "radialGradient",      "textPath",          "viewBox",
+        "preserveAspectRatio", "gradientUnits",       "gradientTransform", "patternUnits",
+        "patternTransform",    "patternContentUnits", "clipPathUnits",     "maskUnits",
+        "maskContentUnits",    "markerWidth",         "markerHeight",      "markerUnits",
+        "refX",                "refY",                "spreadMethod",      "startOffset",
+        "stdDeviation",        "textLength",          "lengthAdjust",      "pathLength",
+        "baseFrequency",       "numOctaves",          "tableValues",       "attributeName",
+        "repeatCount",         "keyTimes",            "keySplines",
+    };
+    var pairs: [names.len]struct { []const u8, []const u8 } = undefined;
+    for (names, &pairs) |n, *p| {
+        var lower: [n.len]u8 = undefined;
+        for (n, &lower) |c, *l| l.* = std.ascii.toLower(c);
+        const fixed = lower;
+        p.* = .{ &fixed, n };
+    }
+    break :blk pairs;
+});
+
+fn foreignStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Error!void {
+    const outer = b.current().element().?.namespace;
+    const namespace: dom.Namespace = if (std.mem.eql(u8, token.name, "svg")) .svg else if (std.mem.eql(u8, token.name, "math")) .mathml else outer;
+    const node = try b.doc.createForeign(namespace, if (namespace == .svg) svg_names.get(token.name) orelse token.name else token.name);
+    node.data.element.attributes = token.attributes;
+    if (namespace == .svg) for (node.data.element.attributes.items) |*a| {
+        a.name = svg_names.get(a.name) orelse a.name;
+    };
+    b.insertNode(node);
+    if (b.inserted) |hook| try hook.call(hook.context, node);
+    if (!token.self_closing and b.stack.items.len < max_depth) try b.stack.append(b.arena, node);
 }
 
 fn current(b: *TreeBuilder) *Node {
@@ -53,14 +176,12 @@ fn isBlank(text: []const u8) bool {
 fn process(b: *TreeBuilder, token: Tokenizer.Token) Allocator.Error!void {
     if (token == .comment) {
         const parent = if (b.stack.items.len == 0) b.doc.root else b.current();
-        parent.append(try b.doc.createComment(token.comment));
+        (parent.content orelse parent).append(try b.doc.createComment(token.comment));
         return;
     }
     if (token == .doctype) {
         if (b.mode != .initial) return;
-        const node = try b.arena.create(Node);
-        node.* = .{ .data = .{ .doctype = token.doctype.name } };
-        b.doc.root.append(node);
+        b.doc.root.append(try b.doc.createNode(.{ .doctype = token.doctype.name }));
         b.doc.quirks = token.doctype.quirks;
         b.mode = .before_head;
         try b.pushHtml(null);
@@ -142,6 +263,7 @@ fn pushHtml(b: *TreeBuilder, attributes: ?[]const dom.Attribute) Allocator.Error
 
 fn mergeAttributes(b: *TreeBuilder, node: *Node, attributes: []const dom.Attribute) Allocator.Error!void {
     for (attributes) |a| {
+        if (std.mem.eql(u8, a.name, "id")) node.document.noteId(a.value);
         if (node.attr(a.name) == null) try node.data.element.attributes.append(b.arena, a);
     }
 }
@@ -156,7 +278,10 @@ fn inHead(b: *TreeBuilder, token: Tokenizer.Token) Allocator.Error!bool {
             .base, .basefont, .bgsound, .link, .meta => try b.insertVoid(tag),
             .title => try b.insertRaw(tag, true),
             .style, .script, .noframes => try b.insertRaw(tag, false),
-            .noscript, .template => _ = try b.insertElement(tag),
+            .noscript => if (b.doc.has_view) try b.insertRaw(tag, false) else {
+                _ = try b.insertElement(tag);
+            },
+            .template => _ = try b.insertElement(tag),
             .head => {},
             else => {
                 if (!b.stackHas(.template)) return false;
@@ -192,8 +317,24 @@ fn inBody(b: *TreeBuilder, token: Tokenizer.Token) Allocator.Error!void {
 }
 
 fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Error!void {
+    if (b.inForeign()) return b.foreignStartTag(token);
     const tag: Tag = .fromName(token.name);
     switch (tag) {
+        .svg => {
+            try b.reconstructFormatting();
+            const node = try b.doc.createForeign(.svg, "svg");
+            node.data.element.attributes = token.attributes;
+            for (node.data.element.attributes.items) |*a| a.name = svg_names.get(a.name) orelse a.name;
+            b.insertNode(node);
+            if (b.inserted) |hook| try hook.call(hook.context, node);
+            if (!token.self_closing) try b.stack.append(b.arena, node);
+            return;
+        },
+        .image => {
+            var img = token;
+            img.name = "img";
+            return b.bodyStartTag(img);
+        },
         .head, .frameset, .frame => return,
         .body => {
             if (b.stack.items.len > 1) try b.mergeAttributes(b.stack.items[1], token.attributes.items);
@@ -209,6 +350,7 @@ fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Erro
             if (tag == .xmp) b.closeParagraph();
             return b.insertRaw(token, false);
         },
+        .noscript => if (b.doc.has_view) return b.insertRaw(token, false),
         .plaintext => {
             b.closeParagraph();
             _ = try b.insertElement(token);
@@ -279,11 +421,19 @@ fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Erro
         },
         else => try b.reconstructFormatting(),
     }
-    const node = try b.insertElement(token);
-    if (token.self_closing and tag == .unknown and node.closest(.svg) != null) _ = b.stack.pop();
+    _ = try b.insertElement(token);
 }
 
 fn bodyEndTag(b: *TreeBuilder, name: []const u8) Allocator.Error!void {
+    if (b.inForeign() or b.current().element().?.namespace != .html) {
+        var i = b.stack.items.len;
+        while (i > b.floor) {
+            i -= 1;
+            const e = b.stack.items[i].element().?;
+            if (std.ascii.eqlIgnoreCase(e.name, name)) return b.stack.shrinkRetainingCapacity(i);
+            if (e.namespace == .html) break;
+        }
+    }
     const tag: Tag = .fromName(name);
     switch (tag) {
         .body, .html, .head => {},
@@ -320,7 +470,7 @@ fn bodyEndTag(b: *TreeBuilder, name: []const u8) Allocator.Error!void {
 
 fn closeOrdinary(b: *TreeBuilder, name: []const u8) void {
     var i = b.stack.items.len;
-    while (i > 1) {
+    while (i > b.floor) {
         i -= 1;
         const e = b.stack.items[i].element().?;
         if (std.mem.eql(u8, e.name, name)) return b.stack.shrinkRetainingCapacity(i);
@@ -351,14 +501,15 @@ fn inTableScope(b: *TreeBuilder, tag: Tag) bool {
 }
 
 fn tableStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag, tag: Tag) Allocator.Error!void {
-    if (!b.inTableScope(.table)) return;
+    const in_template = !b.inTableScope(.table);
+    if (in_template and !b.stackHas(.template)) return;
     const allowed: []const Tag = switch (tag) {
         .td, .th => &.{ .tr, .tbody, .thead, .tfoot, .table },
         .tr => &.{ .tbody, .thead, .tfoot, .table },
         .col => &.{ .colgroup, .table },
         else => &.{.table},
     };
-    while (std.mem.findScalar(Tag, allowed, b.current().tag().?) == null) {
+    while (std.mem.findScalar(Tag, allowed, b.current().tag().?) == null and !b.current().isTag(.template) and b.stack.items.len > b.floor) {
         const popped = b.stack.pop().?;
         switch (popped.tag().?) {
             .td, .th, .caption => b.clearFormattingToMarker(),
@@ -404,14 +555,15 @@ fn placeFor(b: *TreeBuilder, target: *Node, tag: ?Tag) Place {
 
 fn insertNode(b: *TreeBuilder, node: *Node) void {
     const place = b.placeFor(b.current(), node.tag());
-    place.parent.insertBefore(node, place.before);
+    (place.parent.content orelse place.parent).insertBefore(node, place.before);
 }
 
 fn insertText(b: *TreeBuilder, text: []const u8) Allocator.Error!void {
     const place: Place = if (isBlank(text)) .{ .parent = b.current() } else b.placeFor(b.current(), null);
-    const prev = if (place.before) |n| n.prev else place.parent.last_child;
+    const parent = place.parent.content orelse place.parent;
+    const prev = if (place.before) |n| n.prev else parent.last_child;
     if (prev) |p| if (p.data == .text) return p.data.text.appendSlice(b.arena, text);
-    place.parent.insertBefore(try b.doc.createText(text), place.before);
+    parent.insertBefore(try b.doc.createText(text), place.before);
 }
 
 fn insertElement(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Error!*Node {
@@ -419,6 +571,7 @@ fn insertElement(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Err
     node.data.element.attributes = token.attributes;
     if (b.stack.items.len >= max_depth) _ = b.stack.pop();
     b.insertNode(node);
+    if (b.inserted) |hook| try hook.call(hook.context, node);
     try b.stack.append(b.arena, node);
     return node;
 }
@@ -457,7 +610,7 @@ fn inScope(b: *TreeBuilder, tag: Tag, extra: []const Tag) bool {
 }
 
 fn popThrough(b: *TreeBuilder, tag: Tag) void {
-    while (b.stack.items.len > 1) if (b.stack.pop().?.isTag(tag)) return;
+    while (b.stack.items.len > b.floor) if (b.stack.pop().?.isTag(tag)) return;
 }
 
 fn removeFromStack(b: *TreeBuilder, node: *Node) void {
@@ -470,7 +623,7 @@ fn closeParagraph(b: *TreeBuilder) void {
 
 fn closeListItem(b: *TreeBuilder, tags: []const Tag) void {
     var i = b.stack.items.len;
-    while (i > 1) {
+    while (i > b.floor) {
         i -= 1;
         const t = b.stack.items[i].tag().?;
         if (std.mem.findScalar(Tag, tags, t) != null) return b.stack.shrinkRetainingCapacity(i);

@@ -4,9 +4,11 @@ const Canvas = @import("Canvas.zig");
 const dom = @import("dom.zig");
 const Node = dom.Node;
 const css = @import("css/style.zig");
+const Library = @import("font/Library.zig");
 const css_parser = @import("css/parser.zig");
 const media = @import("css/media.zig");
 const net = @import("net.zig");
+const jpeg = @import("image/jpeg.zig");
 const png = @import("image/png.zig");
 const svg = @import("image/svg.zig");
 const TreeBuilder = @import("html/TreeBuilder.zig");
@@ -19,21 +21,22 @@ content: union(enum) {
 },
 natural: svg.Size,
 
-pub const Vector = struct { root: *const Node, styles: *const css.StyleMap };
+pub const Vector = struct { root: *Node };
 
 pub fn decode(arena: Allocator, data: []const u8) Allocator.Error!?Image {
-    if (std.mem.startsWith(u8, data, png.signature)) {
-        const bitmap = png.decode(arena, data) catch |err| switch (err) {
+    const is_png = std.mem.startsWith(u8, data, png.signature);
+    if (is_png or std.mem.startsWith(u8, data, jpeg.signature)) {
+        const bitmap = (if (is_png) png.decode(arena, data) else jpeg.decode(arena, data)) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
-            error.InvalidPng => return null,
+            else => return null,
         };
         const width: f32 = @floatFromInt(bitmap.width);
         const height: f32 = @floatFromInt(bitmap.height);
         return .{ .content = .{ .bitmap = try bitmap.levels(arena) }, .natural = .{ .width = width, .height = height, .ratio = width / height } };
     }
     if (std.mem.find(u8, data, "<svg") == null) return null;
-    const document = try arena.create(dom.Document);
-    document.* = try TreeBuilder.parse(arena, data);
+    const document = try TreeBuilder.parse(arena, data);
+
     const root = document.find(.svg) orelse return null;
     var sheets: std.ArrayList(css_parser.Stylesheet) = .empty;
     var it: ?*Node = root;
@@ -44,22 +47,29 @@ pub fn decode(arena: Allocator, data: []const u8) Allocator.Error!?Image {
         try sheets.append(arena, try css_parser.parseStylesheet(arena, text.items));
     }
     const defaults: css_parser.Stylesheet = .{ .rules = &.{}, .media = &.{} };
-    const styles = try arena.create(css.StyleMap);
-    styles.* = try css.computeStyles(arena, document, .{ .user_agent = &defaults, .author = sheets.items }, .{ .width = 300, .height = 150 });
-    return .{ .content = .{ .vector = .{ .root = root, .styles = styles } }, .natural = svg.naturalSize(root) };
+    _ = try css.computeStyles(arena, document, .{ .user_agent = &defaults, .author = sheets.items }, .{ .width = 300, .height = 150 });
+    return .{ .content = .{ .vector = .{ .root = root } }, .natural = svg.naturalSize(root) };
 }
 
 pub const Store = struct {
     base_url: []const u8 = "",
-    map: std.StringHashMapUnmanaged(*const Image) = .empty,
+    map: std.StringHashMapUnmanaged(?*const Image) = .empty,
+    source: ?Source = null,
+
+    pub const Source = struct { context: *anyopaque, request: *const fn (*anyopaque, []const u8) Allocator.Error!void };
 
     pub fn find(s: *const Store, arena: Allocator, reference: []const u8) Allocator.Error!?*const Image {
-        if (s.map.count() == 0) return null;
+        if (s.map.count() == 0 and s.source == null) return null;
         const url = net.resolve(arena, s.base_url, reference) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
-        return s.map.get(url);
+        if (s.map.get(url)) |known| return known;
+        if (s.source) |source| {
+            try source.request(source.context, url);
+            return s.map.get(url) orelse null;
+        }
+        return null;
     }
 };
 
@@ -80,15 +90,15 @@ pub fn sourceOf(img: *const Node, viewport: css.Viewport) ?[]const u8 {
 }
 
 fn isSupported(mime_type: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(mime_type, "image/png") or std.ascii.eqlIgnoreCase(mime_type, "image/svg+xml");
+    return std.ascii.eqlIgnoreCase(mime_type, "image/png") or std.ascii.eqlIgnoreCase(mime_type, "image/jpeg") or std.ascii.eqlIgnoreCase(mime_type, "image/svg+xml");
 }
 
-pub fn draw(image: *const Image, gpa: Allocator, canvas: *Canvas, size: [2]f32, x: f32, y: f32, width: f32, height: f32, invert: bool) Allocator.Error!void {
+pub fn draw(image: *const Image, lib: *Library, canvas: *Canvas, size: [2]f32, x: f32, y: f32, width: f32, height: f32, invert: bool) Allocator.Error!void {
     switch (image.content) {
         .bitmap => |levels| {
             const rect: Canvas.Rect = .{ .left = Canvas.snap(x), .top = Canvas.snap(y), .right = Canvas.snap(x + width), .bottom = Canvas.snap(y + height) };
-            try canvas.drawPicture(gpa, levels, rect, invert);
+            try canvas.drawPicture(lib.gpa, levels, rect, invert);
         },
-        .vector => |v| try svg.draw(gpa, canvas, v.root, v.styles, size, x, y, width, height, invert),
+        .vector => |v| try svg.draw(lib, canvas, v.root, size, x, y, width, height, invert),
     }
 }

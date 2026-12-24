@@ -22,6 +22,8 @@ units_per_em: f32,
 ascent: f32,
 descent: f32,
 line_gap: f32,
+average_width: f32,
+box_width: f32,
 x_height: f32,
 
 pub const Table = struct {
@@ -87,6 +89,8 @@ pub fn init(data: []const u8, options: Options) Error!TrueType {
         .ascent = @floatFromInt(hhea.i16At(4)),
         .descent = -@as(f32, @floatFromInt(hhea.i16At(6))),
         .line_gap = @floatFromInt(@max(0, hhea.i16At(8))),
+        .average_width = @floatFromInt(@max(0, os2.i16At(2))),
+        .box_width = @as(f32, @floatFromInt(head.i16At(40))) - @as(f32, @floatFromInt(head.i16At(36))),
         .x_height = if (os2.i16At(86) > 0) @floatFromInt(os2.i16At(86)) else @as(f32, @floatFromInt(upem)) / 2,
     };
 }

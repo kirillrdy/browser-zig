@@ -8,9 +8,15 @@ pub const Selector = struct {
     compounds: []const Compound,
     specificity: Specificity,
     pseudo_element: PseudoElement = .none,
+    slotted: []const Selector = &.{},
 };
 
-pub const PseudoElement = enum { none, before, after, other };
+pub const PseudoElement = enum { none, before, after, placeholder, slotted, other };
+
+pub const Context = struct {
+    scope: ?*const Node = null,
+    anchor: ?*const Node = null,
+};
 
 pub const Specificity = packed struct(u32) {
     types: u10 = 0,
@@ -45,8 +51,13 @@ pub const Simple = union(enum) {
     not: []const Selector,
     is: []const Selector,
     lang: []const u8,
+    host: ?[]const Selector,
+    has: []const Selector,
+    state: State,
     never,
 };
+
+pub const State = enum { hover, active, focus, focus_within, target, placeholder_shown, read_only, read_write, indeterminate, required, optional, defined, scope };
 
 pub const Attribute = struct {
     name: []const u8,
@@ -88,6 +99,7 @@ const Parser = struct {
     depth: usize,
     specificity: Specificity = .{},
     pseudo_element: PseudoElement = .none,
+    slotted: []const Selector = &.{},
 
     fn peek(p: *Parser) u8 {
         return if (p.pos < p.text.len) p.text[p.pos] else 0;
@@ -117,7 +129,7 @@ const Parser = struct {
             p.skipWhitespace();
         }
         std.mem.reverse(Compound, compounds.items);
-        return .{ .compounds = compounds.items, .specificity = p.specificity, .pseudo_element = p.pseudo_element };
+        return .{ .compounds = compounds.items, .specificity = p.specificity, .pseudo_element = p.pseudo_element, .slotted = p.slotted };
     }
 
     fn skipWhitespace(p: *Parser) void {
@@ -235,6 +247,8 @@ const Parser = struct {
             p.pos = end + 1;
         }
         if (is_element) {
+            if (std.mem.eql(u8, name, "slotted")) p.slotted = try parseListDepth(p.arena, argument orelse return error.Invalid, p.depth + 1);
+            if (std.mem.eql(u8, name, "-webkit-input-placeholder") or std.mem.eql(u8, name, "-moz-placeholder")) return p.pseudoElement(.placeholder);
             return p.pseudoElement(std.meta.stringToEnum(PseudoElement, name) orelse .other);
         }
 
@@ -266,6 +280,16 @@ const Parser = struct {
             @"focus-within",
             visited,
             target,
+            host,
+            has,
+            @"placeholder-shown",
+            @"read-only",
+            @"read-write",
+            indeterminate,
+            required,
+            optional,
+            defined,
+            scope,
             before,
             after,
             @"first-line",
@@ -274,6 +298,18 @@ const Parser = struct {
         };
         const kind = std.meta.stringToEnum(Kind, name) orelse return error.Invalid;
         switch (kind) {
+            .host => {
+                p.specificity.classes +|= 1;
+                const text = argument orelse return .{ .host = null };
+                const list = try parseListDepth(p.arena, text, p.depth + 1);
+                p.specificity = p.specificity.add(list[0].specificity);
+                return .{ .host = list };
+            },
+            .has => {
+                const text = argument orelse return error.Invalid;
+                const absolute = try std.fmt.allocPrint(p.arena, ":scope {s}", .{text});
+                return .{ .has = try parseListDepth(p.arena, absolute, p.depth + 1) };
+            },
             .not, .is, .where, .matches => {
                 const list = try parseListDepth(p.arena, argument orelse return error.Invalid, p.depth + 1);
                 if (kind != .where) {
@@ -309,6 +345,19 @@ const Parser = struct {
                 nth.of_type = kind == .@"nth-of-type" or kind == .@"nth-last-of-type";
                 break :blk .{ .nth = nth };
             },
+            .hover => .{ .state = .hover },
+            .active => .{ .state = .active },
+            .focus, .@"focus-visible" => .{ .state = .focus },
+            .@"focus-within" => .{ .state = .focus_within },
+            .target => .{ .state = .target },
+            .@"placeholder-shown" => .{ .state = .placeholder_shown },
+            .@"read-only" => .{ .state = .read_only },
+            .@"read-write" => .{ .state = .read_write },
+            .indeterminate => .{ .state = .indeterminate },
+            .required => .{ .state = .required },
+            .optional => .{ .state = .optional },
+            .defined => .{ .state = .defined },
+            .scope => .{ .state = .scope },
             else => .never,
         };
     }
@@ -342,24 +391,34 @@ fn parseNth(text: []const u8) error{Invalid}!Nth {
 }
 
 pub fn matches(selector: *const Selector, node: *const Node) bool {
-    return matchFrom(selector.compounds, node);
+    return matchFrom(selector.compounds, node, .{});
 }
 
-fn matchFrom(compounds: []const Compound, node: *const Node) bool {
-    for (compounds[0].parts) |*part| if (!matchSimple(part, node)) return false;
+pub fn matchesIn(selector: *const Selector, node: *const Node, context: Context) bool {
+    return matchFrom(selector.compounds, node, context);
+}
+
+fn isHostCompound(compound: *const Compound) bool {
+    for (compound.parts) |p| if (p == .host) return true;
+    return false;
+}
+
+fn matchFrom(compounds: []const Compound, node: *const Node, context: Context) bool {
+    if (context.scope) |s| if (node == s.host and !isHostCompound(&compounds[0])) return false;
+    for (compounds[0].parts) |*part| if (!matchSimple(part, node, context)) return false;
     const rest = compounds[1..];
     if (rest.len == 0) return true;
     switch (compounds[0].combinator) {
-        .child => return matchFrom(rest, parentElement(node) orelse return false),
-        .adjacent => return matchFrom(rest, node.prevElement() orelse return false),
+        .child => return matchFrom(rest, parentIn(node, context) orelse return false, context),
+        .adjacent => return matchFrom(rest, node.prevElement() orelse return false, context),
         .descendant => {
-            var it = parentElement(node);
-            while (it) |n| : (it = parentElement(n)) if (matchFrom(rest, n)) return true;
+            var it = parentIn(node, context);
+            while (it) |n| : (it = parentIn(n, context)) if (matchFrom(rest, n, context)) return true;
             return false;
         },
         .sibling => {
             var it = node.prevElement();
-            while (it) |n| : (it = n.prevElement()) if (matchFrom(rest, n)) return true;
+            while (it) |n| : (it = n.prevElement()) if (matchFrom(rest, n, context)) return true;
             return false;
         },
     }
@@ -370,23 +429,74 @@ fn parentElement(node: *const Node) ?*const Node {
     return if (p.data == .element) p else null;
 }
 
-fn matchSimple(simple: *const Simple, node: *const Node) bool {
+fn parentIn(node: *const Node, context: Context) ?*const Node {
+    const p = node.parent orelse return null;
+    if (p.data == .element) return p;
+    if (context.scope) |s| if (p == s) return s.host;
+    return null;
+}
+
+fn matchState(state: State, node: *const Node, context: Context) bool {
+    const doc = node.document;
+    const e = node.element().?;
+    return switch (state) {
+        .hover => if (doc.hovered) |h| node.contains(h) else false,
+        .active => if (doc.active) |h| node.contains(h) else false,
+        .focus => doc.focused == node,
+        .focus_within => if (doc.focused) |h| node.contains(h) else false,
+        .target => doc.target == node,
+        .placeholder_shown => (e.tag == .input or e.tag == .textarea) and node.attr("placeholder") != null and
+            (if (node.state) |s| (if (s.value) |v| v.len == 0 else true) else true) and @as([]const u8, node.attr("value") orelse "").len == 0,
+        .read_only => !isEditable(node),
+        .read_write => isEditable(node),
+        .indeterminate => if (node.state) |s| s.indeterminate else false,
+        .required => node.attr("required") != null,
+        .optional => (e.tag == .input or e.tag == .select or e.tag == .textarea) and node.attr("required") == null,
+        .defined => std.mem.findScalar(u8, e.name, '-') == null or (if (node.state) |s| s.custom_state == .upgraded else false),
+        .scope => if (context.anchor) |a| a == node else parentElement(node) == null,
+    };
+}
+
+fn isEditable(node: *const Node) bool {
+    const e = node.element().?;
+    if (e.tag == .input or e.tag == .textarea) return node.attr("readonly") == null and node.attr("disabled") == null;
+    return node.attr("contenteditable") != null;
+}
+
+fn isDisabled(node: *const Node) bool {
+    switch (node.tag().?) {
+        .input, .button, .select, .textarea, .option, .optgroup, .fieldset => {},
+        else => return false,
+    }
+    if (node.attr("disabled") != null) return true;
+    var it = node.parent;
+    while (it) |n| : (it = n.parent) if (n.isTag(.fieldset) and n.attr("disabled") != null) return true;
+    return false;
+}
+
+fn matchSimple(simple: *const Simple, node: *const Node, context: Context) bool {
     const e = node.element().?;
     return switch (simple.*) {
         .universal => true,
         .never => false,
-        .type => |name| std.mem.eql(u8, name, e.name),
+        .type => |name| std.mem.eql(u8, name, e.name) or (e.namespace != .html and std.ascii.eqlIgnoreCase(name, e.name)),
         .id => |id| std.mem.eql(u8, node.attr("id") orelse return false, id),
         .class => |class| hasWord(node.attr("class") orelse return false, class),
         .attribute => |*a| matchAttribute(a, node.attr(a.name) orelse return false),
         .root => parentElement(node) == null,
         .empty => node.first_child == null,
         .link => (e.tag == .a or e.tag == .area) and node.attr("href") != null,
-        .checked => node.attr("checked") != null or node.attr("selected") != null,
-        .disabled => node.attr("disabled") != null,
-        .enabled => (e.tag == .input or e.tag == .button or e.tag == .select or e.tag == .textarea) and node.attr("disabled") == null,
-        .not => |list| !matchesAny(list, node),
-        .is => |list| matchesAny(list, node),
+        .checked => switch (e.tag) {
+            .input, .option => node.isChecked(),
+            else => false,
+        },
+        .disabled => isDisabled(node),
+        .enabled => (e.tag == .input or e.tag == .button or e.tag == .select or e.tag == .textarea) and !isDisabled(node),
+        .not => |list| !matchesAny(list, node, context),
+        .is => |list| matchesAny(list, node, context),
+        .host => |list| if (context.scope) |s| s.host == node and (if (list) |l| matchesAny(l, node, .{}) else true) else false,
+        .has => |list| matchHas(list, node),
+        .state => |state| matchState(state, node, context),
         .nth => |nth| matchNth(nth, node),
         .lang => |lang| matchLang(lang, node),
     };
@@ -404,12 +514,23 @@ fn matchLang(languages: []const u8, node: *const Node) bool {
     return false;
 }
 
-fn matchesAny(list: []const Selector, node: *const Node) bool {
-    for (list) |*s| if (matches(s, node)) return true;
+pub fn matchesAny(list: []const Selector, node: *const Node, context: Context) bool {
+    for (list) |*s| if (matchFrom(s.compounds, node, context)) return true;
     return false;
 }
 
-fn hasWord(text: []const u8, word: []const u8) bool {
+fn matchHas(list: []const Selector, node: *const Node) bool {
+    const top: *Node = @constCast(node);
+    var it: ?*Node = top.following(top);
+    while (it) |n| : (it = n.following(top)) {
+        if (n.data == .element and matchesAny(list, n, .{ .anchor = node })) return true;
+    }
+    return false;
+}
+
+pub fn hasWord(text: []const u8, word: []const u8) bool {
+    if (text.len < word.len) return false;
+    if (text.len == word.len) return std.mem.eql(u8, text, word);
     var it = std.mem.tokenizeAny(u8, text, " \t\r\n\x0c");
     while (it.next()) |w| if (std.mem.eql(u8, w, word)) return true;
     return false;

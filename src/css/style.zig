@@ -132,31 +132,94 @@ pub const Property = enum {
     padding_block_end,
     padding_inline_start,
     padding_inline_end,
+    opacity,
+    z_index,
+    transform,
+    transform_origin,
+    text_overflow,
+    cursor,
+    pointer_events,
+    order,
+    box_shadow,
+    outline_width,
+    outline_style,
+    outline_color,
+    outline_offset,
+    outline,
+    grid_template_rows,
+    grid_row_start,
+    grid_row_end,
+    grid_row,
+    grid_area,
+    grid_template_areas,
+    grid_auto_flow,
+    grid_auto_rows,
+    place_items,
+    place_self,
+    justify_items,
+    justify_self,
+    line_clamp,
+    place_content,
+    inset_block,
+    inset_inline,
+    border_collapse,
+    border_spacing,
+    overflow_wrap,
+    word_break,
+    aspect_ratio,
+    text_anchor,
+    dominant_baseline,
+    stroke_dasharray,
+    appearance,
+    direction,
+    user_select,
+    translate,
+
+    const aliases: std.StaticStringMap(Property) = .initComptime(.{
+        .{ "inline_size", .width },                                .{ "block_size", .height },
+        .{ "min_inline_size", .min_width },                        .{ "min_block_size", .min_height },
+        .{ "max_inline_size", .max_width },                        .{ "max_block_size", .max_height },
+        .{ "inset_inline_start", .left },                          .{ "inset_inline_end", .right },
+        .{ "inset_block_start", .top },                            .{ "inset_block_end", .bottom },
+        .{ "border_start_start_radius", .border_top_left_radius }, .{ "border_start_end_radius", .border_top_right_radius },
+        .{ "border_end_end_radius", .border_bottom_right_radius }, .{ "border_end_start_radius", .border_bottom_left_radius },
+        .{ "border_block_start", .border_top },                    .{ "border_block_end", .border_bottom },
+        .{ "border_inline_start", .border_left },                  .{ "border_inline_end", .border_right },
+        .{ "border_block_start_width", .border_top_width },        .{ "border_block_end_width", .border_bottom_width },
+        .{ "border_inline_start_width", .border_left_width },      .{ "border_inline_end_width", .border_right_width },
+        .{ "border_block_start_color", .border_top_color },        .{ "border_block_end_color", .border_bottom_color },
+        .{ "border_inline_start_color", .border_left_color },      .{ "border_inline_end_color", .border_right_color },
+        .{ "word_wrap", .overflow_wrap },                          .{ "grid_column_gap", .column_gap },
+        .{ "grid_row_gap", .row_gap },
+    });
 
     pub fn fromName(name: []const u8) ?Property {
         var buf: [32]u8 = undefined;
-        if (name.len > buf.len) return null;
-        for (name, 0..) |c, i| {
+        const prefix = "-webkit-";
+        const plain = if (std.mem.startsWith(u8, name, prefix)) name[prefix.len..] else name;
+        if (plain.len > buf.len) return null;
+        for (plain, 0..) |c, i| {
             if (c == '_') return null;
             buf[i] = if (c == '-') '_' else std.ascii.toLower(c);
         }
-        const p = std.meta.stringToEnum(Property, buf[0..name.len]) orelse return null;
+        const key = buf[0..plain.len];
+        const p = std.meta.stringToEnum(Property, key) orelse return aliases.get(key);
         return if (p == .custom) null else p;
     }
 
-    fn inherited(p: Property) bool {
+    pub fn inherited(p: Property) bool {
         return switch (p) {
-            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_transform, .text_indent, .white_space, .letter_spacing, .visibility, .list_style_type, .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering => true,
+            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_transform, .text_indent, .white_space, .letter_spacing, .visibility, .list_style_type, .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .cursor, .pointer_events, .border_collapse, .border_spacing, .overflow_wrap, .word_break, .text_anchor, .dominant_baseline, .stroke_dasharray, .direction, .user_select => true,
             else => false,
         };
     }
 };
 
-pub const Display = enum { none, block, @"inline", inline_block, list_item, flex, inline_flex, grid, inline_grid };
+pub const Display = enum { none, block, @"inline", inline_block, list_item, flex, inline_flex, grid, inline_grid, contents, flow_root, table, inline_table, table_row, table_cell, table_row_group, table_header_group, table_footer_group, table_caption, table_column, table_column_group };
 pub const TextAlign = enum { left, right, center };
 pub const TextTransform = enum { none, uppercase, lowercase, capitalize };
-pub const VerticalAlign = enum { baseline, sub, super, top, middle, bottom };
-pub const BorderStyle = enum { none, solid, dashed, dotted, double };
+pub const VerticalAlign = enum { baseline, sub, super, top, middle, bottom, text_top, text_bottom };
+pub const BorderStyle = enum { none, solid, dashed, dotted, double, outset };
 pub const ListStyle = enum { none, disc, circle, square, decimal, lower_alpha, upper_alpha, lower_roman, upper_roman };
 
 pub const Float = enum { none, left, right };
@@ -180,7 +243,15 @@ pub const Paint = union(enum) { none, current, color: Color };
 
 pub const BackgroundSize = union(enum) { contain, cover, size: [2]Length };
 
-pub const Track = union(enum) { auto, fraction: f32, length: Length };
+pub const Track = union(enum) {
+    auto,
+    fraction: Fraction,
+    length: Length,
+    bounded: Bounded,
+
+    pub const Bounded = struct { least: Length, most: Length };
+    pub const Fraction = struct { factor: f32, least: ?Length = null };
+};
 
 pub const GridLine = union(enum) { auto, line: i16, span: u16 };
 
@@ -190,12 +261,13 @@ pub const WhiteSpace = enum {
     pre,
     pre_wrap,
     pre_line,
+    break_spaces,
 
     pub fn collapses(ws: WhiteSpace) bool {
         return ws == .normal or ws == .nowrap or ws == .pre_line;
     }
     pub fn keepsNewlines(ws: WhiteSpace) bool {
-        return ws == .pre or ws == .pre_wrap or ws == .pre_line;
+        return ws == .pre or ws == .pre_wrap or ws == .pre_line or ws == .break_spaces;
     }
     pub fn wraps(ws: WhiteSpace) bool {
         return ws != .nowrap and ws != .pre;
@@ -203,6 +275,18 @@ pub const WhiteSpace = enum {
 };
 
 pub const LineHeight = union(enum) { normal, number: f32, px: f32 };
+
+pub const Overflow = enum { visible, hidden, scroll, auto, clip };
+pub const Cursor = enum { auto, default, pointer, text, move, crosshair, not_allowed, grab, wait, help, none, col_resize, row_resize, ew_resize, ns_resize };
+pub const TextAnchor = enum { start, middle, end };
+pub const DominantBaseline = enum { auto, middle, central, hanging, text_before_edge, text_after_edge, alphabetic, mathematical, ideographic };
+pub const AutoFlow = enum { row, column };
+
+pub const Shadow = struct { x: f32, y: f32, blur: f32, spread: f32, color: ?Color, inset: bool };
+
+pub const TransformOp = union(enum) { translate: [2]Length, matrix: [6]f32 };
+
+pub const Area = struct { name: []const u8, row: u16, column: u16, row_end: u16, column_end: u16 };
 
 pub const Side = enum(u2) { top, right, bottom, left };
 
@@ -266,6 +350,8 @@ pub const Style = struct {
     justify_content: Align = .normal,
     align_items: Align = .normal,
     align_self: Align = .auto,
+    justify_items: Align = .normal,
+    justify_self: Align = .auto,
     align_content: Align = .normal,
     gap: [2]Length = .{ .zero, .zero },
     grid_columns: []const Track = &.{},
@@ -277,6 +363,37 @@ pub const Style = struct {
     stroke_opacity: f32 = 1,
     stroke_width: f32 = 1,
     crisp_edges: bool = false,
+    opacity: f32 = 1,
+    z_index: ?i32 = null,
+    transform: []const TransformOp = &.{},
+    transform_origin: [2]Length = .{ .{ .value = .{ .percent = 50 } }, .{ .value = .{ .percent = 50 } } },
+    overflow: [2]Overflow = .{ .visible, .visible },
+    ellipsis: bool = false,
+    cursor: Cursor = .auto,
+    pointer_events: bool = true,
+    order: i32 = 0,
+    shadows: []const Shadow = &.{},
+    outline: Border = .{},
+    outline_offset: f32 = 0,
+    grid_rows: []const Track = &.{},
+    grid_row: [2]GridLine = .{ .auto, .auto },
+    grid_areas: []const Area = &.{},
+    grid_area: ?[]const u8 = null,
+    grid_auto_flow: AutoFlow = .row,
+    grid_auto_rows: Track = .auto,
+    border_collapse: bool = false,
+    border_spacing: [2]f32 = .{ 0, 0 },
+    break_words: bool = false,
+    break_all: bool = false,
+    aspect_ratio: ?f32 = null,
+    text_anchor: TextAnchor = .start,
+    dominant_baseline: DominantBaseline = .auto,
+    stroke_dasharray: []const f32 = &.{},
+    appearance_none: bool = false,
+    raise: ?Length = null,
+    selectable: bool = true,
+    was_inline: bool = false,
+    line_clamp: u16 = 0,
     custom: ?*const CustomProperties = null,
 
     pub fn inherit(parent: *const Style) Style {
@@ -304,6 +421,16 @@ pub const Style = struct {
             .stroke_opacity = parent.stroke_opacity,
             .stroke_width = parent.stroke_width,
             .crisp_edges = parent.crisp_edges,
+            .cursor = parent.cursor,
+            .pointer_events = parent.pointer_events,
+            .border_collapse = parent.border_collapse,
+            .border_spacing = parent.border_spacing,
+            .break_words = parent.break_words,
+            .break_all = parent.break_all,
+            .text_anchor = parent.text_anchor,
+            .dominant_baseline = parent.dominant_baseline,
+            .stroke_dasharray = parent.stroke_dasharray,
+            .selectable = parent.selectable,
         };
     }
 
@@ -317,9 +444,11 @@ pub const CustomProperties = struct {
     parent: ?*const CustomProperties,
     map: std.StringHashMapUnmanaged([]const u8) = .empty,
 
-    fn get(self: ?*const CustomProperties, name: []const u8) ?[]const u8 {
+    pub const invalid: []const u8 = "invalid-custom-property";
+
+    pub fn get(self: ?*const CustomProperties, name: []const u8) ?[]const u8 {
         var it = self;
-        while (it) |c| : (it = c.parent) if (c.map.get(name)) |v| return v;
+        while (it) |c| : (it = c.parent) if (c.map.get(name)) |v| return if (v.ptr == invalid.ptr) null else v;
         return null;
     }
 };
@@ -330,208 +459,22 @@ pub const Computed = struct {
     style: *const Style,
     before: ?*const Style = null,
     after: ?*const Style = null,
+    placeholder: ?*const Style = null,
 };
 
-pub const StyleMap = std.AutoHashMapUnmanaged(*const Node, Computed);
-
-pub const Sheets = struct {
-    user_agent: *const parser.Stylesheet,
-    author: []const parser.Stylesheet,
-};
-
-pub fn computeStyles(
-    arena: Allocator,
-    document: *const dom.Document,
-    sheets: Sheets,
-    viewport: Viewport,
-) Allocator.Error!StyleMap {
-    var c: Cascade = .{ .arena = arena, .viewport = viewport };
-    try c.addSheet(sheets.user_agent, .user_agent);
-    for (sheets.author) |*sheet| try c.addSheet(sheet, .author);
-    const initial: Style = .{};
-    var child = document.root.first_child;
-    while (child) |n| : (child = n.next) if (n.data == .element) try c.element(n, &initial, true);
-    return c.styles;
-}
-
-const Origin = enum(u2) { user_agent, hint, author, inline_style };
-
-const Candidate = struct {
-    selector: *const selector.Selector,
-    declarations: []const parser.Declaration,
-    origin: Origin,
-    order: u32,
-};
-
-const Bucket = std.StringHashMapUnmanaged(std.ArrayList(Candidate));
-
-const Matched = struct {
-    declaration: *const parser.Declaration,
-    key: u128,
-};
-
-const Cascade = struct {
-    arena: Allocator,
-    viewport: Viewport,
-    styles: StyleMap = .empty,
-    by_id: Bucket = .empty,
-    by_class: Bucket = .empty,
-    by_type: Bucket = .empty,
-    universal: std.ArrayList(Candidate) = .empty,
-    order: u32 = 0,
-    root_font_size: f32 = 16,
-    matched: std.ArrayList(Matched) = .empty,
-    pseudo: selector.PseudoElement = .none,
-    has_pseudo_elements: bool = false,
-
-    fn addSheet(c: *Cascade, sheet: *const parser.Stylesheet, origin: Origin) Allocator.Error!void {
-        const active = try c.arena.alloc(bool, sheet.media.len);
-        for (sheet.media, active) |m, *a| {
-            a.* = (if (m.parent) |p| active[p] else true) and media.matches(m.query, c.viewport);
-        }
-        for (sheet.rules) |*rule| {
-            c.order += 1;
-            if (rule.media) |m| if (!active[m]) continue;
-            for (rule.selectors) |*s| {
-                if (s.pseudo_element == .other) continue;
-                if (s.pseudo_element != .none) c.has_pseudo_elements = true;
-                const candidate: Candidate = .{ .selector = s, .declarations = rule.declarations, .origin = origin, .order = c.order };
-                var id: ?[]const u8 = null;
-                var class: ?[]const u8 = null;
-                var tag: ?[]const u8 = null;
-                for (s.compounds[0].parts) |part| switch (part) {
-                    .id => |v| id = v,
-                    .class => |v| class = v,
-                    .type => |v| tag = v,
-                    else => {},
-                };
-                const list = if (id) |k|
-                    (try c.by_id.getOrPutValue(c.arena, k, .empty)).value_ptr
-                else if (class) |k|
-                    (try c.by_class.getOrPutValue(c.arena, k, .empty)).value_ptr
-                else if (tag) |k|
-                    (try c.by_type.getOrPutValue(c.arena, k, .empty)).value_ptr
-                else
-                    &c.universal;
-                try list.append(c.arena, candidate);
-            }
-        }
-    }
-
-    fn element(c: *Cascade, node: *Node, parent: *const Style, is_root: bool) Allocator.Error!void {
-        const e = node.element().?;
-        const style = try c.compute(node, .none, parent, is_root);
-        if (is_root) {
-            c.root_font_size = style.font_size;
-            if (style.display != .none) style.display = .block;
-        }
-        var computed: Computed = .{ .style = style };
-        if (c.has_pseudo_elements and !e.tag.isVoid()) {
-            inline for (.{ "before", "after" }) |which| {
-                const s = try c.compute(node, @field(selector.PseudoElement, which), style, false);
-                if (s.content != null and s.display != .none) @field(computed, which) = s;
-            }
-        }
-        try c.styles.put(c.arena, node, computed);
-
-        var child = node.first_child;
-        while (child) |n| : (child = n.next) if (n.data == .element) try c.element(n, style, false);
-    }
-
-    fn compute(c: *Cascade, node: *Node, pseudo: selector.PseudoElement, parent: *const Style, is_root: bool) Allocator.Error!*Style {
-        c.matched.clearRetainingCapacity();
-        c.pseudo = pseudo;
-        const e = node.element().?;
-        if (node.attr("id")) |id| try c.collect(c.by_id.get(id), node);
-        if (node.attr("class")) |class| {
-            var it = std.mem.tokenizeAny(u8, class, " \t\r\n\x0c");
-            while (it.next()) |name| try c.collect(c.by_class.get(name), node);
-        }
-        try c.collect(c.by_type.get(e.name), node);
-        try c.collect(c.universal, node);
-        if (pseudo == .none) try c.addDeclarations(try presentationalHints(c.arena, node), .hint, .{}, 0);
-        if (pseudo == .none) if (node.attr("style")) |text| {
-            try c.addDeclarations(try parser.parseDeclarations(c.arena, text), .inline_style, .{}, 0);
-        };
-        std.sort.block(Matched, c.matched.items, {}, struct {
-            fn lessThan(_: void, a: Matched, b: Matched) bool {
-                return a.key < b.key;
-            }
-        }.lessThan);
-
-        const style = try c.arena.create(Style);
-        style.* = .inherit(parent);
-        try c.applyCustom(style);
-        var ctx: Applier = .{
-            .arena = c.arena,
-            .style = style,
-            .parent = parent,
-            .units = .{ .em = parent.font_size, .rem = if (is_root) 16 else c.root_font_size, .viewport = c.viewport },
-        };
-        inline for (.{ true, false }) |font_pass| {
-            for (c.matched.items) |m| {
-                const d = m.declaration;
-                if (d.property == .custom) continue;
-                const is_font = d.property == .font_size or d.property == .font;
-                if (font_pass and !is_font) continue;
-                ctx.font_pass = font_pass;
-                const value = if (std.mem.find(u8, d.value, "var(") != null)
-                    (try substitute(c.arena, d.value, style.custom, 0)) orelse continue
-                else
-                    d.value;
-                try ctx.apply(d.property, parser.trim(value));
-            }
-            ctx.units.em = style.font_size;
-        }
-        blockify(style, parent);
-        return style;
-    }
-
-    fn collect(c: *Cascade, list: ?std.ArrayList(Candidate), node: *const Node) Allocator.Error!void {
-        for ((list orelse return).items) |*candidate| {
-            if (candidate.selector.pseudo_element != c.pseudo or !selector.matches(candidate.selector, node)) continue;
-            try c.addDeclarations(candidate.declarations, candidate.origin, candidate.selector.specificity, candidate.order);
-        }
-    }
-
-    fn addDeclarations(
-        c: *Cascade,
-        declarations: []const parser.Declaration,
-        origin: Origin,
-        specificity: selector.Specificity,
-        order: u32,
-    ) Allocator.Error!void {
-        for (declarations) |*d| {
-            const level: u128 = if (d.important) @as(u8, 7) - @backingInt(origin) else @backingInt(origin);
-            const important_inline: u128 = if (d.important and origin == .inline_style) 1 else 0;
-            const spec: u32 = @bitCast(specificity);
-            const adjusted = if (important_inline == 1) @as(u128, 7) - @backingInt(Origin.author) else level;
-            try c.matched.append(c.arena, .{
-                .declaration = d,
-                .key = adjusted << 65 | important_inline << 64 | @as(u128, spec) << 32 | order,
-            });
-        }
-    }
-
-    fn applyCustom(c: *Cascade, style: *Style) Allocator.Error!void {
-        var own: ?*CustomProperties = null;
-        for (c.matched.items) |m| {
-            if (m.declaration.property != .custom) continue;
-            const set = own orelse blk: {
-                const new = try c.arena.create(CustomProperties);
-                new.* = .{ .parent = style.custom };
-                own = new;
-                break :blk new;
-            };
-            try set.map.put(c.arena, m.declaration.custom_name, m.declaration.value);
-        }
-        if (own) |o| style.custom = o;
+pub const StyleMap = struct {
+    pub fn get(_: StyleMap, node: *const Node) ?Computed {
+        const c: *const Computed = @ptrCast(@alignCast(node.computed orelse return null));
+        return c.*;
     }
 };
+
+pub const Sheets = @import("cascade.zig").Sheets;
+pub const computeStyles = @import("cascade.zig").computeStyles;
 
 const max_substitution = 16 * 1024;
 
-fn substitute(arena: Allocator, text: []const u8, custom: ?*const CustomProperties, depth: usize) Allocator.Error!?[]const u8 {
+pub fn substitute(arena: Allocator, text: []const u8, custom: ?*const CustomProperties, depth: usize) Allocator.Error!?[]const u8 {
     if (depth > 12) return null;
     var out: std.ArrayList(u8) = .empty;
     var pos: usize = 0;
@@ -552,14 +495,26 @@ fn substitute(arena: Allocator, text: []const u8, custom: ?*const CustomProperti
     return out.items;
 }
 
-const Applier = struct {
+pub fn applyFont(arena: Allocator, style: *Style, parent: *const Style, text: []const u8) Allocator.Error!bool {
+    var a: Applier = .{ .arena = arena, .style = style, .parent = parent, .units = .{ .em = parent.font_size, .rem = 16, .viewport = .{ .width = 1000, .height = 800 } }, .font_pass = true };
+    const before = style.font_family;
+    style.font_family = "";
+    try a.font(text);
+    a.font_pass = false;
+    try a.font(text);
+    if (style.font_family.len > 0) return true;
+    style.font_family = before;
+    return false;
+}
+
+pub const Applier = struct {
     arena: Allocator,
     style: *Style,
     parent: *const Style,
     units: values.Units,
     font_pass: bool = false,
 
-    fn apply(a: *Applier, property: Property, value: []const u8) Allocator.Error!void {
+    pub fn apply(a: *Applier, property: Property, value: []const u8) Allocator.Error!void {
         const eql = std.ascii.eqlIgnoreCase;
         switch (property) {
             .custom => {},
@@ -615,6 +570,38 @@ const Applier = struct {
                 }
             },
             .flex => try a.flex(value),
+            .outline => {
+                if (a.font_pass) return;
+                if (values.isWideKeyword(value)) {
+                    for ([_]Property{ .outline_width, .outline_style, .outline_color }) |p| try a.apply(p, value);
+                    return;
+                }
+                var result: Border = .{};
+                var it: parser.ValueIterator = .{ .text = value };
+                while (it.next()) |part| {
+                    if (parseBorderWidth(part, a.units)) |w| result.width = w else if (std.ascii.eqlIgnoreCase(part, "auto")) result.style = .solid else if (parseBorderStyle(part)) |st| result.style = st else if (color_mod.parse(part)) |c| result.color = c;
+                }
+                a.style.outline = result;
+            },
+            .place_items => try a.pair(.align_items, .justify_items, value),
+            .place_self => try a.pair(.align_self, .justify_self, value),
+            .place_content => try a.pair(.align_content, .justify_content, value),
+            .inset_block => try a.pair(.top, .bottom, value),
+            .inset_inline => try a.pair(.left, .right, value),
+            .grid_row => {
+                const slash = std.mem.findScalar(u8, value, '/');
+                try a.apply(.grid_row_start, parser.trim(value[0 .. slash orelse value.len]));
+                try a.apply(.grid_row_end, if (slash) |at| parser.trim(value[at + 1 ..]) else "auto");
+            },
+            .grid_area => {
+                if (a.font_pass) return;
+                if (std.mem.findScalar(u8, value, '/') == null and parseGridLine(value) == null) {
+                    a.style.grid_area = value;
+                    return;
+                }
+                var it = std.mem.splitScalar(u8, value, '/');
+                for ([_]Property{ .grid_row_start, .grid_column_start, .grid_row_end, .grid_column_end }) |p| try a.apply(p, parser.trim(it.next() orelse "auto"));
+            },
             .text_decoration => try a.apply(.text_decoration_line, value),
             else => {
                 if (a.font_pass and property != .font_size) return;
@@ -636,6 +623,7 @@ const Applier = struct {
             (if (property.inherited()) a.parent else &initial)
         else
             return false;
+        if (property == .font_size and !a.font_pass) return true;
         copy(a.style, source, property);
         return true;
     }
@@ -809,7 +797,13 @@ const Applier = struct {
             .text_indent => s.text_indent = values.parseLength(value, a.units) orelse return,
             .white_space => s.white_space = keyword(WhiteSpace, value) orelse return,
             .letter_spacing => s.letter_spacing = if (std.ascii.eqlIgnoreCase(value, "normal")) 0 else plainPx(value, a.units) orelse return,
-            .vertical_align => s.vertical_align = keyword(VerticalAlign, value) orelse .baseline,
+            .vertical_align => {
+                s.raise = null;
+                s.vertical_align = keyword(VerticalAlign, value) orelse blk: {
+                    s.raise = values.parseLength(value, a.units) orelse return;
+                    break :blk .baseline;
+                };
+            },
             .visibility => s.visible = std.ascii.eqlIgnoreCase(value, "visible"),
             .list_style_type => s.list_style = parseListStyle(value) orelse return,
             .box_sizing => s.border_box = std.ascii.eqlIgnoreCase(value, "border-box"),
@@ -881,9 +875,9 @@ const Applier = struct {
                 s.radius[i] = values.parseLength(it.next() orelse return, a.units) orelse return;
             },
             .overflow_x, .overflow_y => {
-                const Keyword = enum { visible, hidden, scroll, auto, clip, overlay };
-                const k = keyword(Keyword, value) orelse return;
-                if (k != .visible) s.clip = true else if (property == .overflow_x) s.clip = false;
+                const k: Overflow = if (std.ascii.eqlIgnoreCase(value, "overlay")) .auto else keyword(Overflow, value) orelse return;
+                s.overflow[if (property == .overflow_x) 0 else 1] = k;
+                s.clip = s.overflow[0] != .visible or s.overflow[1] != .visible;
             },
             .float => {
                 const Keyword = enum { none, left, right, inline_start, inline_end };
@@ -910,6 +904,9 @@ const Applier = struct {
             .justify_content => s.justify_content = parseAlign(value) orelse return,
             .align_items => s.align_items = parseAlign(value) orelse return,
             .align_self => s.align_self = parseAlign(value) orelse return,
+            .line_clamp => s.line_clamp = std.fmt.parseInt(u16, value, 10) catch 0,
+            .justify_items => s.justify_items = parseAlign(value) orelse return,
+            .justify_self => s.justify_self = parseAlign(value) orelse return,
             .align_content => s.align_content = parseAlign(value) orelse return,
             .row_gap, .column_gap => {
                 const v: Length = if (std.ascii.eqlIgnoreCase(value, "normal")) .zero else values.parseLength(value, a.units) orelse return;
@@ -925,12 +922,76 @@ const Applier = struct {
             .fill_rule => s.fill_evenodd = std.ascii.eqlIgnoreCase(value, "evenodd"),
             .stroke_width => s.stroke_width = std.fmt.parseFloat(f32, value) catch plainPx(value, a.units) orelse return,
             .shape_rendering => s.crisp_edges = std.ascii.eqlIgnoreCase(value, "crispedges") or std.ascii.eqlIgnoreCase(value, "optimizespeed"),
+            .opacity => s.opacity = parseOpacity(value) orelse return,
+            .z_index => s.z_index = if (std.ascii.eqlIgnoreCase(value, "auto")) null else std.fmt.parseInt(i32, value, 10) catch return,
+            .transform => s.transform = (try parseTransform(a.arena, value, a.units)) orelse return,
+            .translate => {
+                var it: parser.ValueIterator = .{ .text = value };
+                const x = values.parseLength(it.next() orelse return, a.units) orelse return;
+                const y = if (it.next()) |v| values.parseLength(v, a.units) orelse return else Length.zero;
+                s.transform = try std.mem.concat(a.arena, TransformOp, &.{ &.{.{ .translate = .{ x, y } }}, s.transform });
+            },
+            .transform_origin => {
+                var it: parser.ValueIterator = .{ .text = value };
+                var words: [2][]const u8 = .{ it.next() orelse return, "center" };
+                if (it.next()) |v| words[1] = v;
+                if (std.ascii.eqlIgnoreCase(words[0], "top") or std.ascii.eqlIgnoreCase(words[0], "bottom") or std.ascii.eqlIgnoreCase(words[1], "left") or std.ascii.eqlIgnoreCase(words[1], "right")) {
+                    std.mem.swap([]const u8, &words[0], &words[1]);
+                }
+                s.transform_origin = .{ parsePosition(words[0], a.units) orelse return, parsePosition(words[1], a.units) orelse return };
+            },
+            .text_overflow => s.ellipsis = std.ascii.eqlIgnoreCase(value, "ellipsis"),
+            .cursor => {
+                const at = std.mem.findScalarLast(u8, value, ',');
+                s.cursor = keyword(Cursor, parser.trim(value[if (at) |i| i + 1 else 0..])) orelse .default;
+            },
+            .pointer_events => s.pointer_events = !std.ascii.eqlIgnoreCase(value, "none"),
+            .user_select => s.selectable = !std.ascii.eqlIgnoreCase(value, "none"),
+            .order => s.order = std.fmt.parseInt(i32, value, 10) catch return,
+            .box_shadow => s.shadows = (try parseShadows(a.arena, value, a.units)) orelse return,
+            .outline_width => s.outline.width = parseBorderWidth(value, a.units) orelse return,
+            .outline_style => s.outline.style = if (std.ascii.eqlIgnoreCase(value, "auto")) .solid else parseBorderStyle(value) orelse return,
+            .outline_color => s.outline.color = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) null else color_mod.parse(value) orelse return,
+            .outline_offset => s.outline_offset = plainPx(value, a.units) orelse return,
+            .grid_template_rows => s.grid_rows = if (std.ascii.eqlIgnoreCase(value, "none")) &.{} else (try parseTracks(a.arena, value, a.units)) orelse return,
+            .grid_row_start => s.grid_row[0] = parseGridLine(value) orelse return,
+            .grid_row_end => s.grid_row[1] = parseGridLine(value) orelse return,
+            .grid_template_areas => s.grid_areas = (try parseAreas(a.arena, value)) orelse return,
+            .grid_auto_flow => s.grid_auto_flow = if (std.ascii.startsWithIgnoreCase(value, "column")) .column else .row,
+            .grid_auto_rows => s.grid_auto_rows = parseTrack(value, a.units) orelse return,
+            .border_collapse => s.border_collapse = std.ascii.eqlIgnoreCase(value, "collapse"),
+            .border_spacing => {
+                var it: parser.ValueIterator = .{ .text = value };
+                const x = plainPx(it.next() orelse return, a.units) orelse return;
+                s.border_spacing = .{ x, if (it.next()) |v| plainPx(v, a.units) orelse return else x };
+            },
+            .overflow_wrap => s.break_words = !std.ascii.eqlIgnoreCase(value, "normal"),
+            .word_break => {
+                s.break_all = std.ascii.eqlIgnoreCase(value, "break-all");
+                if (std.ascii.eqlIgnoreCase(value, "break-word")) s.break_words = true;
+            },
+            .aspect_ratio => {
+                const slash = std.mem.findScalar(u8, value, '/') orelse value.len;
+                const w = std.fmt.parseFloat(f32, parser.trim(value[0..slash])) catch return;
+                const h = if (slash < value.len) std.fmt.parseFloat(f32, parser.trim(value[slash + 1 ..])) catch return else 1;
+                s.aspect_ratio = if (w > 0 and h > 0) w / h else null;
+            },
+            .text_anchor => s.text_anchor = keyword(TextAnchor, value) orelse return,
+            .dominant_baseline => s.dominant_baseline = keyword(DominantBaseline, value) orelse return,
+            .stroke_dasharray => {
+                var list: std.ArrayList(f32) = .empty;
+                var it = std.mem.tokenizeAny(u8, value, " ,\t\n");
+                while (it.next()) |v| try list.append(a.arena, std.fmt.parseFloat(f32, v) catch plainPx(v, a.units) orelse break);
+                s.stroke_dasharray = list.items;
+            },
+            .appearance => s.appearance_none = std.ascii.eqlIgnoreCase(value, "none"),
+            .direction => {},
             else => unreachable,
         }
     }
 };
 
-fn copy(dst: *Style, src: *const Style, property: Property) void {
+pub fn copy(dst: *Style, src: *const Style, property: Property) void {
     switch (property) {
         .display => dst.display = src.display,
         .color => dst.color = src.color,
@@ -949,7 +1010,10 @@ fn copy(dst: *Style, src: *const Style, property: Property) void {
         .text_indent => dst.text_indent = src.text_indent,
         .white_space => dst.white_space = src.white_space,
         .letter_spacing => dst.letter_spacing = src.letter_spacing,
-        .vertical_align => dst.vertical_align = src.vertical_align,
+        .vertical_align => {
+            dst.vertical_align = src.vertical_align;
+            dst.raise = src.raise;
+        },
         .visibility => dst.visible = src.visible,
         .list_style_type => dst.list_style = src.list_style,
         .box_sizing => dst.border_box = src.border_box,
@@ -986,7 +1050,11 @@ fn copy(dst: *Style, src: *const Style, property: Property) void {
             const i = @backingInt(property) - @backingInt(Property.top);
             dst.inset[i] = src.inset[i];
         },
-        .overflow_x, .overflow_y => dst.clip = src.clip,
+        .overflow_x, .overflow_y => {
+            const i: usize = if (property == .overflow_x) 0 else 1;
+            dst.overflow[i] = src.overflow[i];
+            dst.clip = dst.overflow[0] != .visible or dst.overflow[1] != .visible;
+        },
         .filter => dst.invert = src.invert,
         .row_gap => dst.gap[0] = src.gap[0],
         .column_gap => dst.gap[1] = src.gap[1],
@@ -995,27 +1063,63 @@ fn copy(dst: *Style, src: *const Style, property: Property) void {
         .grid_column_end => dst.grid_column[1] = src.grid_column[1],
         .fill_rule => dst.fill_evenodd = src.fill_evenodd,
         .shape_rendering => dst.crisp_edges = src.crisp_edges,
-        inline .max_height, .background_image, .background_size, .background_repeat, .background_position, .float, .clear, .position, .object_fit, .content, .flex_direction, .flex_wrap, .flex_grow, .flex_shrink, .flex_basis, .justify_content, .align_items, .align_self, .align_content, .fill, .fill_opacity, .stroke, .stroke_opacity, .stroke_width => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
+        inline .max_height, .background_image, .background_size, .background_repeat, .background_position, .float, .clear, .position, .object_fit, .content, .flex_direction, .flex_wrap, .flex_grow, .flex_shrink, .flex_basis, .justify_content, .align_items, .align_self, .justify_items, .justify_self, .line_clamp, .align_content, .fill, .fill_opacity, .stroke, .stroke_opacity, .stroke_width => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
+        .outline_width => dst.outline.width = src.outline.width,
+        .outline_style => dst.outline.style = src.outline.style,
+        .outline_color => dst.outline.color = src.outline.color,
+        .text_overflow => dst.ellipsis = src.ellipsis,
+        .user_select => dst.selectable = src.selectable,
+        .box_shadow => dst.shadows = src.shadows,
+        .grid_template_rows => dst.grid_rows = src.grid_rows,
+        .grid_row_start => dst.grid_row[0] = src.grid_row[0],
+        .grid_row_end => dst.grid_row[1] = src.grid_row[1],
+        .grid_template_areas => dst.grid_areas = src.grid_areas,
+        .overflow_wrap => dst.break_words = src.break_words,
+        .word_break => dst.break_all = src.break_all,
+        .appearance => dst.appearance_none = src.appearance_none,
+        .translate => dst.transform = src.transform,
+        inline .opacity, .z_index, .transform, .transform_origin, .cursor, .pointer_events, .order, .outline_offset, .grid_auto_flow, .grid_auto_rows, .border_collapse, .border_spacing, .aspect_ratio, .text_anchor, .dominant_baseline, .stroke_dasharray => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
         else => {},
     }
 }
 
-fn blockify(style: *Style, parent: *const Style) void {
+pub fn blockify(style: *Style, parent: *const Style) void {
     const in_flex = switch (parent.display) {
         .flex, .inline_flex, .grid, .inline_grid => true,
         else => false,
     };
     if (in_flex) style.float = .none;
     if (!in_flex and style.float == .none and style.position != .absolute and style.position != .fixed) return;
+    style.was_inline = switch (style.display) {
+        .@"inline", .inline_block, .inline_flex, .inline_grid, .inline_table => true,
+        else => false,
+    };
     style.display = switch (style.display) {
-        .@"inline", .inline_block => .block,
+        .@"inline", .inline_block, .table_row, .table_cell, .table_row_group, .table_header_group, .table_footer_group, .table_caption => .block,
         .inline_flex => .flex,
         .inline_grid => .grid,
+        .inline_table => .table,
         else => |d| d,
     };
 }
 
-fn parseUrl(value: []const u8) ?[]const u8 {
+fn parseUrl(whole: []const u8) ?[]const u8 {
+    var value = whole;
+    if (std.ascii.startsWithIgnoreCase(value, "image-set(") or std.ascii.startsWithIgnoreCase(value, "-webkit-image-set(")) {
+        const open = std.mem.findScalar(u8, value, '(').?;
+        var best: ?[]const u8 = null;
+        var pos = open + 1;
+        while (pos < value.len) {
+            const end = parser.scanTo(value, pos, ",)");
+            var it: parser.ValueIterator = .{ .text = value[pos..end] };
+            const candidate = it.next() orelse break;
+            const density = it.next() orelse "1x";
+            if (best == null or std.mem.eql(u8, density, "1x")) best = candidate;
+            pos = end + 1;
+        }
+        value = best orelse return null;
+        if (value.len > 2 and (value[0] == '"' or value[0] == '\'')) return value[1 .. value.len - 1];
+    }
     if (value.len < 5 or !std.ascii.startsWithIgnoreCase(value, "url(") or value[value.len - 1] != ')') return null;
     const inner = parser.trim(value[4 .. value.len - 1]);
     if (inner.len >= 2 and (inner[0] == '"' or inner[0] == '\'') and inner[inner.len - 1] == inner[0]) return inner[1 .. inner.len - 1];
@@ -1136,11 +1240,18 @@ fn parseTrack(value: []const u8, units: values.Units) ?Track {
     if (std.ascii.startsWithIgnoreCase(value, "minmax(") and value[value.len - 1] == ')') {
         const comma = parser.scanTo(value, "minmax(".len, ",");
         if (comma >= value.len) return null;
-        return parseTrack(parser.trim(value[comma + 1 .. value.len - 1]), units);
+        var track = parseTrack(parser.trim(value[comma + 1 .. value.len - 1]), units) orelse return null;
+        const least = values.parseLength(parser.trim(value["minmax(".len..comma]), units);
+        if (track == .fraction) track.fraction.least = least;
+        if (track == .length) if (least) |v| {
+            const most = track.length;
+            return .{ .bounded = .{ .least = v, .most = most } };
+        };
+        return track;
     }
     const Keyword = enum { auto, min_content, max_content };
     if (keyword(Keyword, value) != null) return .auto;
-    if (std.ascii.endsWithIgnoreCase(value, "fr")) return .{ .fraction = parseFactor(value[0 .. value.len - 2]) orelse return null };
+    if (std.ascii.endsWithIgnoreCase(value, "fr")) return .{ .fraction = .{ .factor = parseFactor(value[0 .. value.len - 2]) orelse return null } };
     return .{ .length = values.parseLength(value, units) orelse return null };
 }
 
@@ -1152,40 +1263,116 @@ fn keyword(comptime T: type, value: []const u8) ?T {
 }
 
 fn parseDisplay(value: []const u8) ?Display {
-    const Keyword = enum {
-        none,
-        block,
-        @"inline",
-        inline_block,
-        list_item,
-        flow_root,
-        contents,
-        flex,
-        inline_flex,
-        grid,
-        inline_grid,
-        table,
-        inline_table,
-        table_row,
-        table_cell,
-        table_row_group,
-        table_header_group,
-        table_footer_group,
-        table_caption,
-        table_column,
-        table_column_group,
+    if (std.ascii.eqlIgnoreCase(value, "-webkit-box")) return .block;
+    return keyword(Display, value);
+}
+
+fn parseTransform(arena: Allocator, value: []const u8, units: values.Units) Allocator.Error!?[]const TransformOp {
+    if (std.ascii.eqlIgnoreCase(value, "none")) return &.{};
+    var out: std.ArrayList(TransformOp) = .empty;
+    var it: parser.ValueIterator = .{ .text = value };
+    while (it.next()) |part| {
+        const open = std.mem.findScalar(u8, part, '(') orelse return null;
+        if (part[part.len - 1] != ')') return null;
+        const Kind = enum { translate, translatex, translatey, translate3d, translatez, scale, scalex, scaley, scale3d, rotate, rotatez, skewx, skewy, skew, matrix };
+        const kind = keyword(Kind, part[0..open]) orelse return null;
+        const inside = part[open + 1 .. part.len - 1];
+        var args: [6][]const u8 = undefined;
+        var n: usize = 0;
+        var pos: usize = 0;
+        while (n < 6 and pos <= inside.len) : (n += 1) {
+            const end = parser.scanTo(inside, pos, ",");
+            args[n] = parser.trim(inside[pos..end]);
+            pos = end + 1;
+        }
+        if (n == 0) return null;
+        switch (kind) {
+            .translate, .translate3d => try out.append(arena, .{ .translate = .{
+                values.parseLength(args[0], units) orelse return null,
+                if (n > 1) values.parseLength(args[1], units) orelse return null else .zero,
+            } }),
+            .translatex => try out.append(arena, .{ .translate = .{ values.parseLength(args[0], units) orelse return null, .zero } }),
+            .translatey => try out.append(arena, .{ .translate = .{ .zero, values.parseLength(args[0], units) orelse return null } }),
+            .translatez => {},
+            .rotate, .rotatez => {
+                const r = parseAngle(args[0]) orelse return null;
+                try out.append(arena, .{ .matrix = .{ @cos(r), @sin(r), -@sin(r), @cos(r), 0, 0 } });
+            },
+            .skewx, .skew => try out.append(arena, .{ .matrix = .{ 1, 0, @tan(parseAngle(args[0]) orelse return null), 1, 0, 0 } }),
+            .skewy => try out.append(arena, .{ .matrix = .{ 1, @tan(parseAngle(args[0]) orelse return null), 0, 1, 0, 0 } }),
+            .scale, .scale3d, .scalex, .scaley, .matrix => {
+                var v: [6]f32 = @splat(0);
+                for (args[0..n], v[0..n]) |text, *x| x.* = std.fmt.parseFloat(f32, text) catch return null;
+                try out.append(arena, .{ .matrix = switch (kind) {
+                    .scale, .scale3d => .{ v[0], 0, 0, if (n > 1) v[1] else v[0], 0, 0 },
+                    .scalex => .{ v[0], 0, 0, 1, 0, 0 },
+                    .scaley => .{ 1, 0, 0, v[0], 0, 0 },
+                    else => v,
+                } });
+            },
+        }
+    }
+    return out.items;
+}
+
+pub fn parseAngle(text: []const u8) ?f32 {
+    const units = [_]struct { []const u8, f32 }{ .{ "deg", std.math.pi / 180.0 }, .{ "grad", std.math.pi / 200.0 }, .{ "turn", 2 * std.math.pi }, .{ "rad", 1 } };
+    for (units) |u| if (std.ascii.endsWithIgnoreCase(text, u[0])) {
+        return (std.fmt.parseFloat(f32, text[0 .. text.len - u[0].len]) catch return null) * u[1];
     };
-    return switch (keyword(Keyword, value) orelse return null) {
-        .none, .table_column, .table_column_group => .none,
-        .@"inline", .contents => .@"inline",
-        .inline_block, .inline_table => .inline_block,
-        .flex => .flex,
-        .inline_flex => .inline_flex,
-        .grid => .grid,
-        .inline_grid => .inline_grid,
-        .list_item => .list_item,
-        else => .block,
-    };
+    const n = std.fmt.parseFloat(f32, text) catch return null;
+    return if (n == 0) 0 else null;
+}
+
+fn parseShadows(arena: Allocator, value: []const u8, units: values.Units) Allocator.Error!?[]const Shadow {
+    if (std.ascii.eqlIgnoreCase(value, "none")) return &.{};
+    var out: std.ArrayList(Shadow) = .empty;
+    var pos: usize = 0;
+    while (pos < value.len) {
+        const end = parser.scanTo(value, pos, ",");
+        var it: parser.ValueIterator = .{ .text = parser.trim(value[pos..end]) };
+        pos = end + 1;
+        var shadow: Shadow = .{ .x = 0, .y = 0, .blur = 0, .spread = 0, .color = null, .inset = false };
+        var numbers: [4]f32 = @splat(0);
+        var n: usize = 0;
+        while (it.next()) |part| {
+            if (std.ascii.eqlIgnoreCase(part, "inset")) {
+                shadow.inset = true;
+            } else if (plainPx(part, units)) |v| {
+                if (n == 4) return null;
+                numbers[n] = v;
+                n += 1;
+            } else if (color_mod.parse(part)) |c| {
+                shadow.color = c;
+            } else if (!std.ascii.eqlIgnoreCase(part, "currentcolor")) return null;
+        }
+        if (n < 2) return null;
+        shadow.x, shadow.y, shadow.blur, shadow.spread = numbers;
+        try out.append(arena, shadow);
+    }
+    return out.items;
+}
+
+fn parseAreas(arena: Allocator, value: []const u8) Allocator.Error!?[]const Area {
+    if (std.ascii.eqlIgnoreCase(value, "none")) return &.{};
+    var out: std.ArrayList(Area) = .empty;
+    var it: parser.ValueIterator = .{ .text = value };
+    var row: u16 = 1;
+    while (it.next()) |line| : (row += 1) {
+        if (line.len < 2 or (line[0] != '"' and line[0] != '\'')) return null;
+        var cells = std.mem.tokenizeAny(u8, line[1 .. line.len - 1], " \t\r\n");
+        var column: u16 = 1;
+        while (cells.next()) |name| : (column += 1) {
+            if (name[0] == '.') continue;
+            for (out.items) |*area| {
+                if (!std.mem.eql(u8, area.name, name)) continue;
+                area.row_end = row + 1;
+                area.column_end = @max(area.column_end, column + 1);
+                break;
+            } else try out.append(arena, .{ .name = name, .row = row, .column = column, .row_end = row + 1, .column_end = column + 1 });
+        }
+    }
+    return out.items;
 }
 
 fn parseListStyle(value: []const u8) ?ListStyle {
@@ -1210,7 +1397,8 @@ fn parseBorderStyle(value: []const u8) ?BorderStyle {
         .dashed => .dashed,
         .dotted => .dotted,
         .double => .double,
-        .solid, .groove, .ridge, .inset, .outset => .solid,
+        .solid, .groove, .ridge => .solid,
+        .inset, .outset => .outset,
     };
 }
 
@@ -1278,7 +1466,7 @@ fn parseFontWeight(value: []const u8, parent: u16) ?u16 {
     return if (n >= 1 and n <= 1000) @intFromFloat(n) else null;
 }
 
-fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error![]const parser.Declaration {
+pub fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error![]const parser.Declaration {
     var out: std.ArrayList(parser.Declaration) = .empty;
     const e = node.element().?;
     for (e.attributes.items) |a| {
@@ -1301,13 +1489,13 @@ fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error![]co
                 else => continue,
             },
             .width => switch (e.tag) {
-                .table, .td, .th, .hr, .img => .width,
+                .table, .td, .th, .hr, .img, .svg => .width,
                 else => continue,
             },
             .size => if (e.tag == .font) .font_size else continue,
             .face => if (e.tag == .font) .font_family else continue,
             .nowrap => .white_space,
-            .height => if (e.tag == .img) .height else continue,
+            .height => if (e.tag == .img or e.tag == .svg) .height else continue,
             .hspace => continue,
         };
         const raw = parser.trim(a.value);
@@ -1341,7 +1529,7 @@ fn legacyFontSize(value: []const u8) ?[]const u8 {
 
 const TestPage = struct {
     arena: std.heap.ArenaAllocator,
-    doc: dom.Document,
+    doc: *dom.Document,
     styles: StyleMap,
 
     fn init(html: []const u8, css: []const u8) !*TestPage {
@@ -1351,7 +1539,7 @@ const TestPage = struct {
         page.doc = try @import("../html/TreeBuilder.zig").parse(arena, html);
         const ua = try parser.parseStylesheet(arena, "div,p{display:block} a:link{color:blue;text-decoration:underline}");
         const author = try parser.parseStylesheet(arena, css);
-        page.styles = try computeStyles(arena, &page.doc, .{ .user_agent = &ua, .author = &.{author} }, .{ .width = 800, .height = 600 });
+        page.styles = try computeStyles(arena, page.doc, .{ .user_agent = &ua, .author = &.{author} }, .{ .width = 800, .height = 600 });
         return page;
     }
 

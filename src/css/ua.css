@@ -1,11 +1,25 @@
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style,
-template, title, source, track, audio, video, canvas, iframe, object, embed, dialog:not([open]),
+template, title, source, track, audio, object, embed, dialog:not([open]),
 input[type=hidden i], [hidden] { display: none }
 
 address, article, aside, blockquote, body, center, dd, details, dialog, dir, div, dl, dt, fieldset,
 figcaption, figure, footer, form, frameset, h1, h2, h3, h4, h5, h6, header, hgroup, hr, html, legend,
-listing, main, menu, nav, ol, optgroup, option, p, plaintext, pre, search, section, summary, ul, xmp,
-caption, table, tbody, td, tfoot, th, thead, tr { display: block }
+listing, main, menu, nav, ol, optgroup, option, p, plaintext, pre, search, section, summary, ul, xmp { display: block }
+
+slot { display: contents }
+table { display: table; border-spacing: 2px; border-collapse: separate; box-sizing: border-box }
+caption { display: table-caption }
+colgroup { display: table-column-group }
+col { display: table-column }
+thead { display: table-header-group; vertical-align: middle }
+tbody { display: table-row-group; vertical-align: middle }
+tfoot { display: table-footer-group; vertical-align: middle }
+tr { display: table-row; vertical-align: inherit }
+td, th { display: table-cell; vertical-align: inherit }
+iframe { border: 2px solid #9a9a9a }
+progress, meter { display: inline-block; vertical-align: -0.2em; box-sizing: border-box }
+svg:not(:root), svg svg { overflow: hidden }
+:focus-visible { outline: 1px solid #101010 }
 
 body { margin: 8px }
 p, dl, menu, dir, ol, ul { margin: 1em 0 }
@@ -53,18 +67,27 @@ table { font-size: inherit; text-indent: 0 }
 td, th { padding: 1px }
 fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0 }
 legend { padding: 0 2px }
-summary { display: list-item; list-style-type: disc }
+summary { display: block }
+details > summary:first-child::before { content: "\25B6"; display: inline-block; width: 17px; font-size: 11px }
+details[open] > summary:first-child::before { content: "\25BC" }
+table[border]:not([border="0"]), table[border]:not([border="0"]) > * > tr > :is(td, th) { border: 1px solid #808080 }
 details:not([open]) > :not(summary) { display: none }
 
 input, select, button, textarea {
   display: inline-block; font: 13.333px sans-serif; color: black; background: white;
-  border: 1px solid #767676; padding: 1px 4px; white-space: pre; text-align: left;
-  text-indent: 0; text-transform: none; letter-spacing: 0; box-sizing: border-box;
+  border: 2px inset #767676; padding: 1px 2px; text-align: left;
+  text-indent: 0; text-transform: none; letter-spacing: 0; box-sizing: border-box; line-height: normal;
 }
-input { width: 170px }
-textarea { width: 300px; min-height: 40px; white-space: pre-wrap; font-family: monospace }
+input, select { white-space: pre }
+select { padding: 1px 0 1px 4px; border: 1px solid #767676; border-radius: 3px }
+noscript { display: none }
+input[type=range i] { width: 129px; height: 16px; margin: 2px; border: none; padding: 0; background: transparent }
+input[type=color i] { width: 50px; height: 27px }
+textarea { border: 1px solid #767676; padding: 2px; white-space: pre-wrap; font-family: monospace }
 button, input:is([type=submit i], [type=button i], [type=reset i]) {
-  width: auto; padding: 1px 6px; background: #efefef; text-align: center;
+  width: auto; padding: 1px 6px; background: #efefef; text-align: center; border: 2px outset #767676;
 }
 input:is([type=checkbox i], [type=radio i]) { width: auto; border: none; padding: 0; background: transparent }
-input[type=image i], input[type=file i] { width: auto }
+input[type=checkbox i] { margin: 3px 3px 3px 4px }
+input[type=radio i] { margin: 3px 3px 0 5px }
+

@@ -1,0 +1,140 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const js = @import("../js/js.zig");
+const dom = @import("../dom.zig");
+const Page = @import("../Page.zig");
+const Engine = @import("Engine.zig");
+const events = @import("events.zig");
+pub const Vm = js.Vm;
+pub const Value = js.Value;
+pub const Object = js.Object;
+pub const Call = Vm.Call;
+pub const Error = Vm.Error;
+pub const Node = dom.Node;
+const HostClass = js.object.HostClass;
+const Heap = js.Heap;
+
+pub const node_class: HostClass = .{ .name = "Node", .trace = traceNode };
+pub const window_class: HostClass = .{ .name = "Window", .trace = traceWindow, .finalize = finalizeWindow };
+pub const target_class: HostClass = .{ .name = "EventTarget", .trace = traceTarget, .finalize = finalizeTarget };
+
+fn traceNode(o: *Object, h: *Heap) void {
+    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const page: *Page = @ptrCast(@alignCast(node.document.page orelse return));
+    if (page.window) |w| h.markCell(w);
+}
+
+fn traceWindow(o: *Object, h: *Heap) void {
+    const page: *Page = @ptrCast(@alignCast(o.data.host.ptr orelse return));
+    page.trace(h);
+}
+
+fn finalizeWindow(o: *Object, _: Allocator) void {
+    const page: *Page = @ptrCast(@alignCast(o.data.host.ptr orelse return));
+    page.collected();
+}
+
+fn traceTarget(o: *Object, h: *Heap) void {
+    const list: *events.Listeners = @ptrCast(@alignCast(o.data.host.ptr orelse return));
+    list.trace(h);
+}
+
+fn finalizeTarget(o: *Object, gpa: Allocator) void {
+    const list: *events.Listeners = @ptrCast(@alignCast(o.data.host.ptr orelse return));
+    list.items.deinit(gpa);
+    gpa.destroy(list);
+}
+
+pub fn pageOf(vm: *Vm) *Page {
+    return @ptrCast(@alignCast(vm.realm.host.?));
+}
+
+pub fn engineOf(vm: *Vm) *Engine {
+    return @ptrCast(@alignCast(vm.host.context.?));
+}
+
+pub fn scratch(vm: *Vm) Allocator {
+    return engineOf(vm).scratch.allocator();
+}
+
+pub fn hostPointer(v: Value, class: *const HostClass) ?*anyopaque {
+    if (!v.isObject()) return null;
+    const o = v.asObject();
+    if (o.class != .platform and o.class != .host) return null;
+    if (o.data.host.class != class) return null;
+    return o.data.host.ptr;
+}
+
+pub fn nodeFrom(v: Value) ?*Node {
+    return @ptrCast(@alignCast(hostPointer(v, &node_class) orelse return null));
+}
+
+pub fn thisNode(vm: *Vm, c: *const Call) Error!*Node {
+    return nodeFrom(c.this) orelse vm.throwType("Illegal invocation", .{});
+}
+
+pub fn thisElement(vm: *Vm, c: *const Call) Error!*Node {
+    const n = try thisNode(vm, c);
+    return if (n.data == .element) n else vm.throwType("Illegal invocation", .{});
+}
+
+pub fn argNode(vm: *Vm, c: *const Call, i: usize) Error!*Node {
+    return nodeFrom(c.arg(i)) orelse vm.throwType("parameter {d} is not of type 'Node'.", .{i + 1});
+}
+
+pub fn pageOfNode(node: *const Node) *Page {
+    return @ptrCast(@alignCast(node.document.page.?));
+}
+
+pub fn wrap(node: *Node) Error!Value {
+    if (node.wrapper) |w| return .object(@ptrCast(@alignCast(w)));
+    return pageOfNode(node).wrapNode(node);
+}
+
+pub fn wrapOptional(node: ?*Node) Error!Value {
+    return wrap(node orelse return .null);
+}
+
+pub fn string(vm: *Vm, v: Value) Error![]const u8 {
+    const s = try vm.toString(v);
+    return s.toUtf8(&vm.heap, scratch(vm));
+}
+
+pub fn argString(vm: *Vm, c: *const Call, i: usize) Error![]const u8 {
+    if (i >= c.args.len) return vm.throwType("{d} argument required, but only {d} present.", .{ i + 1, c.args.len });
+    return string(vm, c.args[i]);
+}
+
+pub fn text(vm: *Vm, s: []const u8) Error!Value {
+    return vm.newString(s);
+}
+
+pub fn atom(vm: *Vm, s: []const u8) Error!Value {
+    return .string(try vm.intern(s));
+}
+
+pub fn optionalText(vm: *Vm, s: ?[]const u8) Error!Value {
+    return text(vm, s orelse return .null);
+}
+
+pub fn throwDom(vm: *Vm, name: []const u8, comptime format: []const u8, args: anytype) Error {
+    const page = pageOf(vm);
+    const message = try std.fmt.allocPrint(scratch(vm), format, args);
+    const constructor = try vm.getNamed(.object(page.realm.global), "DOMException");
+    if (!constructor.isObject()) return vm.throwType("{s}", .{message});
+    return vm.throw(try vm.construct(constructor, &.{ try text(vm, message), try text(vm, name) }, constructor));
+}
+
+pub fn member(vm: *Vm, options: Value, name: []const u8) Error!Value {
+    if (!options.isObject()) return .undefined;
+    return vm.get(options, .string(try vm.intern(name)));
+}
+
+pub fn flag(vm: *Vm, options: Value, name: []const u8) Error!bool {
+    return (try member(vm, options, name)).truthy();
+}
+
+pub fn float(vm: *Vm, v: Value) Error!f32 {
+    const d = try vm.toNumber(v);
+    return if (std.math.isFinite(d)) @floatCast(std.math.clamp(d, -1e9, 1e9)) else 0;
+}

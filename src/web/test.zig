@@ -1,0 +1,329 @@
+const std = @import("std");
+const Canvas = @import("../Canvas.zig");
+const Library = @import("../font/Library.zig");
+const Page = @import("../Page.zig");
+const Painter = @import("../paint.zig").Painter;
+const keys = @import("../keys.zig");
+const Engine = @import("Engine.zig");
+const Input = @import("input.zig");
+
+const gpa = std.testing.allocator;
+const io = std.testing.io;
+
+const Harness = struct {
+    environ: std.process.Environ.Map,
+    client: std.http.Client,
+    lib: *Library,
+    engine: *Engine,
+    input: Input,
+
+    fn init() !*Harness {
+        const h = try gpa.create(Harness);
+        errdefer gpa.destroy(h);
+        h.environ = .init(gpa);
+        errdefer h.environ.deinit();
+        h.client = .{ .allocator = gpa, .io = io };
+        h.lib = Library.init(gpa, io, &h.environ) catch return error.SkipZigTest;
+        errdefer h.lib.deinit();
+        h.engine = try .create(gpa, io, &h.client, h.lib, null);
+        h.input = .{ .engine = h.engine };
+        return h;
+    }
+
+    fn deinit(h: *Harness) void {
+        h.input.deinit();
+        h.engine.destroy();
+        h.lib.deinit();
+        h.client.deinit();
+        h.environ.deinit();
+        gpa.destroy(h);
+    }
+
+    fn open(h: *Harness, html: []const u8, width: f32, height: f32) !*Page {
+        var url: std.ArrayList(u8) = .empty;
+        defer url.deinit(gpa);
+        try url.appendSlice(gpa, "data:text/html;charset=utf-8,");
+        for (html) |c| if (std.ascii.isAlphanumeric(c)) try url.append(gpa, c) else try url.print(gpa, "%{X:0>2}", .{c});
+        const page = try h.engine.open(url.items, .{ .width = width, .height = height });
+        for (0..1000) |_| {
+            try h.settle();
+            if (page.loader.phase == .complete) return page;
+        }
+        return error.NeverLoaded;
+    }
+
+    fn settle(h: *Harness) !void {
+        for (0..4) |_| {
+            try h.engine.turn();
+            const wait = h.engine.timeout() orelse return;
+            if (wait > 0) try io.sleep(.fromMilliseconds(@ceil(@min(wait, 20))), .awake);
+        }
+    }
+
+    fn eval(h: *Harness, code: []const u8) ![]const u8 {
+        h.engine.vm.enterNative();
+        h.engine.enter(h.engine.top.?);
+        const v = try h.engine.vm.evaluate(code, "test");
+        return h.engine.describe(v, 0);
+    }
+
+    fn expect(h: *Harness, code: []const u8, wanted: []const u8) !void {
+        errdefer std.debug.print("in {s}\n", .{code});
+        try std.testing.expectEqualStrings(wanted, try h.eval(code));
+    }
+
+    fn at(h: *Harness, id: []const u8) !void {
+        var buf: [200]u8 = undefined;
+        const text = try h.eval(try std.fmt.bufPrint(&buf, "log.length=0;mid('{s}')", .{id}));
+        const x, const y = std.mem.cutScalar(u8, text, ',').?;
+        try h.input.move(try std.fmt.parseFloat(f32, x), try std.fmt.parseFloat(f32, y));
+    }
+
+    fn click(h: *Harness, id: []const u8) !void {
+        try h.at(id);
+        try h.input.press(.left);
+        try h.input.release(.left);
+        h.input.last_click.at = -1000;
+        try h.settle();
+    }
+
+    fn key(h: *Harness, code: u32) !void {
+        _ = try h.input.key(code, true, false);
+        _ = try h.input.key(code, false, false);
+    }
+
+    fn typed(h: *Harness, text: []const u8) !void {
+        for (text) |c| for (2..60) |code| if (keys.character(@intCast(code), false) == c) try h.key(@intCast(code));
+    }
+};
+
+const rects =
+    \\<script>const rect=id=>{const r=document.getElementById(id).getBoundingClientRect();return [r.x,r.y,r.width,r.height].join()}</script>
+    \\<style>body{margin:0;font:16px/20px sans-serif}pre{font:inherit;margin:0}</style>
+;
+
+test "margins collapse between siblings, through parents and through empty boxes" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html>" ++ rects ++
+        \\<div id=a style="margin:10px 0"><div id=b style="margin:30px 0 5px;height:10px"></div></div>
+        \\<div id=e style="margin:25px 0"></div>
+        \\<div id=c style="margin-top:-5px;height:10px"></div>
+        \\<div id=d style="margin-top:10px;border-top:1px solid;padding-bottom:1px"><div id=f style="margin:7px;height:3px"></div></div>
+    , 400, 300);
+    try h.expect("rect('a')", "0,30,400,10");
+    try h.expect("rect('b')", "0,30,400,10");
+    try h.expect("rect('c')", "0,60,400,10");
+    try h.expect("rect('d')", "0,80,400,19");
+    try h.expect("rect('f')", "7,88,386,3");
+}
+
+test "widths, box sizing and auto margins" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html>" ++ rects ++
+        \\<div id=a style="width:50%;padding:5px;margin:0 auto;height:1px"></div>
+        \\<div id=b style="width:100px;box-sizing:border-box;padding:10px;border:1px solid;margin-left:auto;height:40px"></div>
+        \\<div id=c style="max-width:150px;margin:0 auto;height:1px"><div id=d style="width:10px;min-width:20%;height:1px"></div></div>
+    , 400, 300);
+    try h.expect("rect('a')", "95,0,210,11");
+    try h.expect("rect('b')", "300,11,100,40");
+    try h.expect("rect('c')", "125,51,150,1");
+    try h.expect("rect('d')", "125,51,30,1");
+}
+
+test "inline content wraps, collapses space and mixes with blocks" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html>" ++ rects ++
+        \\<div id=a>one<div id=b>two</div> three <span id=s> four</span></div>
+        \\<div id=w style="width:1px">aa bb<b>cc</b> dd-ee</div>
+        \\<pre id=p>x
+        \\  y</pre>
+        \\<div id=n>
+        \\</div><div id=r>a<br><br>b<br></div>
+    , 400, 300);
+    try h.expect("rect('b')", "0,20,400,20");
+    try h.expect("['a','w','p','n','r'].map(id=>document.getElementById(id).offsetHeight).join()", "60,80,40,0,60");
+    try h.expect("document.getElementById('a').innerText", "one\ntwo\nthree four");
+}
+
+test "flex boxes grow, shrink, center and honor min-height" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html>" ++ rects ++
+        \\<div style="display:flex;min-height:50px;align-items:center"><div id=a style="flex:1;height:10px"></div><div id=b style="flex:3;height:20px"></div></div>
+        \\<div style="display:flex;flex-direction:column;min-height:100px"><div id=c style="flex:1"></div><div id=d style="height:20px"></div></div>
+        \\<div style="display:grid;grid-template-columns:100px 1fr 2fr"><p id=e></p><p id=f></p><p id=g></p></div>
+    , 400, 300);
+    try h.expect("rect('a')", "0,20,100,10");
+    try h.expect("rect('b')", "100,15,300,20");
+    try h.expect("rect('c')", "0,50,400,80");
+    try h.expect("rect('d')", "0,130,400,20");
+    try h.expect("rect('f').split(',')[2]", "100");
+    try h.expect("rect('g').split(',')[2]", "200");
+}
+
+test "styles and layout follow changes to the document" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html>" ++ rects ++
+        \\<style>.on .x{height:30px}.x{height:10px}.x::before{content:"a"}#t:empty{height:7px}</style>
+        \\<section id=s><div class=x id=x></div></section><div id=t></div><div id=u>u</div>
+    , 400, 300);
+    try h.expect("rect('u')", "0,17,400,20");
+    try h.expect("s.className='on';rect('u')", "0,37,400,20");
+    try h.expect("t.textContent='now';rect('u')", "0,50,400,20");
+    try h.expect("s.remove();rect('u')", "0,20,400,20");
+    try h.expect("document.getElementById('s')+','+typeof x", "null,undefined");
+    try h.expect("const y=t;y.id='x';x===y", "true");
+}
+
+test "a script reused by another page sees that page's globals" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<script>let mine=1</script>", 100, 100);
+    const code = try h.engine.vm.compileScript("var seen=(function(){return document})();seen===window.document", .{});
+    _ = try h.engine.vm.root(.cell(code));
+    try std.testing.expect(try h.engine.vm.runCode(code, h.engine.vm.realm.this) == .true);
+    _ = try h.open("<p>two", 100, 100);
+    h.engine.vm.enterNative();
+    h.engine.enter(h.engine.top.?);
+    try std.testing.expect(try h.engine.vm.runCode(code, h.engine.vm.realm.this) == .true);
+}
+
+test "mouse and keyboard reach the page" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const page = try h.open(
+        \\<!doctype html><style>body{margin:0;font:16px sans-serif}#h:hover{color:red}</style>
+        \\<form id=f><input id=a value="hello world"><input id=b type=checkbox><select id=s><option>one<option>two<option>three</select><button id=go>Go</button></form>
+        \\<p id=h>Some text to select here</p><div id=e contenteditable>edit me</div><textarea id=t rows=3></textarea>
+        \\<div id=sc style="height:50px;overflow:auto"><div style="height:500px">tall</div></div><input id=r type=range>
+        \\<iframe id=fr srcdoc="<body style='margin:0'><button id=x onclick='this.textContent=&quot;hit&quot;'>in frame</button>" style="border:2px solid;width:200px;height:60px"></iframe>
+        \\<div style="height:3000px"></div>
+        \\<script>window.log=[];for(const t of ['mousedown','mouseup','click','input','change','submit','keydown','keypress','keyup','focusin'])
+        \\document.addEventListener(t,e=>{log.push(t+':'+(e.target.id||e.target.nodeName)+(e.key?'='+e.key:''));if(t=='submit')e.preventDefault()});
+        \\window.mid=q=>{const r=document.getElementById(q).getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2].join()}</script>
+    , 800, 600);
+    const in = &h.input;
+    try h.click("a");
+    try h.expect("log.join(' ')", "mousedown:a focusin:a mouseup:a click:a");
+    try h.key(keys.end);
+    try h.typed("x1");
+    try h.expect("a.value", "hello worldx1");
+    try h.expect("log.slice(-4).join(' ')", "keydown:a=1 keypress:a=1 input:a keyup:a=1");
+    in.modifiers.shift = true;
+    try h.key(keys.left);
+    try h.key(keys.left);
+    in.modifiers.shift = false;
+    try h.expect("a.selectionStart+','+a.selectionEnd", "11,13");
+    try h.key(keys.backspace);
+    try h.expect("a.value", "hello world");
+    in.modifiers.ctrl = true;
+    try h.typed("ac");
+    in.modifiers.ctrl = false;
+    _ = try h.eval("log.length=0");
+    try h.key(keys.enter);
+    try h.expect("log.join(' ')", "keydown:a=Enter keypress:a=Enter click:go submit:f keyup:a=Enter");
+    try h.key(keys.tab);
+    try h.expect("document.activeElement.id", "b");
+    try h.key(keys.space);
+    try h.expect("b.checked", "true");
+    try h.click("b");
+    try h.expect("b.checked+' '+log.join(' ')", "false mousedown:b mouseup:b click:b input:b change:b");
+    try h.click("s");
+    const list = try Input.options(h.engine.scratch.allocator(), in.menu.?);
+    try in.choose(list[2]);
+    try h.expect("s.value+' '+log.slice(-2).join(' ')", "three input:s change:s");
+    try h.key(keys.up);
+    try h.expect("s.value", "two");
+    try h.click("t");
+    in.modifiers.ctrl = true;
+    try h.typed("v");
+    in.modifiers.ctrl = false;
+    try h.key(keys.enter);
+    try h.typed("ab");
+    try h.key(keys.up);
+    try h.typed("z");
+    try h.expect("JSON.stringify(t.value)", "\"hezllo world\\nab\"");
+    try h.click("e");
+    try h.key(keys.end);
+    try h.typed("q");
+    try h.key(keys.home);
+    try h.key(keys.delete);
+    try h.expect("e.textContent", "dit meq");
+    try h.at("h");
+    try h.expect("getComputedStyle(h).color", "rgb(255, 0, 0)");
+    const p = in.position.?;
+    try in.move(0, p[1]);
+    try in.press(.left);
+    try in.move(500, p[1]);
+    try in.release(.left);
+    try h.expect("getSelection().toString()", "Some text to select here");
+    try h.at("sc");
+    try in.wheel(0, 60);
+    try h.expect("sc.scrollTop+' '+scrollY", "60 0");
+    try h.at("r");
+    try in.press(.left);
+    try in.move(in.position.?[0] + 500, in.position.?[1]);
+    try in.release(.left);
+    try h.expect("r.value", "100");
+    _ = try h.eval("const middle=mid;mid=q=>{const k=fr.getBoundingClientRect();return [k.x+12,k.y+12].join()}");
+    try h.click("fr");
+    try h.expect("fr.contentDocument.getElementById('x').textContent+' '+document.activeElement.id", "hit fr");
+    _ = try h.eval("mid=middle");
+    try h.at("h");
+    try in.wheel(0, 100);
+    try std.testing.expectEqual(100, page.scroll[1]);
+}
+
+test "random documents survive scripts, layout and painting" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var pixels: [100 * 80]u32 = undefined;
+
+    const tags = [_][]const u8{ "div", "p", "span", "b", "ul", "li", "table", "td", "pre", "a", "input", "img alt=x", "br", "hr", "select", "h1", "textarea", "button", "/div", "/p", "/span", "/b", "/ul", "/li", "/table", "/pre" };
+    const texts = [_][]const u8{ "word ", "a-b", "\u{4e2d}\u{6587}", "\xff\xc3", "\n", "  ", "&nbsp;", "\u{200b}", "\t" };
+    const properties = [_][]const u8{ "margin", "padding", "border", "width", "height", "min-width", "max-width", "min-height", "display", "font-size", "line-height", "font", "text-indent", "text-align", "white-space", "letter-spacing", "vertical-align", "background", "box-sizing", "list-style", "color", "float", "clear", "flex", "gap", "flex-wrap", "grid-template-columns", "position", "border-radius", "overflow", "max-height", "top", "right", "flex-direction", "align-items", "box-shadow", "transform", "opacity" };
+    const values = [_][]const u8{
+        "0",            "-1e30px",          "1e30px",       "-50%",           "1000%",       "3px",           "auto",     "calc(100% - 5px)", "calc(1px / 0)", "inherit",  "initial", "1px solid red",
+        "9e9px dotted", "3px dashed #1234", "inline-block", "block",          "inline",      "list-item",     "pre",      "nowrap",           "pre-wrap",      "0.0001px", "super",   "1e9",
+        "right",        "center",           "border-box",   "10px/2 mono",    "lower-roman", "var(--x, 4px)", "-2em",     "thick double",     "flex",          "grid",     "left",    "table",
+        "both",         "wrap",             "1fr 2fr",      "repeat(3, 1fr)", "hidden",      "50%",           "relative", "inline-flex",      "absolute",      "column",   "fixed",   "0 1px 5px red",
+        "rotate(9deg)", "0.5",
+    };
+    var prng: std.Random.DefaultPrng = .init(42);
+    const r = prng.random();
+    for (0..150) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        var html: std.ArrayList(u8) = .empty;
+        for (0..r.uintLessThan(usize, 40)) |_| {
+            const tag = tags[r.uintLessThan(usize, tags.len)];
+            try html.print(arena, "<{s}", .{tag});
+            if (tag[0] != '/') {
+                try html.appendSlice(arena, " style='");
+                for (0..r.uintLessThan(usize, 4)) |_| try html.print(arena, "{s}:{s};", .{ properties[r.uintLessThan(usize, properties.len)], values[r.uintLessThan(usize, values.len)] });
+                try html.append(arena, '\'');
+            }
+            try html.print(arena, ">{s}", .{texts[r.uintLessThan(usize, texts.len)]});
+        }
+        errdefer std.debug.print("input: {s}\n", .{html.items});
+        const width: f32 = @floatFromInt(r.uintLessThan(u32, 300) + 1);
+        const page = try h.open(html.items, width, 80);
+        for (0..4) |_| {
+            var code: std.ArrayList(u8) = .empty;
+            try code.print(arena, "(all=>{{const x=all[{d}%all.length],y=all[{d}%all.length];x.style.setProperty('{s}','{s}');try{{y.append(x)}}catch{{}}document.body.offsetHeight}})(document.body.querySelectorAll('*'))", .{ r.int(u8), r.int(u8), properties[r.uintLessThan(usize, properties.len)], values[r.uintLessThan(usize, values.len)] });
+            _ = h.eval(code.items) catch |err| if (err != error.JsException) return err;
+            try page.ensureLayout();
+            try std.testing.expect(!std.math.isNan(page.tree.height));
+            _ = try page.hitTest(r.float(f32) * width, r.float(f32) * 80);
+            var canvas: Canvas = .init(&pixels, 100, 80);
+            var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 0.5 + r.float(f32) * 2, .y = -r.float(f32) * 100 };
+            try painter.document(page.tree);
+        }
+    }
+}

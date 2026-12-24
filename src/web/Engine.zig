@@ -1,0 +1,761 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Library = @import("../font/Library.zig");
+const css_parser = @import("../css/parser.zig");
+const css = @import("../css/style.zig");
+const selector = @import("../css/selector.zig");
+const Image = @import("../Image.zig");
+const net = @import("../net.zig");
+const Page = @import("../Page.zig");
+const js = @import("../js/js.zig");
+const Heap = js.Heap;
+const Object = js.Object;
+const Value = js.Value;
+const Vm = js.Vm;
+const Error = Vm.Error;
+const Code = js.bytecode.Code;
+const events = @import("events.zig");
+const tree = @import("tree.zig");
+const url_parser = @import("url.zig");
+
+const Engine = @This();
+
+gpa: Allocator,
+io: Io,
+client: *std.http.Client,
+lib: *Library,
+vm: *Vm,
+wake: ?std.posix.fd_t,
+scratch: std.heap.ArenaAllocator,
+permanent: std.heap.ArenaAllocator,
+selectors: std.StringHashMapUnmanaged([]const selector.Selector) = .empty,
+property_names: std.AutoHashMapUnmanaged(Value, ?[]const u8) = .empty,
+private: [8]*js.Symbol,
+names: struct { click: *js.String },
+pages: std.ArrayList(*Page) = .empty,
+dead: std.ArrayList(*Page) = .empty,
+top: ?*Page = null,
+reactions: std.ArrayList(tree.Reaction) = .empty,
+tree_depth: u32 = 0,
+observers_scheduled: bool = false,
+timers: std.ArrayList(Timer) = .empty,
+next_timer: i32 = 1,
+nesting: u32 = 0,
+tasks: std.ArrayList(Task) = .empty,
+loads: std.ArrayList(*Resource) = .empty,
+resources: std.StringHashMapUnmanaged(*Resource) = .empty,
+requests: std.ArrayList(*ScriptRequest) = .empty,
+blobs: std.StringHashMapUnmanaged(Blob) = .empty,
+next_blob: u32 = 1,
+storages: std.StringHashMapUnmanaged(Value) = .empty,
+rejections: std.ArrayList(Value) = .empty,
+user_agent: css_parser.Stylesheet,
+quirky_user_agent: css_parser.Stylesheet,
+prelude: ?*Code = null,
+pixel_ratio: f32 = 1,
+next_frame: f64 = 0,
+reporting: bool = false,
+navigation: ?Navigation = null,
+address_changed: bool = false,
+quiet: bool = false,
+graph_mark: u32 = 0,
+last_error: f64 = 0,
+quit: bool = false,
+full_layout: bool = false,
+
+pub const Navigation = union(enum) { url: []const u8, replace: []const u8, reload, traverse: i32 };
+
+const Blob = struct { bytes: []const u8, content_type: []const u8 };
+
+const Timer = struct {
+    id: i32,
+    page: *Page,
+    callback: Value,
+    args: Value,
+    at: f64,
+    delay: f64,
+    repeat: bool,
+    nesting: u32,
+};
+
+const Task = struct {
+    page: ?*Page,
+    work: union(enum) {
+        callback: struct { function: Value, argument: Value },
+        notify: struct { waiter: Waiter, resource: *Resource },
+        run: *const fn (*Page) Error!void,
+    },
+};
+
+pub const Waiter = struct {
+    page: *Page,
+    context: *anyopaque,
+    notify: *const fn (*anyopaque, *Resource) Error!void,
+};
+
+pub const Resource = struct {
+    engine: *Engine,
+    arena: std.heap.ArenaAllocator,
+    request: net.Request,
+    refs: u32 = 0,
+    cached: bool,
+    done: std.atomic.Value(bool) = .init(false),
+    finished: bool = false,
+    future: ?Io.Future(void) = null,
+    response: ?net.Response = null,
+    failure: ?anyerror = null,
+    waiters: std.ArrayList(Waiter) = .empty,
+    sheet: ?*css_parser.Stylesheet = null,
+    image: ?*const Image = null,
+    image_decoded: bool = false,
+    code: ?*Code = null,
+
+    pub fn ok(r: *const Resource) bool {
+        const response = r.response orelse return false;
+        return response.status < 400;
+    }
+
+    pub fn body(r: *const Resource) []const u8 {
+        return if (r.ok()) r.response.?.body else "";
+    }
+
+    pub fn url(r: *const Resource) []const u8 {
+        return if (r.response) |x| x.url else r.request.url;
+    }
+
+    pub fn decodedImage(r: *Resource) Allocator.Error!?*const Image {
+        if (r.image_decoded) return r.image;
+        r.image_decoded = true;
+        const a = r.arena.allocator();
+        const image = (try Image.decode(a, r.body())) orelse return null;
+        const kept = try a.create(Image);
+        kept.* = image;
+        r.image = kept;
+        return kept;
+    }
+
+    fn load(r: *Resource) void {
+        r.response = net.send(r.arena.allocator(), r.engine.client, r.request) catch |err| blk: {
+            r.failure = err;
+            break :blk null;
+        };
+    }
+
+    fn loadInBackground(r: *Resource) void {
+        r.load();
+        r.done.store(true, .release);
+        if (r.engine.wake) |fd| _ = std.os.linux.write(fd, std.mem.asBytes(&@as(u64, 1)), 8);
+    }
+
+    pub fn release(r: *Resource) void {
+        r.refs -= 1;
+        if (r.refs == 0) r.destroy();
+    }
+
+    fn destroy(r: *Resource) void {
+        const gpa = r.engine.gpa;
+        r.waiters.deinit(gpa);
+        r.arena.deinit();
+        gpa.destroy(r);
+    }
+};
+
+const ScriptRequest = struct {
+    engine: *Engine,
+    page: *Page,
+    callback: Value,
+    is_cross_origin: bool,
+    origin: []const u8,
+
+    fn destroy(s: *ScriptRequest) void {
+        const e = s.engine;
+        for (e.requests.items, 0..) |x, i| if (x == s) {
+            _ = e.requests.swapRemove(i);
+            break;
+        };
+        e.gpa.free(s.origin);
+        e.gpa.destroy(s);
+    }
+};
+
+const ua_css = @embedFile("../css/ua.css");
+const quirks_css = "table { text-align: left; font-weight: normal; font-style: normal; white-space: normal; line-height: normal }";
+
+pub fn create(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, wake: ?std.posix.fd_t) !*Engine {
+    const e = try gpa.create(Engine);
+    const vm = try Vm.create(gpa);
+    e.* = .{
+        .gpa = gpa,
+        .io = io,
+        .client = client,
+        .lib = lib,
+        .vm = vm,
+        .wake = wake,
+        .scratch = .init(gpa),
+        .permanent = .init(gpa),
+        .private = undefined,
+        .names = undefined,
+        .user_agent = undefined,
+        .quirky_user_agent = undefined,
+    };
+    const a = e.permanent.allocator();
+    e.user_agent = try css_parser.parseStylesheet(a, ua_css);
+    e.quirky_user_agent = try css_parser.parseStylesheet(a, ua_css ++ quirks_css);
+    vm.enterNative();
+    for (&e.private) |*s| {
+        const symbol = try vm.heap.create(js.Symbol);
+        symbol.* = .{ .description = null };
+        s.* = symbol;
+        try vm.persistent.append(gpa, .symbol(symbol));
+    }
+    e.names.click = try vm.intern("click");
+    try vm.persistent.append(gpa, .string(e.names.click));
+    vm.host = .{
+        .context = e,
+        .trace = traceAll,
+        .unhandled_rejection = rejected,
+        .import = importModule,
+        .import_meta = importMeta,
+        .now_ms = wallClock,
+    };
+    vm.timezone = localTimezone(e);
+    return e;
+}
+
+fn localTimezone(e: *Engine) ?std.tz.Tz {
+    const data = Io.Dir.cwd().readFileAlloc(e.io, "/etc/localtime", e.permanent.allocator(), .limited(1 << 20)) catch return null;
+    var reader: Io.Reader = .fixed(data);
+    return std.tz.Tz.parse(e.permanent.allocator(), &reader) catch null;
+}
+
+pub fn destroy(e: *Engine) void {
+    const gpa = e.gpa;
+    for (e.loads.items) |r| {
+        if (r.future) |*f| f.cancel(e.io);
+        r.future = null;
+        r.refs += 1;
+    }
+    e.vm.destroy();
+    for (e.pages.items) |p| p.deinit();
+    for (e.loads.items) |r| {
+        r.refs -= @intCast(r.waiters.items.len);
+        r.waiters.clearRetainingCapacity();
+        r.release();
+    }
+    e.loads.clearRetainingCapacity();
+    for (e.tasks.items) |t| if (t.work == .notify) t.work.notify.resource.release();
+    e.clearCache();
+    for (e.requests.items) |r| {
+        gpa.free(r.origin);
+        gpa.destroy(r);
+    }
+    var blobs = e.blobs.iterator();
+    while (blobs.next()) |b| {
+        gpa.free(b.key_ptr.*);
+        gpa.free(b.value_ptr.bytes);
+        gpa.free(b.value_ptr.content_type);
+    }
+    e.blobs.deinit(gpa);
+    e.selectors.deinit(e.permanent.allocator());
+    e.property_names.deinit(e.gpa);
+    e.pages.deinit(gpa);
+    e.dead.deinit(gpa);
+    e.reactions.deinit(gpa);
+    e.timers.deinit(gpa);
+    e.tasks.deinit(gpa);
+    e.loads.deinit(gpa);
+    e.resources.deinit(gpa);
+    e.requests.deinit(gpa);
+    e.rejections.deinit(gpa);
+    e.scratch.deinit();
+    e.permanent.deinit();
+    gpa.destroy(e);
+}
+
+pub fn now(e: *const Engine) f64 {
+    return @as(f64, @floatFromInt(Io.Clock.awake.now(e.io).nanoseconds)) / 1e6;
+}
+
+fn wallClock(context: *anyopaque) f64 {
+    const e: *Engine = @ptrCast(@alignCast(context));
+    return @as(f64, @floatFromInt(Io.Clock.real.now(e.io).nanoseconds)) / 1e6;
+}
+
+fn traceAll(context: *anyopaque, h: *Heap) void {
+    const e: *Engine = @ptrCast(@alignCast(context));
+    for (e.pages.items) |p| if (!p.detached) h.markCell(p.realm);
+    for (e.timers.items) |t| h.markAll(&.{ t.callback, t.args });
+    for (e.tasks.items) |t| {
+        if (t.page) |p| h.markCell(p.realm);
+        if (t.work == .callback) h.markAll(&.{ t.work.callback.function, t.work.callback.argument });
+    }
+    for (e.requests.items) |r| h.mark(r.callback);
+    h.markAll(e.rejections.items);
+    var stores = e.storages.valueIterator();
+    while (stores.next()) |v| h.mark(v.*);
+    var resources = e.resources.valueIterator();
+    while (resources.next()) |r| h.markOptional(r.*.code);
+    h.markOptional(e.prelude);
+}
+
+pub fn print(e: *Engine, kind: []const u8, text: []const u8) void {
+    if (e.quiet) return;
+    std.debug.print("[{s}] {s}\n", .{ kind, text });
+}
+
+pub fn describe(e: *Engine, v: Value, depth: u32) Error![]const u8 {
+    const vm = e.vm;
+    const a = e.scratch.allocator();
+    if (!v.isObject()) {
+        if (v.isSymbol()) return "Symbol()";
+        const s = try vm.toString(v);
+        const text = try s.toUtf8(&vm.heap, a);
+        return if (depth > 0 and v.isString()) std.fmt.allocPrint(a, "\"{s}\"", .{text}) else text;
+    }
+    const o = v.asObject();
+    if (Vm.isCallable(v)) return "function";
+    if (@import("bind.zig").nodeFrom(v)) |n| {
+        if (n.element()) |element| return std.fmt.allocPrint(a, "<{s} id=\"{s}\" class=\"{s}\">", .{ element.name, n.attr("id") orelse "", n.attr("class") orelse "" });
+        return @tagName(n.data);
+    }
+    const stack = vm.get(v, vm.name(.stack)) catch return "object";
+    if (stack.isString()) {
+        const text = try (try vm.toString(stack)).toUtf8(&vm.heap, a);
+        const message = vm.get(v, vm.name(.message)) catch return text;
+        if (!message.isString()) return text;
+        const shown = try (try vm.toString(message)).toUtf8(&vm.heap, a);
+        return if (std.mem.find(u8, text, shown) != null) text else std.fmt.allocPrint(a, "{s}\n{s}", .{ shown, text });
+    }
+    if (depth > 2) return "...";
+    var list: std.ArrayList(Value) = .empty;
+    defer list.deinit(vm.gpa);
+    vm.ownKeys(o, &list) catch return "object";
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(a, if (o.class == .array) '[' else '{');
+    for (list.items, 0..) |key, i| {
+        if (key.isSymbol() or key == vm.name(.length)) continue;
+        if (i > 20) {
+            try out.appendSlice(a, ", ...");
+            break;
+        }
+        if (i > 0) try out.appendSlice(a, ", ");
+        if (o.class != .array) try out.print(a, "{s}: ", .{try e.describe(try vm.keyToValue(key), 0)});
+        const item = vm.get(v, key) catch .undefined;
+        try out.appendSlice(a, try e.describe(item, depth + 1));
+    }
+    try out.append(a, if (o.class == .array) ']' else '}');
+    return out.items;
+}
+
+pub fn callback(e: *Engine, f: Value, this: Value, args: []const Value) Error!?Value {
+    const vm = e.vm;
+    const result: ?Value = vm.call(f, this, args) catch |err| blk: {
+        if (err != error.JsException) return err;
+        try e.report(vm.exception);
+        break :blk null;
+    };
+    try e.checkpoint();
+    return result;
+}
+
+pub fn checkpoint(e: *Engine) Error!void {
+    if (e.vm.depth != 0) return;
+    try e.vm.runJobs();
+    if (e.rejections.items.len == 0) return;
+    const list = try e.scratch.allocator().dupe(Value, e.rejections.items);
+    for (list) |v| {
+        const p = js.promise.of(v.asObject());
+        if (p.handled) continue;
+        const page = pageOfRealm(e.vm.realm) orelse continue;
+        if (page.window) |w| {
+            const fine = try events.fire(page, .object(w), "PromiseRejectionEvent", "unhandledrejection", .{ .cancelable = true, .fields = &.{ .{ "promise", v }, .{ "reason", p.result } } });
+            if (!fine) continue;
+        }
+        e.print("error", try std.fmt.allocPrint(e.scratch.allocator(), "Uncaught (in promise) {s}", .{try e.describe(p.result, 0)}));
+    }
+    e.rejections.clearRetainingCapacity();
+}
+
+fn pageOfRealm(realm: *js.Realm) ?*Page {
+    return @ptrCast(@alignCast(realm.host orelse return null));
+}
+
+fn rejected(context: *anyopaque, _: *Vm, promise: *Object) void {
+    const e: *Engine = @ptrCast(@alignCast(context));
+    e.rejections.append(e.gpa, .object(promise)) catch {};
+}
+
+pub fn report(e: *Engine, exception: Value) Error!void {
+    const vm = e.vm;
+    const text = try e.describe(exception, 0);
+    if (!e.reporting) if (pageOfRealm(vm.realm)) |page| if (page.window) |w| {
+        e.reporting = true;
+        defer e.reporting = false;
+        const message = try std.fmt.allocPrint(e.scratch.allocator(), "Uncaught {s}", .{text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len]});
+        const fine = try events.fire(page, .object(w), "ErrorEvent", "error", .{ .cancelable = true, .fields = &.{
+            .{ "message", try vm.newString(message) },
+            .{ "filename", try vm.newString(page.url) },
+            .{ "error", exception },
+        } });
+        if (!fine) return;
+    };
+    e.print("error", try std.fmt.allocPrint(e.scratch.allocator(), "Uncaught {s}", .{text}));
+    e.last_error = e.now();
+}
+
+fn importModule(_: *anyopaque, vm: *Vm, closure: *js.bytecode.Closure, specifier: []const u8) Error!Value {
+    const page = pageOfRealm(vm.realm) orelse return vm.throwType("Dynamic import is not supported here", .{});
+    const base = if (closure.module) |m| m.url else closure.code.source.url;
+    return page.importModule(if (std.mem.find(u8, base, ":") != null) base else page.base_url, specifier);
+}
+
+fn importMeta(_: *anyopaque, vm: *Vm, module: *js.Module) Error!Value {
+    const o = try vm.newObjectWith(null, .object);
+    try vm.putNamed(o, "url", try vm.newString(module.url));
+    return .object(o);
+}
+
+pub fn addTimer(e: *Engine, page: *Page, f: Value, args: Value, delay: f64, repeat: bool) Allocator.Error!i32 {
+    const id = e.next_timer;
+    e.next_timer += 1;
+    const wait = if (e.nesting >= 5) @max(4, delay) else delay;
+    try e.timers.append(e.gpa, .{ .id = id, .page = page, .callback = f, .args = args, .at = e.now() + wait, .delay = delay, .repeat = repeat, .nesting = e.nesting + 1 });
+    return id;
+}
+
+pub fn removeTimer(e: *Engine, id: i32) void {
+    for (e.timers.items, 0..) |t, i| if (t.id == id) {
+        _ = e.timers.orderedRemove(i);
+        return;
+    };
+}
+
+pub fn queueCallback(e: *Engine, page: *Page, f: Value, argument: Value) Allocator.Error!void {
+    try e.tasks.append(e.gpa, .{ .page = page, .work = .{ .callback = .{ .function = f, .argument = argument } } });
+}
+
+pub fn queue(e: *Engine, page: *Page, run: *const fn (*Page) Error!void) Allocator.Error!void {
+    try e.tasks.append(e.gpa, .{ .page = page, .work = .{ .run = run } });
+}
+
+pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) Allocator.Error!*Resource {
+    if (use_cache) if (e.resources.get(options.url)) |r| {
+        try e.attach(r, waiter);
+        return r;
+    };
+    const r = try e.gpa.create(Resource);
+    r.* = .{ .engine = e, .arena = .init(e.gpa), .request = undefined, .cached = use_cache };
+    const a = r.arena.allocator();
+    r.request = .{ .url = try a.dupe(u8, options.url), .method = try a.dupe(u8, options.method), .body = if (options.body) |b| try a.dupe(u8, b) else null };
+    const headers = try a.alloc(std.http.Header, options.headers.len);
+    for (headers, options.headers) |*to, from| to.* = .{ .name = try a.dupe(u8, from.name), .value = try a.dupe(u8, from.value) };
+    r.request.headers = headers;
+    if (use_cache) {
+        r.refs += 1;
+        try e.resources.put(e.gpa, r.request.url, r);
+    }
+    const url = r.request.url;
+    const is_remote = std.ascii.startsWithIgnoreCase(url, "http:") or std.ascii.startsWithIgnoreCase(url, "https:");
+    if (std.mem.startsWith(u8, url, "blob:")) {
+        if (e.blobs.get(url)) |b| {
+            r.response = .{ .url = url, .body = try a.dupe(u8, b.bytes), .content_type = try a.dupe(u8, b.content_type) };
+        } else r.failure = error.FileNotFound;
+        r.finished = true;
+    } else if (is_remote) {
+        r.future = e.io.concurrent(Resource.loadInBackground, .{r}) catch null;
+        if (r.future != null) try e.loads.append(e.gpa, r) else {
+            r.load();
+            r.finished = true;
+        }
+    } else {
+        r.load();
+        r.finished = true;
+    }
+    try e.attach(r, waiter);
+    return r;
+}
+
+fn attach(e: *Engine, r: *Resource, waiter: Waiter) Allocator.Error!void {
+    r.refs += 1;
+    if (r.finished) {
+        try e.tasks.append(e.gpa, .{ .page = waiter.page, .work = .{ .notify = .{ .waiter = waiter, .resource = r } } });
+    } else try r.waiters.append(e.gpa, waiter);
+}
+
+fn finishLoads(e: *Engine) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < e.loads.items.len) {
+        const r = e.loads.items[i];
+        if (!r.done.load(.acquire)) {
+            i += 1;
+            continue;
+        }
+        _ = e.loads.orderedRemove(i);
+        r.future.?.await(e.io);
+        r.future = null;
+        r.finished = true;
+        for (r.waiters.items) |w| try e.tasks.append(e.gpa, .{ .page = w.page, .work = .{ .notify = .{ .waiter = w, .resource = r } } });
+        r.waiters.clearRetainingCapacity();
+        if (r.refs == 0) r.destroy();
+    }
+}
+
+pub fn clearCache(e: *Engine) void {
+    var it = e.resources.valueIterator();
+    while (it.next()) |r| {
+        r.*.cached = false;
+        r.*.release();
+    }
+    e.resources.clearRetainingCapacity();
+}
+
+pub fn forget(e: *Engine, page: *Page) void {
+    var i: usize = 0;
+    while (i < e.timers.items.len) {
+        if (e.timers.items[i].page == page) _ = e.timers.orderedRemove(i) else i += 1;
+    }
+    i = 0;
+    while (i < e.tasks.items.len) {
+        const t = e.tasks.items[i];
+        if (t.page != page) {
+            i += 1;
+            continue;
+        }
+        _ = e.tasks.orderedRemove(i);
+        if (t.work == .notify) t.work.notify.resource.release();
+    }
+    for (e.loads.items) |r| {
+        var n: usize = 0;
+        while (n < r.waiters.items.len) {
+            if (r.waiters.items[n].page != page) {
+                n += 1;
+                continue;
+            }
+            _ = r.waiters.orderedRemove(n);
+            r.refs -= 1;
+        }
+    }
+    i = 0;
+    while (i < e.requests.items.len) {
+        if (e.requests.items[i].page == page) e.requests.items[i].destroy() else i += 1;
+    }
+}
+
+pub fn request(e: *Engine, page: *Page, options: net.Request, f: Value) Error!void {
+    const a = e.scratch.allocator();
+    const own = (try url_parser.parse(a, page.url, null)) orelse return;
+    const target = (try url_parser.parse(a, options.url, null)) orelse return;
+    const own_origin = try own.origin(a);
+    const is_local = std.mem.eql(u8, target.scheme, "data:") or std.mem.eql(u8, target.scheme, "blob:");
+    const cross = !is_local and !(std.mem.eql(u8, own.scheme, "file:") and std.mem.eql(u8, target.scheme, "file:")) and !std.mem.eql(u8, own_origin, try target.origin(a));
+    const s = try e.gpa.create(ScriptRequest);
+    s.* = .{ .engine = e, .page = page, .callback = f, .is_cross_origin = cross, .origin = try e.gpa.dupe(u8, own_origin) };
+    try e.requests.append(e.gpa, s);
+    var actual = options;
+    if (!net.mayAccess(page.url, options.url) or (cross and !isSimple(options))) actual.url = "blob:refused";
+    if (cross and actual.url.ptr == options.url.ptr) {
+        actual.headers = try std.mem.concat(a, std.http.Header, &.{ options.headers, &.{.{ .name = "origin", .value = own_origin }} });
+    }
+    _ = try e.fetch(actual, .{ .page = page, .context = s, .notify = answerRequest }, false);
+}
+
+fn isSimple(options: net.Request) bool {
+    for ([_][]const u8{ "GET", "HEAD", "POST" }) |m| {
+        if (std.mem.eql(u8, m, options.method)) break;
+    } else return false;
+    outer: for (options.headers) |h| {
+        for ([_][]const u8{ "accept", "accept-language", "content-language" }) |n| if (std.ascii.eqlIgnoreCase(n, h.name)) continue :outer;
+        if (!std.ascii.eqlIgnoreCase(h.name, "content-type")) return false;
+        for ([_][]const u8{ "text/plain", "application/x-www-form-urlencoded", "multipart/form-data" }) |t| {
+            if (std.ascii.startsWithIgnoreCase(h.value, t)) continue :outer;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn mayRead(s: *const ScriptRequest, response: net.Response) bool {
+    if (!s.is_cross_origin) return true;
+    var lines = std.mem.splitSequence(u8, response.headers, "\r\n");
+    while (lines.next()) |line| {
+        const name, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(name, "access-control-allow-origin")) continue;
+        const allowed = std.mem.trim(u8, value, " ");
+        return std.mem.eql(u8, allowed, "*") or std.mem.eql(u8, allowed, s.origin);
+    }
+    return false;
+}
+
+fn answerRequest(context: *anyopaque, r: *Resource) Error!void {
+    const s: *ScriptRequest = @ptrCast(@alignCast(context));
+    const e = s.engine;
+    const vm = e.vm;
+    const f = s.callback;
+    const readable = if (r.response) |response| mayRead(s, response) else false;
+    s.destroy();
+    if (!readable) {
+        _ = try e.callback(f, .undefined, &.{.object(try vm.newArray(&.{.false}))});
+        return;
+    }
+    const response = r.response.?;
+    const array = try js.typed_array.newArray(vm, .uint8, response.body.len);
+    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..response.body.len], response.body);
+    const result = try vm.newArray(&.{ .true, .int(response.status), try vm.newString(response.url), try vm.newString(response.headers), try vm.newString(response.content_type), .object(array) });
+    _ = try e.callback(f, .undefined, &.{.object(result)});
+}
+
+pub fn registerBlob(e: *Engine, bytes: []const u8, content_type: []const u8, page_url: []const u8) Error![]const u8 {
+    const a = e.scratch.allocator();
+    const origin = if (try url_parser.parse(a, page_url, null)) |u| try u.origin(a) else "null";
+    const url = try std.fmt.allocPrint(e.gpa, "blob:{s}/{x:0>8}-0000-4000-8000-000000000000", .{ origin, e.next_blob });
+    e.next_blob += 1;
+    try e.blobs.put(e.gpa, url, .{ .bytes = try e.gpa.dupe(u8, bytes), .content_type = try e.gpa.dupe(u8, content_type) });
+    return url;
+}
+
+pub fn revokeBlob(e: *Engine, url: []const u8) void {
+    const entry = e.blobs.fetchRemove(url) orelse return;
+    e.gpa.free(entry.key);
+    e.gpa.free(entry.value.bytes);
+    e.gpa.free(entry.value.content_type);
+}
+
+pub fn storage(e: *Engine, vm: *Vm, key: []const u8) Error!Value {
+    if (e.storages.get(key)) |v| return v;
+    const constructor = try vm.getNamed(.object(vm.realm.global), "Map");
+    const v = try vm.construct(constructor, &.{}, constructor);
+    const a = e.permanent.allocator();
+    try e.storages.put(a, try a.dupe(u8, key), v);
+    return v;
+}
+
+fn reap(e: *Engine) void {
+    for (e.dead.items) |page| {
+        e.forget(page);
+        for (e.pages.items, 0..) |p, i| if (p == page) {
+            _ = e.pages.swapRemove(i);
+            break;
+        };
+        page.deinit();
+    }
+    e.dead.clearRetainingCapacity();
+}
+
+pub fn turn(e: *Engine) Error!void {
+    e.vm.enterNative();
+    e.reap();
+    try e.finishLoads();
+    const start = e.now();
+    var budget = e.tasks.items.len;
+    while (budget > 0 and e.tasks.items.len > 0 and e.now() - start < 8) : (budget -= 1) {
+        const t = e.tasks.orderedRemove(0);
+        try e.runTask(t);
+    }
+    try e.runTimers();
+    if (e.wantsFrame() and e.now() >= e.next_frame) try e.frame();
+}
+
+pub fn enter(e: *Engine, page: *Page) void {
+    if (e.vm.depth == 0) _ = e.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+    e.vm.realm = page.realm;
+}
+
+fn runTask(e: *Engine, t: Task) Error!void {
+    e.nesting = 0;
+    if (t.page) |p| e.enter(p);
+    switch (t.work) {
+        .callback => |c| _ = try e.callback(c.function, .undefined, if (c.argument == .empty) &.{} else &.{c.argument}),
+        .notify => |n| {
+            defer n.resource.release();
+            try n.waiter.notify(n.waiter.context, n.resource);
+        },
+        .run => |f| try f(t.page.?),
+    }
+    try e.checkpoint();
+}
+
+fn earliest(e: *const Engine) ?usize {
+    var best: ?usize = null;
+    for (e.timers.items, 0..) |t, i| {
+        if (best == null or t.at < e.timers.items[best.?].at) best = i;
+    }
+    return best;
+}
+
+fn runTimers(e: *Engine) Error!void {
+    const limit = e.now();
+    const last = e.next_timer;
+    var count: usize = 0;
+    while (count < 200) : (count += 1) {
+        const i = e.earliest() orelse return;
+        const t = e.timers.items[i];
+        if (t.at > limit or t.id >= last) return;
+        e.enter(t.page);
+        e.nesting = t.nesting;
+        defer e.nesting = 0;
+        if (t.repeat) {
+            const wait = if (t.nesting >= 5) @max(4, t.delay) else @max(1, t.delay);
+            const slot = &e.timers.items[i];
+            slot.at = @max(limit, t.at) + wait;
+            slot.nesting += 1;
+        } else _ = e.timers.orderedRemove(i);
+        const args: []const Value = if (t.args.isObject()) blk: {
+            const o = t.args.asObject();
+            const n: usize = @intCast(try e.vm.lengthOf(o));
+            const list = try e.scratch.allocator().alloc(Value, n);
+            for (list, 0..) |*v, at| v.* = try e.vm.get(t.args, .int(@intCast(at)));
+            break :blk list;
+        } else &.{};
+        _ = try e.callback(t.callback, .object(t.page.window.?), args);
+        if (e.tasks.items.len > 0 and e.now() - limit > 8) return;
+    }
+}
+
+pub fn wantsFrame(e: *const Engine) bool {
+    for (e.pages.items) |p| if (!p.detached and p.wantsFrame()) return true;
+    return false;
+}
+
+fn frame(e: *Engine) Error!void {
+    const at = e.now();
+    e.next_frame = @max(e.next_frame + 1000.0 / 60.0, at + 2);
+    const list = try e.gpa.dupe(*Page, e.pages.items);
+    defer e.gpa.free(list);
+    for (list) |p| {
+        if (p.detached) continue;
+        e.enter(p);
+        try p.runFrameCallbacks();
+    }
+    for (list) |p| {
+        if (p.detached) continue;
+        e.enter(p);
+        try p.updateRendering();
+    }
+}
+
+pub fn timeout(e: *const Engine) ?f64 {
+    if (e.tasks.items.len > 0 or e.dead.items.len > 0) return 0;
+    var at: ?f64 = null;
+    if (e.earliest()) |i| at = e.timers.items[i].at;
+    if (e.wantsFrame()) at = @min(at orelse e.next_frame, e.next_frame);
+    return @max(0, (at orelse return null) - e.now());
+}
+
+pub fn open(e: *Engine, url: []const u8, viewport: css.Viewport) Error!*Page {
+    const page = try e.prepare(url, viewport);
+    e.show(page);
+    return page;
+}
+
+pub fn prepare(e: *Engine, url: []const u8, viewport: css.Viewport) Error!*Page {
+    e.vm.enterNative();
+    const page = try Page.create(e, null, null, viewport);
+    try page.open(url);
+    return page;
+}
+
+pub fn show(e: *Engine, page: *Page) void {
+    if (e.top) |old| old.detach();
+    e.top = page;
+}

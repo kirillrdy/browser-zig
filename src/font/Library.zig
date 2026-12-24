@@ -30,6 +30,7 @@ pub const Face = struct {
     index: u32,
     state: union(enum) { unloaded, failed, loaded: TrueType } = .unloaded,
     hinter: ?AutoHinter = null,
+    latin: ?*Latin = null,
 
     pub fn font(f: *const Face) *const TrueType {
         return &f.state.loaded;
@@ -41,6 +42,34 @@ pub const Face = struct {
 
     fn advanceScale(f: *const Face, size: f32) f32 {
         return @round(@trunc(size * 64) * 65536 / f.font().units_per_em) / (64 * 65536);
+    }
+};
+
+const Latin = struct {
+    index: [128]u16,
+    advance: [128]f32,
+    has_bitmap: [128]bool,
+    kerning: [128][128]i16 = @splat(@splat(unknown)),
+
+    const unknown = std.math.minInt(i16);
+
+    fn of(lib: *Library, face: *Face) Allocator.Error!*Latin {
+        if (face.latin) |l| return l;
+        const l = try lib.arena.allocator().create(Latin);
+        l.* = .{ .index = undefined, .advance = undefined, .has_bitmap = undefined };
+        for (&l.index, &l.advance, &l.has_bitmap, 0..) |*index, *advance, *has_bitmap, cp| {
+            index.* = face.font().glyphIndex(@intCast(cp));
+            advance.* = face.font().advance(index.*);
+            has_bitmap.* = face.font().bitmap(index.*) != null;
+        }
+        face.latin = l;
+        return l;
+    }
+
+    fn kern(l: *Latin, face: *const Face, left: u8, right: u8) f32 {
+        const v = &l.kerning[left][right];
+        if (v.* == unknown) v.* = @intFromFloat(face.font().kerning(l.index[left], l.index[right]));
+        return @floatFromInt(v.*);
     }
 };
 
@@ -325,9 +354,30 @@ pub const GlyphIterator = struct {
     pos: usize = 0,
     x: f32 = 0,
     previous: ?Glyph = null,
+    letter: u8 = 0,
+    latin: ?*Latin = null,
+    scale: f32 = 0,
 
     pub fn next(it: *GlyphIterator) Allocator.Error!?Glyph {
         while (it.pos < it.text.len) {
+            const c = it.text[it.pos];
+            if (c >= 0x20 and c < 0x7F and (it.pos + 1 == it.text.len or it.text[it.pos + 1] != 0xEF)) {
+                const l = it.latin orelse blk: {
+                    it.latin = try .of(it.lib, it.style.face);
+                    it.scale = it.style.face.advanceScale(it.style.size);
+                    break :blk it.latin.?;
+                };
+                if (!l.has_bitmap[c] and (it.letter != 0 or it.previous == null)) {
+                    if (it.letter != 0) it.x += l.kern(it.style.face, it.letter, c) * it.scale;
+                    const glyph: Glyph = .{ .face = it.style.face, .index = l.index[c], .x = it.x };
+                    it.x += it.style.letter_spacing + l.advance[c] * it.scale;
+                    it.pos += 1;
+                    it.letter = c;
+                    it.previous = glyph;
+                    return glyph;
+                }
+            }
+            it.letter = 0;
             const cp = decode(it.text, &it.pos);
             if (isInvisible(cp)) continue;
             const as_emoji = emoji.isPicture(cp) or std.mem.startsWith(u8, it.text[it.pos..], "\u{FE0F}");
@@ -343,6 +393,7 @@ pub const GlyphIterator = struct {
             else
                 face.font().advance(index) * scale;
             it.previous = glyph;
+            if (cp >= 0x20 and cp < 0x7F) it.letter = @intCast(cp);
             return glyph;
         }
         return null;
@@ -387,16 +438,39 @@ pub fn mask(lib: *Library, face: *Face, glyph: u16, size: f32, subpixel: u8) All
         if (font.cff2) |*cff| {
             try cff.addTo(&path, glyph, size, font.units_per_em, shift);
         } else {
-            const outline = try font.load(scratch.allocator(), glyph);
+            const shape = try font.load(scratch.allocator(), glyph);
             if (face.hinter == null) face.hinter = try .init(lib.arena.allocator(), font);
             const size_26_6: i32 = @intFromFloat(@min(size, 4096) * 64);
-            try face.hinter.?.apply(scratch.allocator(), glyph, outline, font.units_per_em, size_26_6);
-            try outline.addTo(&path, shift);
+            try face.hinter.?.apply(scratch.allocator(), glyph, shape, font.units_per_em, size_26_6);
+            try shape.addTo(&path, shift);
         }
         const all = std.math.maxInt(i32);
         entry.value_ptr.* = try Rasterizer.render(lib.arena.allocator(), &path, .nonzero, .{ .left = -all, .top = -all, .right = all, .bottom = all }, null);
     }
     return entry.value_ptr.*;
+}
+
+pub fn outline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, size: f32) Allocator.Error!?Path {
+    _ = lib;
+    const font = face.font();
+    var path: Path = .{ .gpa = arena };
+    if (font.cff2) |*cff| {
+        try cff.addTo(&path, glyph, size, font.units_per_em, 0);
+        return path;
+    }
+    const reference = 1024;
+    const shape = try font.load(arena, glyph);
+    if (shape.points.len == 0) return null;
+    for (shape.points) |*p| {
+        p.x = @intFromFloat(@as(f32, @floatFromInt(p.x)) * reference * 64 / font.units_per_em);
+        p.y = @intFromFloat(@as(f32, @floatFromInt(p.y)) * reference * 64 / font.units_per_em);
+    }
+    try shape.addTo(&path, 0);
+    for (path.points.items) |*p| {
+        p[0] *= size / reference;
+        p[1] *= size / reference;
+    }
+    return path;
 }
 
 pub fn picture(lib: *Library, face: *Face, glyph: u16) Allocator.Error!?Picture {
