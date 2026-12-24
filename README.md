@@ -1,74 +1,49 @@
 # browser
 
-A web browser written from scratch in Zig, using nothing but the standard library: no libc, no
-windowing toolkit, no font or parsing libraries, and its own JavaScript engine. Needs Linux, a Wayland
-compositor and Zig 0.17.1.
+A web browser written from scratch in Zig. Zero dependencies, not even libc: the HTML, CSS, layout, text,
+JavaScript, WebAssembly, image, video and audio code is all here, on top of Zig's standard library.
 
-    zig build run -Doptimize=safe -- https://example.com
-    zig build test
-    zig build run -- --screenshot page.png testdata/features.html
+    zig build run -Doptimize=safe -- https://ziglang.org
 
-`--screenshot` renders the whole page, 1000 pixels wide, to a PNG instead of opening a window.
+Needs Linux, a Wayland compositor and Zig 0.17.1.
 
-## How a page gets on screen
+## Small and quick to build
 
-| Stage | Code |
+| | |
 | --- | --- |
-| Load over HTTP(S) or from disk, convert to UTF-8 | `net.zig`, `web/loading.zig` |
-| Tokenize HTML and build the document tree | `html/`, `dom.zig` |
-| Compile and run JavaScript | `js/` |
-| Validate, compile and run WebAssembly | `wasm/` |
-| Connect scripts to the page: DOM, events, timers, fetch, canvas | `web/` |
-| Parse style sheets, match selectors, cascade | `css/` |
-| Build boxes, break lines, assign positions | `layout.zig`, `layout/` |
-| Decode PNG, JPEG and SVG images | `Image.zig`, `image/` |
-| Read WebM, decode VP9 and Opus, keep picture and sound in time | `media/`, `web/media.zig` |
-| Parse fonts, fit glyphs to the pixel grid | `font/` |
-| Turn strokes into shapes, and shapes into antialiased masks | `Path.zig`, `Stroker.zig`, `EdgeClipper.zig`, `Rasterizer.zig` |
-| Draw backgrounds, borders, images and text | `paint.zig`, `Canvas.zig` |
-| Window and input over the Wayland socket | `wayland.zig`, `keys.zig` |
-| Sound over the PulseAudio socket, which PipeWire has too | `media/PulseAudio.zig` |
-| Mouse and keyboard to DOM events and their default actions | `web/input.zig` |
-| Toolbar, history, scrolling | `Browser.zig` |
+| Compile the whole browser | 5.5 s (debug build, clean cache, Core i7-13700K) |
+| Binary | 3.5 MB, one static file (`-Doptimize=small`) |
+| Memory | 121 MB with a long Wikipedia article open (`-Doptimize=fast`) |
 
-Requests and the decoding of video and audio run on background tasks; everything else runs on the
-main thread, in `Engine.turn`: finished loads, queued tasks, timers, then at most 60 times a second
-animation frames, styles and layout. Styles are only recomputed for elements a change can affect,
-and boxes whose contents did not change keep their layout.
+Optimized builds take minutes rather than seconds.
 
-The JavaScript engine compiles to register bytecode and interprets it; there is no JIT. Values are
-NaN-boxed, objects have shapes with inline caches, and the garbage collector is mark and sweep.
+## What it runs
 
-WebAssembly is validated and turned into register instructions in one pass, then interpreted. It covers
-version 2.0 without SIMD, enough for the documentation that `zig std` serves.
+- **[ziglang.org](https://ziglang.org/)**, with 1,712 of 3.9 million pixels different from Chromium
+- **[Speedometer 3.1](https://browserbench.org/Speedometer3.1/)**, all 20 default suites, scoring 11.7 without a JIT (`-Doptimize=fast`)
+- **WebAssembly**, enough for the documentation that `zig std` serves
+- **YouTube**, decoding VP9 and Opus itself, for about the first minute of a video: after that its servers stop sending
 
-## Speedometer
+## Testing
 
-[Speedometer 3.1](https://browserbench.org/Speedometer3.1/) runs all its 20 default suites. Build with
-optimizations for a sensible score:
+    zig build test
 
-    zig build run -Doptimize=fast -- https://browserbench.org/Speedometer3.1/
+Pages should look exactly like in Chromium on Linux. To compare, take a screenshot of the whole page, 1000
+pixels wide, and diff it with one from Chromium:
 
-## Matching Chromium
-
-Pages should look exactly like in Chromium on Linux, which `tools/pixels.zig` checks by comparing
-screenshots:
-
-    zig build
+    zig build run -- --screenshot ours.png https://ziglang.org
+    zig build pixels
     zig-out/bin/pixels diff ours.png chromium.png difference.png
-
-To get there, some parts are ports: `font/AutoHinter.zig` of FreeType's auto-hinter, and
-`Rasterizer.zig`, `EdgeClipper.zig` and `Stroker.zig` of code in Skia. Their licenses are noted in
-those files. Text on an ordinary page depends on the installed fonts.
 
 ## Not there yet
 
-- In JavaScript: a JIT, `Intl` beyond basic English formatting, and about 2.6% of the test262 tests that apply
-- In WebAssembly: SIMD, threads, 64-bit and multiple memories, exceptions, garbage collection, tail calls
-- Multi-column layout
-- WebP, GIF and AVIF images; WebGL, workers and web sockets
-- Audio and video other than 8-bit VP9 and Opus in WebM, the controls of media elements, `MediaSource` in sequence mode
-- YouTube past about the first minute of a video: its servers do not trust this browser and stop sending, and the player gives up
-- The system clipboard (copy and paste work inside the browser), tabs, sending cookies, a cache on disk
-- OpenType fonts with `CFF` outlines (`CFF2` works), stroke hints in `CFF2`, complex scripts, right-to-left text
-- Keyboard layouts other than US
+- Tabs, sending cookies, a disk cache, the system clipboard, keyboard layouts other than US
+- A JavaScript JIT, most of `Intl`, WebAssembly SIMD and threads
+- WebGL, workers, web sockets, multi-column layout
+- WebP, GIF and AVIF images, and video or audio other than 8-bit VP9 and Opus in WebM
+- Complex scripts, right-to-left text and `CFF` fonts
+
+## Credits
+
+`font/AutoHinter.zig` is a port of FreeType's auto-hinter, and `Rasterizer.zig`, `EdgeClipper.zig` and
+`Stroker.zig` are ports of code in Skia. Their licenses are noted in those files.
