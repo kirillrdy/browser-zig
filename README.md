@@ -13,7 +13,7 @@ Needs Linux, a Wayland compositor and Zig 0.17.1.
 
 | | |
 | --- | --- |
-| Compile the whole browser | 5.5 s (debug build, clean cache, Core i7-13700K) |
+| Compile the whole browser | 3.1 s (debug build, clean cache, Core i7-13700K) |
 | Binary | 3.5 MB, one static file (`-Doptimize=small`) |
 | Memory | 121 MB with a long Wikipedia article open (`-Doptimize=fast`) |
 
