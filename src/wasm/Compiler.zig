@@ -492,7 +492,7 @@ fn blockType(c: *Compiler) Error!FuncType {
         const t = try c.r.valueType();
         return .{ .params = &.{}, .results = t.only() };
     }
-    const i = try c.r.i33leb();
+    const i = try c.r.leb(true, 33);
     if (i < 0 or i >= c.module.types.len) return c.fail("block type index {d} is not a signature definition", .{i});
     return c.types.get(c.module.types[@intCast(i)]);
 }

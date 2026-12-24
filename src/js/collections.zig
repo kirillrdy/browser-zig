@@ -298,10 +298,6 @@ fn registryConstructor(vm: *Vm, c: *const Call) Error!Value {
     return .object(try vm.newCellObject(try vm.prototypeFor(c.new_target, .finalization_registry_prototype), .finalization_registry, w));
 }
 
-fn nothing(_: *Vm, _: *const Call) Error!Value {
-    return .undefined;
-}
-
 fn groupBy(vm: *Vm, c: *const Call) Error!Value {
     const o = try newMapObject(vm, .map, vm.realm.get(.map_prototype));
     if (!Vm.isCallable(c.arg(1))) return vm.throwType("callback is not a function", .{});
@@ -349,6 +345,6 @@ pub fn install(vm: *Vm) Error!void {
     try helpers.tag(vm, w, "WeakRef");
     const r = vm.realm.get(.finalization_registry_prototype);
     _ = try helpers.constructor(vm, "FinalizationRegistry", registryConstructor, 1, r);
-    try helpers.methods(vm, r, &.{ .{ "register", nothing, 2 }, .{ "unregister", nothing, 1 } });
+    try helpers.methods(vm, r, &.{ .{ "register", helpers.returnUndefined, 2 }, .{ "unregister", helpers.returnUndefined, 1 } });
     try helpers.tag(vm, r, "FinalizationRegistry");
 }

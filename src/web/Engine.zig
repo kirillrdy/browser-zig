@@ -8,6 +8,7 @@ const selector = @import("../css/selector.zig");
 const Image = @import("../Image.zig");
 const net = @import("../net.zig");
 const Page = @import("../Page.zig");
+const loading = @import("loading.zig");
 const js = @import("../js/js.zig");
 const Heap = js.Heap;
 const Object = js.Object;
@@ -414,7 +415,7 @@ pub fn report(e: *Engine, exception: Value) Error!void {
 fn importModule(_: *anyopaque, vm: *Vm, closure: *js.bytecode.Closure, specifier: []const u8) Error!Value {
     const page = pageOfRealm(vm.realm) orelse return vm.throwType("Dynamic import is not supported here", .{});
     const base = if (closure.module) |m| m.url else closure.code.source.url;
-    return page.importModule(if (std.mem.find(u8, base, ":") != null) base else page.base_url, specifier);
+    return loading.importModule(page, if (std.mem.find(u8, base, ":") != null) base else page.base_url, specifier);
 }
 
 fn importMeta(_: *anyopaque, vm: *Vm, module: *js.Module) Error!Value {

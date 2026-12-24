@@ -136,16 +136,8 @@ pub fn naturalSize(n: *const Node) svg.Size {
     return .{ .width = width, .height = height, .ratio = width / height };
 }
 
-pub fn sourceChanged(page: *Page, node: *Node) Error!void {
-    try startLoading(page, node, true);
-}
-
-/// Loads a source that was inserted into a document, unless there is one already.
-pub fn sourceAdded(page: *Page, node: *Node) Error!void {
-    try startLoading(page, node, false);
-}
-
-fn startLoading(page: *Page, node: *Node, restart: bool) Error!void {
+/// Loads the source of an element. Without `restart`, one that it already has is kept.
+pub fn startLoading(page: *Page, node: *Node, restart: bool) Error!void {
     if (!node.document.has_view) return;
     const vm = page.engine.vm;
     _ = try page.engine.callback(try vm.getNamed(page.prelude, "loadMedia"), .undefined, &.{ try b.wrap(node), .boolean(restart) });

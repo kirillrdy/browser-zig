@@ -43,7 +43,7 @@ pub fn fixed(r: *Reader, T: type) Error!T {
     return std.mem.readInt(T, (try r.take(@sizeOf(T)))[0..@sizeOf(T)], .little);
 }
 
-fn leb(r: *Reader, comptime signed: bool, comptime bits: u16) Error!@Int(if (signed) .signed else .unsigned, bits) {
+pub fn leb(r: *Reader, comptime signed: bool, comptime bits: u16) Error!@Int(if (signed) .signed else .unsigned, bits) {
     const last = (bits + 6) / 7 - 1;
     const used = bits - last * 7;
     var v: u64 = 0;
@@ -73,10 +73,6 @@ pub fn u32leb(r: *Reader) Error!u32 {
 
 pub fn i32leb(r: *Reader) Error!i32 {
     return r.leb(true, 32);
-}
-
-pub fn i33leb(r: *Reader) Error!i33 {
-    return r.leb(true, 33);
 }
 
 pub fn i64leb(r: *Reader) Error!i64 {

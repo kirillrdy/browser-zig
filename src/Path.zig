@@ -424,7 +424,7 @@ fn place(p: *const Path, origin: [2]i32) Allocator.Error!Path {
     return .{ .gpa = p.gpa, .verbs = p.verbs, .points = .fromOwnedSlice(points), .known_convex = p.known_convex };
 }
 
-fn bounds(p: *const Path) Canvas.Rect {
+pub fn bounds(p: *const Path) Canvas.Rect {
     var min: Point = @splat(1e9);
     var max: Point = @splat(-1e9);
     for (p.points.items) |from| {
@@ -494,10 +494,6 @@ test "shape queries" {
     try std.testing.expectEqual(null, p.asRect());
     try p.ellipse(.{ 10, 10 }, 2, 2);
     try std.testing.expect(!p.isConvex());
-}
-
-pub fn extent(p: *const Path) Canvas.Rect {
-    return p.bounds();
 }
 
 pub fn contains(p: *const Path, at: Point) Allocator.Error!bool {

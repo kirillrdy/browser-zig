@@ -348,18 +348,6 @@ fn escapeHtml(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-pub fn write(page: *Page, text: []const u8) Error!void {
-    try loading.write(page, text);
-}
-
-pub fn elementConnected(page: *Page, node: *Node) Error!void {
-    try loading.elementConnected(page, node, false);
-}
-
-pub fn elementDisconnected(page: *Page, node: *Node, root: *Node) Error!void {
-    try loading.elementDisconnected(page, node, root);
-}
-
 pub fn styleElementChanged(page: *Page, node: *Node) Allocator.Error!void {
     if (sheetFor(node)) |s| s.setText(try loading.styleText(page, node));
     page.sheetsChanged();
@@ -369,18 +357,10 @@ fn sheetFor(node: *Node) ?*@import("web/declarations.zig").Sheet {
     return @ptrCast(@alignCast((node.state orelse return null).sheet orelse return null));
 }
 
-pub fn sheetOf(page: *Page, node: *Node) Allocator.Error!?*@import("web/declarations.zig").Sheet {
-    return loading.sheetOf(page, node);
-}
-
 pub fn sheetsChanged(page: *Page) void {
     page.needs_rules = true;
     page.needs_style = true;
     page.loader.shadow_sheets.clearRetainingCapacity();
-}
-
-pub fn attributeChanged(page: *Page, node: *Node, name: []const u8, value: ?[]const u8) Error!void {
-    try loading.attributeChanged(page, node, name, value);
 }
 
 pub fn stateChanged(page: *Page, node: *Node) Error!void {
@@ -400,10 +380,6 @@ pub fn stateChanged(page: *Page, node: *Node) Error!void {
 pub fn imageOf(page: *Page, node: *const Node) ?*const Image {
     const source = Image.sourceOf(node, page.viewport) orelse return null;
     return page.images.find(page.engine.scratch.allocator(), source) catch null;
-}
-
-pub fn isImageLoading(page: *Page, node: *const Node) bool {
-    return loading.isImageLoading(page, node);
 }
 
 pub fn setViewport(page: *Page, viewport: css.Viewport) Error!void {
@@ -433,7 +409,7 @@ pub fn ensureStyle(page: *Page) Allocator.Error!void {
             const e = page.engine;
             try page.cascade.setUserAgent(if (page.document.quirks) &e.quirky_user_agent else &e.user_agent, page.viewport);
         }
-        page.cascade.document_rules = try page.cascade.compile(try loading.documentSheets(page));
+        page.cascade.document_rules = try page.cascade.compile(try loading.sheetsIn(page, page.document.root));
         page.document.root.dirty.subtree = true;
     }
     page.needs_style = false;
@@ -545,49 +521,9 @@ pub fn computedStyle(page: *Page, node: *Node) Allocator.Error!?css.Computed {
     return (try page.cascade.styleOf(node)).*;
 }
 
-pub fn boxOf(page: *Page, node: *Node) Allocator.Error!?*layout.Box {
-    return geometry.boxOf(page, node);
-}
-
-pub fn rectOf(page: *Page, node: *Node) Allocator.Error!?Rect {
-    return geometry.rectOf(page, node);
-}
-
-pub fn layoutRectOf(page: *Page, node: *Node) Allocator.Error!?Rect {
-    return geometry.layoutRectOf(page, node);
-}
-
-pub fn rectsOf(page: *Page, a: Allocator, node: *Node) Allocator.Error![]const Rect {
-    return geometry.rectsOf(page, a, node);
-}
-
-pub fn rectsOfRange(page: *Page, a: Allocator, r: *const range.Range) Allocator.Error![]const Rect {
-    return geometry.rectsOfRange(page, a, r);
-}
-
-pub fn offsetParent(page: *Page, node: *Node) Allocator.Error!?*Node {
-    return geometry.offsetParent(page, node);
-}
-
-pub fn offsetOrigin(page: *Page, node: *Node) Allocator.Error![2]f32 {
-    return geometry.offsetOrigin(page, node);
-}
-
-pub fn hitTest(page: *Page, x: f32, y: f32) Allocator.Error!?*Node {
-    return geometry.hitTest(page, x, y);
-}
-
 pub fn svgBounds(page: *Page, node: *Node) Allocator.Error![4]f32 {
     try page.ensureStyle();
     return (try @import("image/svg.zig").bounds(page.engine.lib, node)) orelse .{ 0, 0, 0, 0 };
-}
-
-pub fn pathLength(page: *Page, node: *Node) Allocator.Error!f64 {
-    return try @import("image/svg.zig").lengthOf(page.gpa, node);
-}
-
-pub fn svgMatrix(page: *Page, node: *Node, to_screen: bool) Allocator.Error![6]f64 {
-    return geometry.svgMatrix(page, node, to_screen);
 }
 
 fn limitOf(page: *const Page) [2]f32 {
@@ -615,7 +551,7 @@ fn fireScroll(page: *Page) Error!void {
 
 pub fn scrollElement(page: *Page, node: *Node, x: ?f32, y: ?f32) Error!void {
     if (node.isTag(.html) or (node.isTag(.body) and page.document.quirks)) return page.scrollTo(x, y);
-    const box = (try page.boxOf(node)) orelse return;
+    const box = (try geometry.boxOf(page, node)) orelse return;
     if (!box.clip) return;
     const state = try node.ensureState();
     const before = state.scroll;
@@ -639,13 +575,13 @@ fn scrollEvent(vm: *js.Vm, c: *const js.Vm.Call) Error!Value {
 }
 
 pub fn scrollIntoView(page: *Page, node: *Node) Error!void {
-    const r = (try page.rectOf(node)) orelse return;
+    const r = (try geometry.rectOf(page, node)) orelse return;
     var it = node.parent;
     while (it) |n| : (it = n.parent) {
-        const box = (try page.boxOf(n)) orelse continue;
+        const box = (try geometry.boxOf(page, n)) orelse continue;
         if (!box.clip or n.isTag(.html) or n.isTag(.body)) continue;
-        const outer = (try page.rectOf(n)).?;
-        const inner = (try page.rectOf(node)).?;
+        const outer = (try geometry.rectOf(page, n)).?;
+        const inner = (try geometry.rectOf(page, node)).?;
         const state = try n.ensureState();
         if (inner.y < outer.y or inner.y + inner.height > outer.y + outer.height) try page.scrollElement(n, null, state.scroll[1] + inner.y - outer.y);
     }
@@ -732,10 +668,6 @@ pub fn followLink(page: *Page, node: *Node) Error!void {
     }
     const url = (try url_parser.parse(page.engine.scratch.allocator(), href, page.base_url)) orelse return;
     try target.navigate(try url.format(page.engine.scratch.allocator()), false);
-}
-
-pub fn requestNavigation(page: *Page, url: []const u8) Error!void {
-    try page.navigate(url, false);
 }
 
 pub fn navigate(page: *Page, reference: []const u8, replace: bool) Error!void {
@@ -845,8 +777,4 @@ fn popEvent(vm: *js.Vm, _: *const js.Vm.Call) Error!Value {
     const page = b.pageOf(vm);
     _ = try events.fire(page, .object(page.window.?), "PopStateEvent", "popstate", .{ .fields = &.{.{ "state", page.entries.items[page.entry].state }} });
     return .undefined;
-}
-
-pub fn importModule(page: *Page, base: []const u8, specifier: []const u8) Error!Value {
-    return loading.importModule(page, base, specifier);
 }

@@ -65,6 +65,22 @@ pub fn constant(vm: *Vm, o: *Object, name: []const u8, v: Value) Error!void {
     try vm.define(o, try vm.keyFrom(name), v, .constant);
 }
 
+pub fn returnUndefined(_: *Vm, _: *const Call) Error!Value {
+    return .undefined;
+}
+
+pub fn returnNull(_: *Vm, _: *const Call) Error!Value {
+    return .null;
+}
+
+pub fn returnTrue(_: *Vm, _: *const Call) Error!Value {
+    return .true;
+}
+
+pub fn returnFalse(_: *Vm, _: *const Call) Error!Value {
+    return .false;
+}
+
 fn returnThis(_: *Vm, c: *const Call) Error!Value {
     return c.this;
 }

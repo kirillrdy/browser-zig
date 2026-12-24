@@ -2,9 +2,13 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("../dom.zig");
 const Page = @import("../Page.zig");
+const svg = @import("../image/svg.zig");
+const loading = @import("loading.zig");
+const geometry = @import("geometry.zig");
 const TreeBuilder = @import("../html/TreeBuilder.zig");
 const net = @import("../net.zig");
 const js = @import("../js/js.zig");
+const helpers = js.helpers;
 const b = @import("bind.zig");
 const url_parser = @import("url.zig");
 const activation = @import("activation.zig");
@@ -110,10 +114,6 @@ fn localName(vm: *Vm, c: *const Call) Error!Value {
 fn namespaceURI(vm: *Vm, c: *const Call) Error!Value {
     const e = (try b.thisElement(vm, c)).element().?;
     for (nodes.namespaces) |n| if (n[0] == e.namespace) return b.atom(vm, n[1]);
-    return .null;
-}
-
-fn nullValue(_: *Vm, _: *const Call) Error!Value {
     return .null;
 }
 
@@ -225,7 +225,7 @@ pub fn rectObject(vm: *Vm, page: *Page, x: f32, y: f32, w: f32, h: f32) Error!Va
 fn getBoundingClientRect(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     const page = b.pageOfNode(n);
-    const r = (try page.rectOf(n)) orelse return rectObject(vm, page, 0, 0, 0, 0);
+    const r = (try geometry.rectOf(page, n)) orelse return rectObject(vm, page, 0, 0, 0, 0);
     return rectObject(vm, page, r.x, r.y, r.width, r.height);
 }
 
@@ -233,14 +233,14 @@ fn getClientRects(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     const page = b.pageOfNode(n);
     const list = try vm.newArray(&.{});
-    for (try page.rectsOf(b.scratch(vm), n)) |r| try list.push(&vm.heap, try rectObject(vm, page, r.x, r.y, r.width, r.height));
+    for (try geometry.rectsOf(page, b.scratch(vm), n)) |r| try list.push(&vm.heap, try rectObject(vm, page, r.x, r.y, r.width, r.height));
     try vm.define(list, try vm.keyFrom("item"), try vm.getNamed(.object(list), "at"), .method);
     return .object(list);
 }
 
 const Geometry = enum(u32) { offsetWidth, offsetHeight, offsetTop, offsetLeft, clientWidth, clientHeight, clientTop, clientLeft, scrollWidth, scrollHeight, scrollTop, scrollLeft };
 
-fn geometry(vm: *Vm, c: *const Call) Error!Value {
+fn boxMetric(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     const page = b.pageOfNode(n);
     const which: Geometry = @fromBackingInt(c.native().magic);
@@ -254,9 +254,9 @@ fn geometry(vm: *Vm, c: *const Call) Error!Value {
         .scrollLeft => return .number(page.scroll[0]),
         else => {},
     };
-    const box = (try page.boxOf(n)) orelse {
-        if (which == .offsetWidth or which == .offsetHeight or which == .offsetTop or which == .offsetLeft) if (try page.rectOf(n)) |r| {
-            const o = try page.offsetOrigin(n);
+    const box = (try geometry.boxOf(page, n)) orelse {
+        if (which == .offsetWidth or which == .offsetHeight or which == .offsetTop or which == .offsetLeft) if (try geometry.rectOf(page, n)) |r| {
+            const o = try geometry.offsetOrigin(page, n);
             return .number(@round(switch (which) {
                 .offsetWidth => r.width,
                 .offsetHeight => r.height,
@@ -273,8 +273,8 @@ fn geometry(vm: *Vm, c: *const Call) Error!Value {
         .offsetWidth => @round(box.width),
         .offsetHeight => @round(box.height),
         .offsetTop, .offsetLeft => blk: {
-            const r = (try page.layoutRectOf(n)).?;
-            const o = try page.offsetOrigin(n);
+            const r = (try geometry.layoutRectOf(page, n)).?;
+            const o = try geometry.offsetOrigin(page, n);
             break :blk @round(if (which == .offsetTop) r.y - o[1] else r.x - o[0]);
         },
         .clientWidth => @round(box.width - e[1] - e[3]),
@@ -325,7 +325,7 @@ fn scrollIntoView(vm: *Vm, c: *const Call) Error!Value {
 
 fn offsetParent(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    return b.wrapOptional(try b.pageOfNode(n).offsetParent(n));
+    return b.wrapOptional(try geometry.offsetParent(b.pageOfNode(n), n));
 }
 
 fn focus(vm: *Vm, c: *const Call) Error!Value {
@@ -640,10 +640,6 @@ fn validity(vm: *Vm, c: *const Call) Error!Value {
     return .object(o);
 }
 
-fn setCustomValidity(_: *Vm, _: *const Call) Error!Value {
-    return .undefined;
-}
-
 fn formAction(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     switch (c.native().magic) {
@@ -789,7 +785,7 @@ fn imageNumber(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(n);
     const magic = c.native().magic;
     if (magic < 2) {
-        if (n.isConnected()) if (try page.rectOf(n)) |r| return .number(@round(if (magic == 0) r.width else r.height));
+        if (n.isConnected()) if (try geometry.rectOf(page, n)) |r| return .number(@round(if (magic == 0) r.width else r.height));
         if (n.attr(if (magic == 0) "width" else "height")) |v| return .int(std.fmt.parseInt(i32, v, 10) catch 0);
     }
     const image = page.imageOf(n) orelse return .int(0);
@@ -807,7 +803,7 @@ fn dimensionText(vm: *Vm, c: *const Call) Error!Value {
 
 fn imageComplete(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    return .boolean(!b.pageOfNode(n).isImageLoading(n));
+    return .boolean(!loading.isImageLoading(b.pageOfNode(n), n));
 }
 
 fn asyncFlag(vm: *Vm, c: *const Call) Error!Value {
@@ -932,7 +928,7 @@ fn getComputedTextLength(vm: *Vm, c: *const Call) Error!Value {
 
 fn getTotalLength(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    return .number(try b.pageOfNode(n).pathLength(n));
+    return .number(try svg.lengthOf(b.pageOfNode(n).gpa, n));
 }
 
 fn matrixObject(vm: *Vm, page: *Page, m: [6]f64) Error!Value {
@@ -945,7 +941,7 @@ fn matrixObject(vm: *Vm, page: *Page, m: [6]f64) Error!Value {
 fn getScreenMatrix(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     const page = b.pageOfNode(n);
-    return matrixObject(vm, page, try page.svgMatrix(n, c.native().magic == 1));
+    return matrixObject(vm, page, try geometry.svgMatrix(page, n, c.native().magic == 1));
 }
 
 fn createSvgPoint(vm: *Vm, c: *const Call) Error!Value {
@@ -970,14 +966,6 @@ fn dialog(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
-fn pointerCapture(_: *Vm, _: *const Call) Error!Value {
-    return .undefined;
-}
-
-fn hasPointerCapture(_: *Vm, _: *const Call) Error!Value {
-    return .false;
-}
-
 fn animate(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(try b.thisElement(vm, c));
     const helper = try vm.getNamed(page.prelude, "animation");
@@ -990,7 +978,7 @@ fn getAnimations(vm: *Vm, _: *const Call) Error!Value {
 
 fn checkVisibility(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    return .boolean((try b.pageOfNode(n).rectOf(n)) != null);
+    return .boolean((try geometry.rectOf(b.pageOfNode(n), n)) != null);
 }
 
 pub fn install(vm: *Vm, page: *Page) Error!void {
@@ -1012,7 +1000,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try accessor(vm, page, .Element, "tagName", tagName, null, 0);
     try accessor(vm, page, .Element, "localName", localName, null, 0);
     try accessor(vm, page, .Element, "namespaceURI", namespaceURI, null, 0);
-    try accessor(vm, page, .Element, "prefix", nullValue, null, 0);
+    try accessor(vm, page, .Element, "prefix", helpers.returnNull, null, 0);
     try accessor(vm, page, .Element, "classList", getClassList, setClassList, 0);
     for ([_]Interface{ .HTMLAnchorElement, .HTMLLinkElement, .HTMLAreaElement }) |i| try accessor(vm, page, i, "relList", getClassList, setClassList, 1);
     for ([_]Interface{ .Element, .ShadowRoot }) |i| try accessor(vm, page, i, "innerHTML", getInnerHtml, setInnerHtml, 0);
@@ -1027,16 +1015,16 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try method(vm, page, .Element, "checkVisibility", checkVisibility, 0, 0);
     for (std.enums.values(Geometry)) |g| {
         const is_offset = std.mem.startsWith(u8, @tagName(g), "offset");
-        try accessor(vm, page, if (is_offset) .HTMLElement else .Element, @tagName(g), geometry, if (g == .scrollTop or g == .scrollLeft) setScroll else null, @backingInt(g));
+        try accessor(vm, page, if (is_offset) .HTMLElement else .Element, @tagName(g), boxMetric, if (g == .scrollTop or g == .scrollLeft) setScroll else null, @backingInt(g));
     }
     try accessor(vm, page, .HTMLElement, "offsetParent", offsetParent, null, 0);
     try method(vm, page, .Element, "scrollTo", scrollTo, 0, 0);
     try method(vm, page, .Element, "scroll", scrollTo, 0, 0);
     try method(vm, page, .Element, "scrollBy", scrollTo, 0, 1);
     try method(vm, page, .Element, "scrollIntoView", scrollIntoView, 0, 0);
-    try method(vm, page, .Element, "setPointerCapture", pointerCapture, 1, 0);
-    try method(vm, page, .Element, "releasePointerCapture", pointerCapture, 1, 0);
-    try method(vm, page, .Element, "hasPointerCapture", hasPointerCapture, 1, 0);
+    try method(vm, page, .Element, "setPointerCapture", helpers.returnUndefined, 1, 0);
+    try method(vm, page, .Element, "releasePointerCapture", helpers.returnUndefined, 1, 0);
+    try method(vm, page, .Element, "hasPointerCapture", helpers.returnFalse, 1, 0);
     try method(vm, page, .Element, "animate", animate, 1, 0);
     try method(vm, page, .Element, "getAnimations", getAnimations, 0, 0);
     for ([_]Interface{ .HTMLElement, .SVGElement }) |i| {
@@ -1067,10 +1055,10 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
         try method(vm, page, i, "checkValidity", validity, 0, 0);
         try method(vm, page, i, "reportValidity", validity, 0, 0);
         try accessor(vm, page, i, "validity", validity, null, 1);
-        try method(vm, page, i, "setCustomValidity", setCustomValidity, 1, 0);
+        try method(vm, page, i, "setCustomValidity", helpers.returnUndefined, 1, 0);
     }
-    try method(vm, page, .HTMLFormElement, "checkValidity", hasAttributesTrue, 0, 0);
-    try method(vm, page, .HTMLFormElement, "reportValidity", hasAttributesTrue, 0, 0);
+    try method(vm, page, .HTMLFormElement, "checkValidity", helpers.returnTrue, 0, 0);
+    try method(vm, page, .HTMLFormElement, "reportValidity", helpers.returnTrue, 0, 0);
     for ([_]Interface{ .HTMLOptionElement, .HTMLLIElement, .HTMLParamElement }) |i| try accessor(vm, page, i, "value", getValue, setValue, 0);
     try accessor(vm, page, .HTMLOptionElement, "form", getForm, null, 0);
     try accessor(vm, page, .HTMLLabelElement, "form", getForm, null, 0);
@@ -1154,10 +1142,6 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
 
 fn labelControl(vm: *Vm, c: *const Call) Error!Value {
     return b.wrapOptional(forms.labelled(try b.thisElement(vm, c)));
-}
-
-fn hasAttributesTrue(_: *Vm, _: *const Call) Error!Value {
-    return .true;
 }
 
 pub fn gaugeShare(n: *const Node) f64 {

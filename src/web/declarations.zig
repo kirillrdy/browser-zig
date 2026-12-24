@@ -1,6 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Page = @import("../Page.zig");
+const loading = @import("loading.zig");
+const geometry = @import("geometry.zig");
 const css = @import("../css/style.zig");
 const parser = @import("../css/parser.zig");
 const js = @import("../js/js.zig");
@@ -338,7 +340,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         .width, .height, .margin_top, .margin_right, .margin_bottom, .margin_left, .padding_top, .padding_right, .padding_bottom, .padding_left, .top, .left, .right, .bottom, .margin, .padding, .transform, .line_height => true,
         else => false,
     };
-    const box = if (needs_box and !before and !after) try page.boxOf(node) else null;
+    const box = if (needs_box and !before and !after) try geometry.boxOf(page, node) else null;
     const reference = if (box) |x| x.width else 0;
     return switch (property) {
         .display => keyword(a, @tagName(s.display)),
@@ -470,7 +472,6 @@ pub const Sheet = struct {
 
     pub fn ensure(s: *Sheet) Allocator.Error!*const parser.Stylesheet {
         if (s.parsed) |p| return p;
-        const loading = @import("loading.zig");
         if (s.resource) |r| if (s.media.len == 0) {
             const p = r.sheet orelse blk: {
                 const ra = r.arena.allocator();
@@ -663,14 +664,14 @@ fn styleSheets(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(n);
     const list = try vm.newArray(&.{});
     var it: ?*Node = n;
-    while (it) |x| : (it = x.following(n)) if (try page.sheetOf(x)) |s| try list.push(&vm.heap, try sheetObject(vm, s));
+    while (it) |x| : (it = x.following(n)) if (try loading.sheetOf(page, x)) |s| try list.push(&vm.heap, try sheetObject(vm, s));
     return .object(list);
 }
 
 pub fn elementSheet(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisNode(vm, c);
     if (!n.isConnected()) return .null;
-    return sheetObject(vm, (try b.pageOfNode(n).sheetOf(n)) orelse return .null);
+    return sheetObject(vm, (try loading.sheetOf(b.pageOfNode(n), n)) orelse return .null);
 }
 
 pub fn install(vm: *Vm, page: *Page) Error!void {

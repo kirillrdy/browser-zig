@@ -130,7 +130,7 @@ pub fn submit(form: *Node, submitter: ?*Node) Error!void {
     const action = form.attr("action") orelse "";
     const base = if (action.len == 0) page.url else action;
     const end = std.mem.findAny(u8, base, "?#") orelse base.len;
-    try page.requestNavigation(try std.fmt.allocPrint(a, "{s}?{s}", .{ base[0..end], query.items }));
+    try page.navigate(try std.fmt.allocPrint(a, "{s}?{s}", .{ base[0..end], query.items }), false);
 }
 
 fn encode(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) std.mem.Allocator.Error!void {

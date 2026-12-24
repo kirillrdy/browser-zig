@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const js = @import("../js/js.zig");
 const Heap = js.Heap;
 const Page = @import("../Page.zig");
+const geometry = @import("geometry.zig");
 const b = @import("bind.zig");
 const Vm = b.Vm;
 const Value = b.Value;
@@ -334,7 +335,7 @@ fn mouseAlias(vm: *Vm, c: *const Call) Error!Value {
     const value = e.fields[mouse.index(if (x) "clientX" else "clientY").?].asNumber();
     if (c.native().magic < 2) return .number(value + page.scroll[if (x) 0 else 1]);
     const node = b.nodeFrom(e.target) orelse return .number(value);
-    const rect = (try b.pageOfNode(node).rectOf(node)) orelse return .number(value);
+    const rect = (try geometry.rectOf(b.pageOfNode(node), node)) orelse return .number(value);
     return .number(value - if (x) rect.x else rect.y);
 }
 

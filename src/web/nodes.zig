@@ -2,6 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("../dom.zig");
 const Page = @import("../Page.zig");
+const loading = @import("loading.zig");
+const geometry = @import("geometry.zig");
 const js = @import("../js/js.zig");
 const selector = @import("../css/selector.zig");
 const TreeBuilder = @import("../html/TreeBuilder.zig");
@@ -681,23 +683,6 @@ fn documentText(vm: *Vm, c: *const Call) Error!Value {
     };
 }
 
-fn hidden(_: *Vm, _: *const Call) Error!Value {
-    return .false;
-}
-
-fn hasFocus(_: *Vm, _: *const Call) Error!Value {
-    return .true;
-}
-
-fn ignore(_: *Vm, c: *const Call) Error!Value {
-    _ = c;
-    return .undefined;
-}
-
-fn setIgnored(_: *Vm, _: *const Call) Error!Value {
-    return .undefined;
-}
-
 fn listOf(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisNode(vm, c);
     const kinds = [_]collections.Filter{ .forms, .images, .links, .scripts, .anchors };
@@ -707,7 +692,7 @@ fn listOf(vm: *Vm, c: *const Call) Error!Value {
 fn elementFromPoint(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisNode(vm, c);
     const page = b.pageOfNode(n);
-    const hit = (try page.hitTest(try b.float(vm, c.arg(0)), try b.float(vm, c.arg(1)))) orelse return if (c.native().magic == 1) .object(try vm.newArray(&.{})) else .null;
+    const hit = (try geometry.hitTest(page, try b.float(vm, c.arg(0)), try b.float(vm, c.arg(1)))) orelse return if (c.native().magic == 1) .object(try vm.newArray(&.{})) else .null;
     var it = hit;
     if (n.data == .document) while (it.topmost().isShadowRoot()) {
         it = it.topmost().host.?;
@@ -725,7 +710,7 @@ fn write(vm: *Vm, c: *const Call) Error!Value {
     var out: std.ArrayList(u8) = .empty;
     for (c.args) |a| try out.appendSlice(page.arena.allocator(), try b.string(vm, a));
     if (c.native().magic == 1) try out.append(page.arena.allocator(), '\n');
-    try page.write(out.items);
+    try loading.write(page, out.items);
     return .undefined;
 }
 
@@ -834,10 +819,6 @@ fn implementation(vm: *Vm, _: *const Call) Error!Value {
     return .object(try vm.newObjectWith(b.pageOf(vm).prototype(.DOMImplementation), .object));
 }
 
-fn hasFeature(_: *Vm, _: *const Call) Error!Value {
-    return .true;
-}
-
 fn getCookie(vm: *Vm, c: *const Call) Error!Value {
     return b.text(vm, b.pageOfNode(try b.thisNode(vm, c)).cookies.items);
 }
@@ -937,14 +918,14 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
 
     for (std.enums.values(DocumentLink)) |l| try accessor(vm, page, .Document, @tagName(l), documentLink, if (l == .body) setBody else null, @backingInt(l));
     try accessor(vm, page, .ShadowRoot, "activeElement", documentLink, null, @backingInt(DocumentLink.activeElement));
-    for (std.enums.values(DocumentText)) |l| try accessor(vm, page, .Document, @tagName(l), documentText, if (l == .designMode or l == .domain) setIgnored else null, @backingInt(l));
+    for (std.enums.values(DocumentText)) |l| try accessor(vm, page, .Document, @tagName(l), documentText, if (l == .designMode or l == .domain) helpers.returnUndefined else null, @backingInt(l));
     for ([_][]const u8{ "forms", "images", "links", "scripts", "anchors" }, 0..) |n, i| try accessor(vm, page, .Document, n, listOf, null, @intCast(i));
     try accessor(vm, page, .Document, "title", getTitle, setTitle, 0);
     try accessor(vm, page, .Document, "cookie", getCookie, setCookie, 0);
-    try accessor(vm, page, .Document, "hidden", hidden, null, 0);
+    try accessor(vm, page, .Document, "hidden", helpers.returnFalse, null, 0);
     try accessor(vm, page, .Document, "implementation", implementation, null, 0);
     try method(vm, page, .DOMImplementation, "createHTMLDocument", createHTMLDocument, 0, 0);
-    try method(vm, page, .DOMImplementation, "hasFeature", hasFeature, 0, 0);
+    try method(vm, page, .DOMImplementation, "hasFeature", helpers.returnTrue, 0, 0);
     try method(vm, page, .Document, "createElement", createElement, 1, 0);
     try method(vm, page, .Document, "createElementNS", createElementNS, 2, 0);
     try method(vm, page, .Document, "createTextNode", createTextNode, 1, 0);
@@ -954,14 +935,14 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try method(vm, page, .Document, "importNode", importNode, 1, 0);
     try method(vm, page, .Document, "adoptNode", adoptNode, 1, 0);
     try method(vm, page, .Document, "getElementsByName", getElementsBy, 1, @backingInt(By.name));
-    try method(vm, page, .Document, "hasFocus", hasFocus, 0, 0);
+    try method(vm, page, .Document, "hasFocus", helpers.returnTrue, 0, 0);
     try method(vm, page, .Document, "write", write, 1, 0);
     try method(vm, page, .Document, "writeln", write, 1, 1);
-    for ([_][]const u8{ "open", "close" }) |n| try method(vm, page, .Document, n, ignore, 0, 0);
+    for ([_][]const u8{ "open", "close" }) |n| try method(vm, page, .Document, n, helpers.returnUndefined, 0, 0);
     try method(vm, page, .Document, "execCommand", execCommand, 1, 0);
-    try method(vm, page, .Document, "queryCommandSupported", hidden, 1, 0);
-    try method(vm, page, .Document, "queryCommandEnabled", hidden, 1, 0);
-    try method(vm, page, .Document, "queryCommandState", hidden, 1, 0);
+    try method(vm, page, .Document, "queryCommandSupported", helpers.returnFalse, 1, 0);
+    try method(vm, page, .Document, "queryCommandEnabled", helpers.returnFalse, 1, 0);
+    try method(vm, page, .Document, "queryCommandState", helpers.returnFalse, 1, 0);
     for ([_]Interface{ .Document, .ShadowRoot }) |i| {
         try method(vm, page, i, "elementFromPoint", elementFromPoint, 2, 0);
         try method(vm, page, i, "elementsFromPoint", elementFromPoint, 2, 1);

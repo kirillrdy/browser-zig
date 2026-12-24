@@ -1,8 +1,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Page = @import("../Page.zig");
+const geometry = @import("geometry.zig");
 const TreeBuilder = @import("../html/TreeBuilder.zig");
 const js = @import("../js/js.zig");
+const helpers = js.helpers;
 const b = @import("bind.zig");
 const tree = @import("tree.zig");
 const forms = @import("forms.zig");
@@ -203,10 +205,6 @@ fn cloneRange(vm: *Vm, c: *const Call) Error!Value {
     return .object((try create(r.page, r.start, r.end)).object.?);
 }
 
-fn detach(_: *Vm, _: *const Call) Error!Value {
-    return .undefined;
-}
-
 fn compareBoundaryPoints(vm: *Vm, c: *const Call) Error!Value {
     const r = try this(vm, c);
     const other = from(c.arg(1)) orelse return vm.throwType("parameter 2 is not of type 'Range'.", .{});
@@ -381,7 +379,7 @@ fn toText(vm: *Vm, c: *const Call) Error!Value {
 
 fn rects(vm: *Vm, c: *const Call) Error!Value {
     const r = try this(vm, c);
-    const list = try r.page.rectsOfRange(b.scratch(vm), r);
+    const list = try geometry.rectsOfRange(r.page, b.scratch(vm), r);
     if (c.native().magic == 1) {
         const out = try vm.newArray(&.{});
         for (list) |x| try out.push(&vm.heap, try elements.rectObject(vm, r.page, x.x, x.y, x.width, x.height));
@@ -565,7 +563,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     for (std.enums.values(Property)) |p| try nodes.accessor(vm, page, .Range, @tagName(p), get, null, @backingInt(p));
     for (std.enums.values(Set)) |p| try nodes.method(vm, page, .Range, @tagName(p), set, if (p == .setStart or p == .setEnd) 2 else 1, @backingInt(p));
     try nodes.method(vm, page, .Range, "cloneRange", cloneRange, 0, 0);
-    try nodes.method(vm, page, .Range, "detach", detach, 0, 0);
+    try nodes.method(vm, page, .Range, "detach", helpers.returnUndefined, 0, 0);
     try nodes.method(vm, page, .Range, "compareBoundaryPoints", compareBoundaryPoints, 2, 0);
     try nodes.method(vm, page, .Range, "comparePoint", comparePoint, 2, 0);
     try nodes.method(vm, page, .Range, "isPointInRange", comparePoint, 2, 1);

@@ -415,7 +415,7 @@ const Drawing = struct {
         defer path.deinit();
         try path.moveTo(.{ r[0], r[1] });
         for ([_]Path.Point{ .{ r[0] + r[2], r[1] }, .{ r[0] + r[2], r[1] + r[3] }, .{ r[0], r[1] + r[3] } }) |q| try path.lineTo(q);
-        d.canvas.clip = d.canvas.clip.intersect(path.extent());
+        d.canvas.clip = d.canvas.clip.intersect(path.bounds());
     }
 
     fn text(d: *Drawing, node: *const Node, transform: Transform, opacity: f32) Allocator.Error!void {

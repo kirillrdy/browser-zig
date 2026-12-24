@@ -187,10 +187,6 @@ fn dialog(vm: *Vm, c: *const Call) Error!Value {
     };
 }
 
-fn nothing(_: *Vm, _: *const Call) Error!Value {
-    return .undefined;
-}
-
 fn getUrl(vm: *Vm, _: *const Call) Error!Value {
     return b.text(vm, b.pageOf(vm).url);
 }
@@ -410,11 +406,11 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
         .{ "alert", .{}, dialog },
         .{ "confirm", .{ .magic = 1 }, dialog },
         .{ "prompt", .{ .magic = 2 }, dialog },
-        .{ "print", .{}, nothing },
-        .{ "focus", .{}, nothing },
-        .{ "blur", .{}, nothing },
-        .{ "close", .{}, nothing },
-        .{ "stop", .{}, nothing },
+        .{ "print", .{}, helpers.returnUndefined },
+        .{ "focus", .{}, helpers.returnUndefined },
+        .{ "blur", .{}, helpers.returnUndefined },
+        .{ "close", .{}, helpers.returnUndefined },
+        .{ "stop", .{}, helpers.returnUndefined },
         .{ "open", .{ .magic = 2 }, dialog },
         .{ "postMessage", .{ .length = 1 }, postTarget },
     });
@@ -438,7 +434,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
 
     const console = try vm.newObject();
     for ([_][]const u8{ "log", "info", "debug", "warn", "dir", "error", "trace" }) |name| try installAll(vm, console, &.{.{ name, .{ .magic = @intFromBool(std.mem.eql(u8, name, "error")) }, log }});
-    for ([_][]const u8{ "assert", "group", "groupCollapsed", "groupEnd", "table", "time", "timeEnd", "timeLog", "count", "countReset", "clear", "timeStamp", "profile", "profileEnd" }) |name| try installAll(vm, console, &.{.{ name, .{}, nothing }});
+    for ([_][]const u8{ "assert", "group", "groupCollapsed", "groupEnd", "table", "time", "timeEnd", "timeLog", "count", "countReset", "clear", "timeStamp", "profile", "profileEnd" }) |name| try installAll(vm, console, &.{.{ name, .{}, helpers.returnUndefined }});
     try vm.define(w, try vm.keyFrom("console"), .object(console), .method);
 }
 

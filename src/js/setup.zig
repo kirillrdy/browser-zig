@@ -9,10 +9,6 @@ const Realm = @import("Realm.zig");
 const function = @import("function.zig");
 const helpers = @import("builtins/helpers.zig");
 
-fn nothing(_: *Vm, _: *const Call) Error!Value {
-    return .undefined;
-}
-
 fn throwTypeError(vm: *Vm, _: *const Call) Error!Value {
     return vm.throwType("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them", .{});
 }
@@ -50,7 +46,7 @@ pub fn newRealm(vm: *Vm) Error!*Realm {
     vm.has_realm = true;
     r.set(.object_prototype, object_prototype);
     const n = try vm.heap.create(function.Native);
-    n.* = .{ .function = nothing, .realm = r };
+    n.* = .{ .function = helpers.returnUndefined, .realm = r };
     const function_prototype = try vm.newCellObject(object_prototype, .native_function, n);
     function_prototype.callable = true;
     r.set(.function_prototype, function_prototype);

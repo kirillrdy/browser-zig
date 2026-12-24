@@ -17,6 +17,7 @@ const Player = @import("media/Player.zig");
 const Engine = @import("web/Engine.zig");
 const Input = @import("web/input.zig");
 const forms = @import("web/forms.zig");
+const geometry = @import("web/geometry.zig");
 
 const Browser = @This();
 
@@ -433,7 +434,7 @@ fn menuArea(b: *Browser) !?Area {
     if (!select.isConnected()) return null;
     const page: *Page = @ptrCast(@alignCast(select.document.page orelse return null));
     if (page.detached) return null;
-    const r = (try page.rectOf(select)) orelse return null;
+    const r = (try geometry.rectOf(page, select)) orelse return null;
     const at = try Input.outside(page, r.x, r.y);
     const list = try Input.options(b.engine.scratch.allocator(), select);
     const bottom: f32 = @floatFromInt(b.window.height);

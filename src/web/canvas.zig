@@ -10,6 +10,7 @@ const Path = @import("../Path.zig");
 const Stroker = @import("../Stroker.zig");
 const Transform = Path.Transform;
 const js = @import("../js/js.zig");
+const helpers = js.helpers;
 const svg = @import("../image/svg.zig");
 const typed_array = js.typed_array;
 const b = @import("bind.zig");
@@ -542,7 +543,7 @@ fn finish(vm: *Vm, c: *const Call) Error!Value {
     switch (@as(Finish, @fromBackingInt(c.native().magic))) {
         .fill => try x.fillPath(path, rule, x.state.fill),
         .stroke => try x.strokePath(path),
-        .clip => x.state.clip = x.state.clip.intersect(path.extent()),
+        .clip => x.state.clip = x.state.clip.intersect(path.bounds()),
     }
     return .undefined;
 }
@@ -559,7 +560,7 @@ fn block(vm: *Vm, c: *const Call) Error!Value {
         .fillRect => try x.fillPath(&path, .nonzero, x.state.fill),
         .strokeRect => try x.strokePath(&path),
         .clearRect => {
-            const r = path.extent().intersect(x.state.clip);
+            const r = path.bounds().intersect(x.state.clip);
             if (r.isEmpty()) return .undefined;
             for (@intCast(r.top)..@intCast(r.bottom)) |y| @memset(x.pixels[y * x.width ..][@intCast(r.left)..@intCast(r.right)], 0);
             x.painted();
@@ -913,10 +914,6 @@ fn isPointInPath(vm: *Vm, c: *const Call) Error!Value {
     return .boolean(try (if (given != null) &own else &x.path).contains(.{ px, py }));
 }
 
-fn createPattern(_: *Vm, _: *const Call) Error!Value {
-    return .null;
-}
-
 fn getCanvas(vm: *Vm, c: *const Call) Error!Value {
     return b.wrap((try this(vm, c)).node);
 }
@@ -944,7 +941,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try nodes.method(vm, page, .CanvasRenderingContext2D, "strokeText", text, 3, 1);
     try nodes.method(vm, page, .CanvasRenderingContext2D, "createLinearGradient", createGradient, 4, 0);
     try nodes.method(vm, page, .CanvasRenderingContext2D, "createRadialGradient", createGradient, 6, 1);
-    try nodes.method(vm, page, .CanvasRenderingContext2D, "createPattern", createPattern, 2, 0);
+    try nodes.method(vm, page, .CanvasRenderingContext2D, "createPattern", helpers.returnNull, 2, 0);
     try nodes.method(vm, page, .CanvasGradient, "addColorStop", addColorStop, 2, 0);
     try nodes.method(vm, page, .CanvasRenderingContext2D, "setLineDash", setLineDash, 1, 0);
     try nodes.method(vm, page, .CanvasRenderingContext2D, "getLineDash", getLineDash, 0, 0);

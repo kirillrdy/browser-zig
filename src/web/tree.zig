@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("../dom.zig");
 const Page = @import("../Page.zig");
+const loading = @import("loading.zig");
 const Cascade = @import("../css/cascade.zig");
 const js = @import("../js/js.zig");
 const Heap = js.Heap;
@@ -372,7 +373,7 @@ fn connectTree(page: *Page, root: *Node) Error!void {
             }
         }
         switch (e.tag) {
-            .script, .style, .link, .iframe, .img, .canvas, .video, .audio, .source => try page.elementConnected(n),
+            .script, .style, .link, .iframe, .img, .canvas, .video, .audio, .source => try loading.elementConnected(page, n, false),
             else => {},
         }
         if (n.shadow) |s| try connectTree(page, s);
@@ -386,7 +387,7 @@ fn disconnectTree(page: *Page, root: *Node) Error!void {
         n.box = null;
         if (n.state) |s| if (s.custom_state == .upgraded) try page.engine.reactions.append(page.engine.gpa, .{ .node = n, .kind = .disconnected });
         switch (e.tag) {
-            .style, .link, .iframe => try page.elementDisconnected(n, root),
+            .style, .link, .iframe => try loading.elementDisconnected(page, n, root),
             else => {},
         }
         if (n.shadow) |s| try disconnectTree(page, s);
@@ -452,7 +453,7 @@ pub fn setAttribute(node: *Node, name: []const u8, value: ?[]const u8) Error!voi
             Cascade.markLayout(node);
             page.needs_layout = true;
         }
-        try page.attributeChanged(node, name, stored);
+        try loading.attributeChanged(page, node, name, stored);
     }
     if (std.mem.startsWith(u8, name, "on")) try events.attributeHandler(page.engine.vm, node, name, stored);
     if (definitionOf(node)) |d| if (d.observes(name)) try page.engine.reactions.append(page.engine.gpa, .{ .node = node, .kind = .attribute, .name = try b.scratch(page.engine.vm).dupe(u8, name), .old = old, .new = stored });

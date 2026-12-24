@@ -692,7 +692,7 @@ fn addSheet(a: Allocator, out: *std.ArrayList(*const css_parser.Stylesheet), s: 
     try out.append(a, parsed);
 }
 
-fn sheetsIn(page: *Page, root: *Node) Allocator.Error![]const *const css_parser.Stylesheet {
+pub fn sheetsIn(page: *Page, root: *Node) Allocator.Error![]const *const css_parser.Stylesheet {
     const a = page.rules_arena.allocator();
     var out: std.ArrayList(*const css_parser.Stylesheet) = .empty;
     var it: ?*Node = root;
@@ -706,10 +706,6 @@ fn sheetsIn(page: *Page, root: *Node) Allocator.Error![]const *const css_parser.
         for (list.items) |sheet| try addSheet(a, &out, sheet, 0);
     };
     return out.items;
-}
-
-pub fn documentSheets(page: *Page) Allocator.Error![]const *const css_parser.Stylesheet {
-    return sheetsIn(page, page.document.root);
 }
 
 pub fn shadowSheets(context: *anyopaque, root: *Node) Allocator.Error![]const *const css_parser.Stylesheet {
@@ -882,8 +878,8 @@ pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void 
         },
         .link => try startSheet(page, node, from_parser),
         .img => try updateImage(page, node),
-        .video, .audio => if (node.attr("src") != null) try media.sourceAdded(page, node),
-        .source => if (node.parent) |parent| if (parent.isTag(.video) or parent.isTag(.audio)) try media.sourceAdded(page, parent),
+        .video, .audio => if (node.attr("src") != null) try media.startLoading(page, node, false),
+        .source => if (node.parent) |parent| if (parent.isTag(.video) or parent.isTag(.audio)) try media.startLoading(page, parent, false),
         .iframe => {
             const child = try replaceFrame(page, node);
             child.loader.builder = .init(child.document, "");
@@ -960,7 +956,7 @@ pub fn attributeChanged(page: *Page, node: *Node, name: []const u8, value: ?[]co
                 try child.show("about:srcdoc", value.?);
             }
         },
-        .video, .audio => if (eql(u8, name, "src") and value != null) try media.sourceChanged(page, node),
+        .video, .audio => if (eql(u8, name, "src") and value != null) try media.startLoading(page, node, true),
         .canvas => if (eql(u8, name, "width") or eql(u8, name, "height")) if (canvas.contextOf(node)) |c| try c.resize(),
         else => {},
     }

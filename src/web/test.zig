@@ -2,6 +2,7 @@ const std = @import("std");
 const Canvas = @import("../Canvas.zig");
 const Library = @import("../font/Library.zig");
 const Page = @import("../Page.zig");
+const geometry = @import("geometry.zig");
 const Painter = @import("../paint.zig").Painter;
 const keys = @import("../keys.zig");
 const Engine = @import("Engine.zig");
@@ -579,7 +580,7 @@ test "random documents survive scripts, layout and painting" {
             _ = h.eval(code.items) catch |err| if (err != error.JsException) return err;
             try page.ensureLayout();
             try std.testing.expect(!std.math.isNan(page.tree.height));
-            _ = try page.hitTest(r.float(f32) * width, r.float(f32) * 80);
+            _ = try geometry.hitTest(page, r.float(f32) * width, r.float(f32) * 80);
             var canvas: Canvas = .init(&pixels, 100, 80);
             var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 0.5 + r.float(f32) * 2, .y = -r.float(f32) * 100 };
             try painter.document(page.tree);

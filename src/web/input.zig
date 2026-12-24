@@ -86,7 +86,7 @@ fn locate(top: *Page, x: f32, y: f32) Error!?Spot {
     var page = top;
     var at: [2]f32 = .{ x, y };
     while (true) {
-        const node = (try page.hitTest(at[0], at[1])) orelse return null;
+        const node = (try geometry.hitTest(page, at[0], at[1])) orelse return null;
         const child = Page.childOf(node) orelse return .{ .page = page, .node = node, .x = at[0], .y = at[1] };
         if (!child.loader.canRender()) return .{ .page = page, .node = node, .x = at[0], .y = at[1] };
         const origin = (try frameOrigin(page, node)) orelse return null;
@@ -96,8 +96,8 @@ fn locate(top: *Page, x: f32, y: f32) Error!?Spot {
 }
 
 fn frameOrigin(page: *Page, node: *Node) Error!?[2]f32 {
-    const r = (try page.rectOf(node)) orelse return null;
-    const box = (try page.boxOf(node)) orelse return null;
+    const r = (try geometry.rectOf(page, node)) orelse return null;
+    const box = (try geometry.boxOf(page, node)) orelse return null;
     const e = box.borders();
     return .{
         r.x + e[3] + box.style.padding[3].resolve(box.width),
@@ -360,7 +360,7 @@ fn extend(i: *Input, page: *Page, at: [2]f32) Error!void {
 }
 
 fn slide(page: *Page, n: *Node, x: f32) Error!void {
-    const r = (try page.rectOf(n)) orelse return;
+    const r = (try geometry.rectOf(page, n)) orelse return;
     const share = std.math.clamp((x - r.x - 8) / @max(1, r.width - 16), 0, 1);
     const least = number(n, "min") orelse 0;
     const most = number(n, "max") orelse 100;
@@ -460,7 +460,7 @@ fn scrollFrom(first: *Page, start: *Node, dx: f32, dy: f32) Error!void {
         var it: ?*Node = from;
         while (it) |n| : (it = n.flatParent()) {
             if (n.data != .element or n.isTag(.html) or n.isTag(.body)) continue;
-            const box = (try page.boxOf(n)) orelse continue;
+            const box = (try geometry.boxOf(page, n)) orelse continue;
             if (!box.clip or !canScroll(box.style)) continue;
             const state = try n.ensureState();
             const before = state.scroll;
@@ -710,7 +710,7 @@ fn moveFocus(i: *Input, page: *Page, forward: bool) Error!void {
         }
         if (!Page.isFocusable(n)) continue;
         if (n.attr("tabindex")) |t| if (std.mem.startsWith(u8, std.mem.trim(u8, t, " "), "-")) continue;
-        if ((try page.rectOf(n)) == null) continue;
+        if ((try geometry.rectOf(page, n)) == null) continue;
         if (first == null) first = n;
         if (passed and next == null) next = n;
         last = n;
@@ -725,7 +725,7 @@ fn moveFocus(i: *Input, page: *Page, forward: bool) Error!void {
 
 fn reveal(page: *Page) Error!void {
     const n = page.document.focused orelse return;
-    const r = (try page.rectOf(n)) orelse return;
+    const r = (try geometry.rectOf(page, n)) orelse return;
     if (r.y < 0 or (r.y + r.height > page.viewport.height and r.height < page.viewport.height)) try page.scrollIntoView(n);
 }
 
@@ -809,7 +809,7 @@ fn moveInEditor(i: *Input, page: *Page, code: u32) Error!void {
                 else => middle,
             };
             const host = Page.editingHost(from.node) orelse return;
-            const area = (try page.rectOf(host)) orelse return;
+            const area = (try geometry.rectOf(page, host)) orelse return;
             to = (try geometry.pointAt(page, std.math.clamp(x, area.x + 1, area.x + area.width - 1), y)) orelse return;
             if (Page.editingHost(to.node) != host) return;
         },

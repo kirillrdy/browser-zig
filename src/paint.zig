@@ -214,7 +214,7 @@ pub const Painter = struct {
             const h: f32 = @floatFromInt(height);
             try corners.moveTo(.{ 0, 0 });
             for ([_]Path.Point{ .{ w, 0 }, .{ w, h }, .{ 0, h } }) |c| try corners.lineTo(c);
-            p.canvas.drawTransformed(.{ .width = width, .height = height, .pixels = pixels }, inverse, corners.extent(), s.opacity);
+            p.canvas.drawTransformed(.{ .width = width, .height = height, .pixels = pixels }, inverse, corners.bounds(), s.opacity);
             // The videos are somewhere in what the layer may cover.
             if (!video_area.isEmpty()) if (p.video_area) |total| {
                 total.* = total.unite(outer.clip);
