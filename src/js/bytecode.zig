@@ -154,6 +154,10 @@ pub const Instruction = packed struct(u64) {
     pub fn index(i: Instruction) u32 {
         return @bitCast(i.bc());
     }
+
+    pub fn cacheIndex(i: Instruction) u32 {
+        return @as(u32, i.x) << 16 | i.c;
+    }
 };
 
 pub const Cache = struct {

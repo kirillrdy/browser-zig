@@ -92,6 +92,7 @@ fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, u
 }
 
 test {
+    _ = @import("base64.zig");
     _ = @import("dom.zig");
     _ = @import("html/entities.zig");
     _ = @import("html/Tokenizer.zig");

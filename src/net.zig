@@ -1,4 +1,5 @@
 const std = @import("std");
+const base64 = @import("base64.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -45,10 +46,8 @@ fn decodeData(arena: Allocator, url: []const u8) !Response {
     const kind = rest[0..comma];
     const text = std.Uri.percentDecodeInPlace(try arena.dupe(u8, rest[comma + 1 ..]));
     if (!std.ascii.endsWithIgnoreCase(kind, ";base64")) return .{ .url = url, .body = text, .content_type = if (kind.len == 0) "text/plain" else kind };
-    const decoder = std.base64.standard_no_pad.decoderWithIgnore(" \t\r\n=");
-    const body = try arena.alloc(u8, decoder.calcSizeUpperBound(text.len));
-    const len = decoder.decode(body, text) catch return error.InvalidUrl;
-    return .{ .url = url, .body = body[0..len], .content_type = kind[0 .. kind.len - ";base64".len] };
+    const body = base64.decode(arena, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidUrl;
+    return .{ .url = url, .body = body, .content_type = kind[0 .. kind.len - ";base64".len] };
 }
 
 pub fn send(arena: Allocator, client: *std.http.Client, options: Request) !Response {

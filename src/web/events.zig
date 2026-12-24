@@ -614,11 +614,10 @@ fn invoke(vm: *Vm, s: *Step, event: Value, e: *Event, capturing: bool) Error!voi
             _ = list.items.orderedRemove(index);
             continue;
         }
+        var callback = list.items.items[index].callback;
         if (l.once) _ = list.items.orderedRemove(index);
         e.in_passive = l.passive;
         defer e.in_passive = false;
-        var callback = list.items.items[@min(index, list.items.items.len -| 1)].callback;
-        if (l.once or list.indexOf(l.id) == null) callback = l.callback;
         if (l.is_handler) {
             if (callback == .undefined) callback = try compileHandler(vm, s, list, l);
             if (!Vm.isCallable(callback)) continue;

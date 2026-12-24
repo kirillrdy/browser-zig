@@ -896,7 +896,7 @@ fn objectLiteral(c: *Compiler, properties: []const ast.Property, out: Register) 
                     const anonymous = p.value.data == .function or p.value.data == .class;
                     const r = if (anonymous) c.temp() else try c.operand(p.value);
                     if (anonymous) try c.named(p.value, r, p.key.name);
-                    try c.emit(.define_field, 0, dst, r, try c.cache16(p.key.name));
+                    try c.emitCached(.define_field, dst, r, p.key.name);
                 } else {
                     const key = c.temp();
                     try c.loadKey(key, p.key);
@@ -917,10 +917,10 @@ fn objectLiteral(c: *Compiler, properties: []const ast.Property, out: Register) 
     try c.emit(.move, 0, out, dst, 0);
 }
 
-fn cache16(c: *Compiler, name: []const u8) Error!Register {
+fn emitCached(c: *Compiler, op: Op, a: Register, b: Register, name: []const u8) Error!void {
     const i = try c.cache(name);
-    if (i > 65535) return c.fail("Function is too large");
-    return @intCast(i);
+    if (i > std.math.maxInt(u24)) return c.fail("Function is too large");
+    try c.emit(op, @intCast(i >> 16), a, b, @truncate(i));
 }
 
 fn method(c: *Compiler, target: Register, key: ast.Key, f: *const ast.Function, flags: u8) Error!void {
@@ -1089,7 +1089,7 @@ fn place(c: *Compiler, n: *const Node) Error!Place {
 
 fn loadPlace(c: *Compiler, p: *Place, dst: Register) Error!void {
     switch (p.*) {
-        .named => |m| try c.emit(.get_property, 0, dst, m.object, try c.cache16(m.name)),
+        .named => |m| try c.emitCached(.get_property, dst, m.object, m.name),
         .indexed => |m| {
             try c.emit(.to_key, 1, m.key, m.key, m.object);
             try c.emit(.get_index, 0, dst, m.object, m.key);
@@ -1105,7 +1105,7 @@ fn loadPlace(c: *Compiler, p: *Place, dst: Register) Error!void {
 
 fn storePlace(c: *Compiler, p: *Place, src: Register) Error!void {
     switch (p.*) {
-        .named => |m| try c.emit(.set_property, 0, m.object, src, try c.cache16(m.name)),
+        .named => |m| try c.emitCached(.set_property, m.object, src, m.name),
         .indexed => |m| try c.emit(.set_index, 0, m.object, m.key, src),
         .private => |m| try c.emit(.set_private, 0, m.object, m.key, src),
         .super => |m| {
@@ -1135,7 +1135,7 @@ fn assign(c: *Compiler, n: *const Node, a: @FieldType(Node.Data, "assign"), dst:
                 const o = try c.stableOperand(m.object, a.value);
                 const v = try c.operand(a.value);
                 c.position = n.pos;
-                try c.emit(.set_property, 0, o, v, try c.cache16(m.name));
+                try c.emitCached(.set_property, o, v, m.name);
                 try c.emit(.move, 0, dst, v, 0);
             } else try c.assignPlace(a, dst),
             .index => |m| if (m.object.data != .super) {
@@ -1254,7 +1254,7 @@ fn member(c: *Compiler, n: *const Node, dst: Register, this: ?Register) Error!vo
     switch (n.data) {
         .member => |m| {
             c.position = n.pos;
-            try c.emit(.get_property, 0, dst, o, try c.cache16(m.name));
+            try c.emitCached(.get_property, dst, o, m.name);
         },
         .index => |m| {
             const k = try c.operand(m.key);
@@ -1449,7 +1449,7 @@ fn destructure(c: *Compiler, target: *const Node, src: Register, mode: Destructu
                 const prepared = try c.preparePlace(p.target);
                 const v = c.temp();
                 if (o.rest == null and p.key == .name) {
-                    try c.emit(.get_property, 0, v, src, try c.cache16(p.key.name));
+                    try c.emitCached(.get_property, v, src, p.key.name);
                 } else {
                     try c.emit(.get_index, 0, v, src, computed orelse @as(Register, @intCast(keys + i)));
                 }

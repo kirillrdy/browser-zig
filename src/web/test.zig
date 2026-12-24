@@ -192,6 +192,55 @@ test "a script reused by another page sees that page's globals" {
     try std.testing.expect(try h.engine.vm.runCode(code, h.engine.vm.realm.this) == .true);
 }
 
+test "a listener added with once runs once, even as the only listener" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 400, 300);
+    try h.expect(
+        \\var log = [], t = new EventTarget();
+        \\t.addEventListener("a", () => log.push("only"), { once: true });
+        \\t.dispatchEvent(new Event("a"));
+        \\t.dispatchEvent(new Event("a"));
+        \\t.addEventListener("a", () => log.push("first"), { once: true });
+        \\t.addEventListener("a", () => log.push("second"));
+        \\t.dispatchEvent(new Event("a"));
+        \\t.dispatchEvent(new Event("a"));
+        \\log.join()
+    , "only,first,second,second");
+}
+
+test "atob decodes padded, unpadded and spaced base64" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 400, 300);
+    try h.expect("[atob('YWI='), atob('YWI'), atob(' YW\\nJj '), atob('/w==').charCodeAt(0), (() => { try { atob('Y') } catch (e) { return e.name } })()].join()", "ab,ab,abc,255,InvalidCharacterError");
+}
+
+test "a function can use more than 65536 properties" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 400, 300);
+    try h.expect(
+        \\const reads = new Function("o", "o.wrong = 0;" + "o.n;".repeat(70000) + "o.right = o.n + 1; const p = { last: o.right }; const { last } = p; return [o.wrong, o.right, p.last, last].join()");
+        \\reads({ n: 1 }) + ";" + reads({ n: 5 })
+    , "0,2,2,2;0,6,6,6");
+}
+
+test "node interfaces without nodes still have prototypes" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 400, 300);
+    try h.expect("['Text', 'Comment', 'CDATASection', 'ProcessingInstruction'].every(n => window[n].prototype instanceof CharacterData)", "true");
+}
+
+test "unhandledrejection fires once per promise, even when its listener rejects another" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<script>var log=[];addEventListener('unhandledrejection',e=>{e.preventDefault();log.push(e.reason);if(e.reason<3)Promise.reject(e.reason+1)});Promise.reject(1);Promise.reject(9)</script>", 400, 300);
+    try h.settle();
+    try h.expect("log.sort().join()", "1,2,3,9");
+}
+
 test "mouse and keyboard reach the page" {
     const h = try Harness.init();
     defer h.deinit();

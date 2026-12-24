@@ -56,6 +56,7 @@ prelude: ?*Code = null,
 pixel_ratio: f32 = 1,
 next_frame: f64 = 0,
 reporting: bool = false,
+notifying: bool = false,
 navigation: ?Navigation = null,
 address_changed: bool = false,
 quiet: bool = false,
@@ -362,9 +363,13 @@ pub fn callback(e: *Engine, f: Value, this: Value, args: []const Value) Error!?V
 pub fn checkpoint(e: *Engine) Error!void {
     if (e.vm.depth != 0) return;
     try e.vm.runJobs();
-    if (e.rejections.items.len == 0) return;
-    const list = try e.scratch.allocator().dupe(Value, e.rejections.items);
-    for (list) |v| {
+    if (e.rejections.items.len == 0 or e.notifying) return;
+    e.notifying = true;
+    defer e.notifying = false;
+    const count = e.rejections.items.len;
+    defer e.rejections.replaceRangeAssumeCapacity(0, count, &.{});
+    for (0..count) |i| {
+        const v = e.rejections.items[i];
         const p = js.promise.of(v.asObject());
         if (p.handled) continue;
         const page = pageOfRealm(e.vm.realm) orelse continue;
@@ -374,7 +379,6 @@ pub fn checkpoint(e: *Engine) Error!void {
         }
         e.print("error", try std.fmt.allocPrint(e.scratch.allocator(), "Uncaught (in promise) {s}", .{try e.describe(p.result, 0)}));
     }
-    e.rejections.clearRetainingCapacity();
 }
 
 fn pageOfRealm(realm: *js.Realm) ?*Page {
@@ -653,6 +657,10 @@ pub fn turn(e: *Engine) Error!void {
         try e.runTask(t);
     }
     try e.runTimers();
+    if (e.rejections.items.len > 0) if (e.top) |page| {
+        e.enter(page);
+        try e.checkpoint();
+    };
     if (e.wantsFrame() and e.now() >= e.next_frame) try e.frame();
 }
 
@@ -735,7 +743,7 @@ fn frame(e: *Engine) Error!void {
 }
 
 pub fn timeout(e: *const Engine) ?f64 {
-    if (e.tasks.items.len > 0 or e.dead.items.len > 0) return 0;
+    if (e.tasks.items.len > 0 or e.dead.items.len > 0 or e.rejections.items.len > 0) return 0;
     var at: ?f64 = null;
     if (e.earliest()) |i| at = e.timers.items[i].at;
     if (e.wantsFrame()) at = @min(at orelse e.next_frame, e.next_frame);

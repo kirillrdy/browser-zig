@@ -21,7 +21,7 @@ const helpers = js.helpers;
 
 pub const Interface = enum {
     // zig fmt: off
-    EventTarget, Node, Window, Document, HTMLDocument, DocumentFragment, ShadowRoot, CharacterData, Text, CDATASection, Comment, DocumentType, Element,
+    EventTarget, Node, Window, Document, HTMLDocument, DocumentFragment, ShadowRoot, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, Element,
     HTMLElement, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGGElement, SVGPathElement, SVGRectElement, SVGCircleElement, SVGLineElement, SVGTextContentElement, SVGTextElement, MathMLElement,
     HTMLUnknownElement, HTMLHtmlElement, HTMLHeadElement, HTMLBodyElement, HTMLTitleElement, HTMLBaseElement, HTMLLinkElement, HTMLMetaElement, HTMLStyleElement,
     HTMLHeadingElement, HTMLParagraphElement, HTMLHRElement, HTMLPreElement, HTMLQuoteElement, HTMLOListElement, HTMLUListElement, HTMLMenuElement, HTMLLIElement, HTMLDListElement, HTMLDivElement,
@@ -42,7 +42,7 @@ fn parentOf(i: Interface) ?Interface {
         .Document, .DocumentFragment, .CharacterData, .DocumentType, .Element, .Attr => .Node,
         .HTMLDocument => .Document,
         .ShadowRoot => .DocumentFragment,
-        .Text, .Comment => .CharacterData,
+        .Text, .Comment, .ProcessingInstruction => .CharacterData,
         .CDATASection => .Text,
         .HTMLElement, .SVGElement, .MathMLElement => .Element,
         .SVGGraphicsElement => .SVGElement,

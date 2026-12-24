@@ -1,4 +1,5 @@
 const std = @import("std");
+const base64 = @import("../base64.zig");
 const media = @import("../css/media.zig");
 const Page = @import("../Page.zig");
 const js = @import("../js/js.zig");
@@ -109,12 +110,12 @@ fn encodeBase64(vm: *Vm, c: *const Call) Error!Value {
 fn decodeBase64(vm: *Vm, c: *const Call) Error!Value {
     const a = b.scratch(vm);
     const text = try b.string(vm, c.arg(0));
-    const decoder = std.base64.standard_no_pad.decoderWithIgnore(" \t\r\n\x0c=");
-    const failed = "The string to be decoded is not correctly encoded.";
-    const bytes = try a.alloc(u8, decoder.calcSizeUpperBound(text.len));
-    const n = decoder.decode(bytes, text) catch return b.throwDom(vm, "InvalidCharacterError", failed, .{});
-    var out: std.ArrayList(u8) = try .initCapacity(a, n * 2);
-    for (bytes[0..n]) |x| {
+    const bytes = base64.decode(a, text) catch |err| switch (err) {
+        error.OutOfMemory => |e| return e,
+        error.InvalidBase64 => return b.throwDom(vm, "InvalidCharacterError", "The string to be decoded is not correctly encoded.", .{}),
+    };
+    var out: std.ArrayList(u8) = try .initCapacity(a, bytes.len * 2);
+    for (bytes) |x| {
         var buffer: [2]u8 = undefined;
         out.appendSliceAssumeCapacity(buffer[0 .. std.unicode.utf8Encode(x, &buffer) catch unreachable]);
     }

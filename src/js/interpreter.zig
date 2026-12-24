@@ -139,7 +139,7 @@ fn execute(vm: *Vm) Error!Value {
             .declare_global => try declareGlobal(vm, code.caches[i.index()].key, i.x, regs[i.a]),
             .get_property => {
                 const base = regs[i.b];
-                const cache = &code.caches[i.c];
+                const cache = &code.caches[i.cacheIndex()];
                 if (base.isObject()) {
                     const o = base.asObject();
                     if (o.shape == cache.shape) {
@@ -169,7 +169,7 @@ fn execute(vm: *Vm) Error!Value {
             },
             .set_property => {
                 const base = regs[i.a];
-                const cache = &code.caches[i.c];
+                const cache = &code.caches[i.cacheIndex()];
                 if (base.isObject()) {
                     const o = base.asObject();
                     if (o.shape == cache.shape) {
@@ -662,7 +662,7 @@ fn execute(vm: *Vm) Error!Value {
             },
             .define_field => {
                 const o = regs[i.a].asObject();
-                const cache = &code.caches[i.c];
+                const cache = &code.caches[i.cacheIndex()];
                 if (o.shape == cache.shape) {
                     try o.reserveSlots(&vm.heap, cache.slot + 1);
                     o.shape = cache.next_shape.?;
