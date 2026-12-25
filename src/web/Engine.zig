@@ -7,6 +7,7 @@ const css = @import("../css/style.zig");
 const selector = @import("../css/selector.zig");
 const Image = @import("../Image.zig");
 const net = @import("../net.zig");
+const Cookies = @import("../Cookies.zig");
 const Page = @import("../Page.zig");
 const loading = @import("loading.zig");
 const js = @import("../js/js.zig");
@@ -68,8 +69,24 @@ last_error: f64 = 0,
 quit: bool = false,
 full_layout: bool = false,
 sound: ?*const Player.Sound = null,
+cookies: Cookies,
 
-pub const Navigation = union(enum) { url: []const u8, replace: []const u8, reload, traverse: i32 };
+pub const Navigation = union(enum) { push: Destination, replace: Destination, reload, traverse: i32 };
+
+/// Where a page is loaded from.
+pub const Destination = struct {
+    url: []const u8,
+    post: ?net.Post = null,
+    /// The address of the page that leads here, or null if the user does.
+    initiator: ?[]const u8 = null,
+
+    pub fn request(d: *const Destination, headers: *[1]std.http.Header) net.Request {
+        const clean, _ = net.splitFragment(d.url);
+        const post = d.post orelse return .{ .url = clean, .initiator = d.initiator };
+        headers[0] = .{ .name = "content-type", .value = post.content_type };
+        return .{ .url = clean, .method = "POST", .body = post.body, .headers = headers, .initiator = d.initiator };
+    }
+};
 
 const Blob = struct { bytes: []const u8, content_type: []const u8 };
 
@@ -141,7 +158,7 @@ pub const Resource = struct {
     }
 
     fn load(r: *Resource) void {
-        r.response = net.send(r.arena.allocator(), r.engine.client, r.request) catch |err| blk: {
+        r.response = net.send(r.arena.allocator(), r.engine.client, &r.engine.cookies, r.request) catch |err| blk: {
             r.failure = err;
             break :blk null;
         };
@@ -170,7 +187,7 @@ const ScriptRequest = struct {
     engine: *Engine,
     page: *Page,
     callback: Value,
-    is_cross_origin: bool,
+    credentials: net.Credentials,
     origin: []const u8,
 
     fn destroy(s: *ScriptRequest) void {
@@ -203,6 +220,7 @@ pub fn create(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, w
         .names = undefined,
         .user_agent = undefined,
         .quirky_user_agent = undefined,
+        .cookies = .{ .gpa = gpa, .io = io },
     };
     const a = e.permanent.allocator();
     e.user_agent = try css_parser.parseStylesheet(a, ua_css);
@@ -275,6 +293,7 @@ pub fn destroy(e: *Engine) void {
     e.rejections.deinit(gpa);
     e.scratch.deinit();
     e.permanent.deinit();
+    e.cookies.deinit();
     gpa.destroy(e);
 }
 
@@ -455,7 +474,15 @@ pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) 
     const r = try e.gpa.create(Resource);
     r.* = .{ .engine = e, .arena = .init(e.gpa), .request = undefined, .cached = use_cache };
     const a = r.arena.allocator();
-    r.request = .{ .url = try a.dupe(u8, options.url), .method = try a.dupe(u8, options.method), .body = if (options.body) |b| try a.dupe(u8, b) else null };
+    r.request = options;
+    r.request.url = try a.dupe(u8, options.url);
+    r.request.method = try a.dupe(u8, options.method);
+    if (options.body) |b| r.request.body = try a.dupe(u8, b);
+    if (options.initiator) |i| r.request.initiator = try a.dupe(u8, i);
+    if (!options.is_navigation) {
+        r.request.initiator = try a.dupe(u8, options.initiator orelse waiter.page.ownUrl());
+        r.request.is_third_party = try waiter.page.isThirdParty();
+    }
     const headers = try a.alloc(std.http.Header, options.headers.len);
     for (headers, options.headers) |*to, from| to.* = .{ .name = try a.dupe(u8, from.name), .value = try a.dupe(u8, from.value) };
     r.request.headers = headers;
@@ -552,19 +579,17 @@ pub fn forget(e: *Engine, page: *Page) void {
 
 pub fn request(e: *Engine, page: *Page, options: net.Request, f: Value) Error!void {
     const a = e.scratch.allocator();
-    const own = (try url_parser.parse(a, page.url, null)) orelse return;
+    const own = (try url_parser.parse(a, page.ownUrl(), null)) orelse return;
     const target = (try url_parser.parse(a, options.url, null)) orelse return;
     const own_origin = try own.origin(a);
     const is_local = std.mem.eql(u8, target.scheme, "data:") or std.mem.eql(u8, target.scheme, "blob:");
     const cross = !is_local and !(std.mem.eql(u8, own.scheme, "file:") and std.mem.eql(u8, target.scheme, "file:")) and !std.mem.eql(u8, own_origin, try target.origin(a));
     const s = try e.gpa.create(ScriptRequest);
-    s.* = .{ .engine = e, .page = page, .callback = f, .is_cross_origin = cross, .origin = try e.gpa.dupe(u8, own_origin) };
+    s.* = .{ .engine = e, .page = page, .callback = f, .credentials = options.credentials, .origin = try e.gpa.dupe(u8, own_origin) };
     try e.requests.append(e.gpa, s);
     var actual = options;
     if (!net.mayAccess(page.url, options.url) or (cross and !isSimple(options))) actual.url = "blob:refused";
-    if (cross and actual.url.ptr == options.url.ptr) {
-        actual.headers = try std.mem.concat(a, std.http.Header, &.{ options.headers, &.{.{ .name = "origin", .value = own_origin }} });
-    }
+    actual.is_script = true;
     _ = try e.fetch(actual, .{ .page = page, .context = s, .notify = answerRequest }, false);
 }
 
@@ -583,16 +608,25 @@ fn isSimple(options: net.Request) bool {
     return true;
 }
 
-fn mayRead(s: *const ScriptRequest, response: net.Response) bool {
-    if (!s.is_cross_origin) return true;
+fn mayRead(s: *const ScriptRequest, response: net.Response) Allocator.Error!bool {
+    if (!std.ascii.startsWithIgnoreCase(response.url, "http")) return true;
+    const a = s.engine.scratch.allocator();
+    if (try url_parser.parse(a, response.url, null)) |from| if (std.mem.eql(u8, try from.origin(a), s.origin)) return true;
+    var allows_origin = false;
+    var allows_everyone = false;
+    var allows_credentials = false;
     var lines = std.mem.splitSequence(u8, response.headers, "\r\n");
     while (lines.next()) |line| {
-        const name, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
-        if (!std.ascii.eqlIgnoreCase(name, "access-control-allow-origin")) continue;
-        const allowed = std.mem.trim(u8, value, " ");
-        return std.mem.eql(u8, allowed, "*") or std.mem.eql(u8, allowed, s.origin);
+        const name, const text = std.mem.cutScalar(u8, line, ':') orelse continue;
+        const value = std.mem.trim(u8, text, " ");
+        if (std.ascii.eqlIgnoreCase(name, "access-control-allow-origin")) {
+            allows_origin = std.mem.eql(u8, value, s.origin);
+            allows_everyone = std.mem.eql(u8, value, "*");
+        } else if (std.ascii.eqlIgnoreCase(name, "access-control-allow-credentials")) {
+            allows_credentials = std.mem.eql(u8, value, "true");
+        }
     }
-    return false;
+    return if (s.credentials == .include) allows_origin and allows_credentials else allows_origin or allows_everyone;
 }
 
 fn answerRequest(context: *anyopaque, r: *Resource) Error!void {
@@ -600,7 +634,7 @@ fn answerRequest(context: *anyopaque, r: *Resource) Error!void {
     const e = s.engine;
     const vm = e.vm;
     const f = s.callback;
-    const readable = if (r.response) |response| mayRead(s, response) else false;
+    const readable = if (r.response) |response| try mayRead(s, response) else false;
     s.destroy();
     if (!readable) {
         _ = try e.callback(f, .undefined, &.{.object(try vm.newArray(&.{.false}))});
@@ -757,15 +791,15 @@ pub fn timeout(e: *const Engine) ?f64 {
 }
 
 pub fn open(e: *Engine, url: []const u8, viewport: css.Viewport) Error!*Page {
-    const page = try e.prepare(url, viewport);
+    const page = try e.prepare(.{ .url = url }, viewport);
     e.show(page);
     return page;
 }
 
-pub fn prepare(e: *Engine, url: []const u8, viewport: css.Viewport) Error!*Page {
+pub fn prepare(e: *Engine, to: Destination, viewport: css.Viewport) Error!*Page {
     e.vm.enterNative();
     const page = try Page.create(e, null, null, viewport);
-    try page.open(url);
+    try page.open(to);
     return page;
 }
 

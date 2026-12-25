@@ -25,6 +25,7 @@ Optimized builds take minutes rather than seconds.
 - **[Speedometer 3.1](https://browserbench.org/Speedometer3.1/)**, all 20 default suites, scoring 11.7 without a JIT (`-Doptimize=fast`)
 - **WebAssembly**, enough for the documentation that `zig std` serves
 - **YouTube**, decoding VP9 and Opus itself, for about the first minute of a video: after that its servers stop sending
+- **Signing in** to sites that use forms and cookies, but not to Google, which refuses this browser
 
 ## Testing
 
@@ -39,7 +40,7 @@ pixels wide, and diff it with one from Chromium:
 
 ## Not there yet
 
-- Tabs, sending cookies, a disk cache, the system clipboard, keyboard layouts other than US
+- Tabs, a disk cache, the system clipboard, keyboard layouts other than US
 - A JavaScript JIT, most of `Intl`, WebAssembly SIMD and threads
 - WebGL, workers, web sockets, multi-column layout
 - WebP, GIF and AVIF images, and video or audio other than 8-bit VP9 and Opus in WebM

@@ -36,7 +36,8 @@ pub fn main(init: std.process.Init) !void {
     const url = try net.fromUserInput(gpa, io, input);
     defer gpa.free(url);
 
-    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    // Sites that sign users in send more headers than fit in the default size.
+    var client: std.http.Client = .{ .allocator = gpa, .io = io, .read_buffer_size = 64 * 1024 };
     defer client.deinit();
     defer for ([_]?*std.http.Client.Proxy{ client.http_proxy, client.https_proxy }) |proxy| if (proxy) |p| {
         if (p.authorization) |a| gpa.free(a);
@@ -56,7 +57,14 @@ pub fn main(init: std.process.Init) !void {
     defer window.close();
     var path_buffer: [Io.net.UnixAddress.max_len]u8 = undefined;
     const sound = Player.Sound.find(io, init.environ_map, &path_buffer);
-    try Browser.run(gpa, io, &client, lib, window, if (sound) |*s| s else null, url);
+    const cookies_path = try cookiesPath(gpa, init.environ_map);
+    defer if (cookies_path) |p| gpa.free(p);
+    try Browser.run(gpa, io, &client, lib, window, if (sound) |*s| s else null, cookies_path, url);
+}
+
+fn cookiesPath(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) !?[]const u8 {
+    if (environ.get("XDG_DATA_HOME")) |data| if (std.fs.path.isAbsolute(data)) return try std.fs.path.join(gpa, &.{ data, "browser-zig", "cookies" });
+    return try std.fs.path.join(gpa, &.{ environ.get("HOME") orelse return null, ".local/share/browser-zig/cookies" });
 }
 
 fn screenshot(gpa: std.mem.Allocator, io: Io, client: *std.http.Client, lib: *Library, url: []const u8, path: []const u8) !void {
@@ -131,6 +139,7 @@ test {
     _ = @import("Canvas.zig");
     _ = @import("layout.zig");
     _ = @import("net.zig");
+    _ = @import("Cookies.zig");
     _ = @import("Page.zig");
     _ = @import("Browser.zig");
     _ = @import("keys.zig");

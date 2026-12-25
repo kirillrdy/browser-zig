@@ -53,6 +53,17 @@ const Harness = struct {
         return error.NeverLoaded;
     }
 
+    fn load(h: *Harness, to: Engine.Destination) !void {
+        const page = try h.engine.prepare(to, .{ .width = 400, .height = 300 });
+        h.engine.show(page);
+        for (0..1000) |_| {
+            try h.settle();
+            if (page.loader.phase == .complete) return;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+        return error.NeverLoaded;
+    }
+
     fn playUntilEnd(h: *Harness) !void {
         for (0..2000) |_| {
             try h.engine.turn();
@@ -761,4 +772,97 @@ test "history methods act on the history they are called on" {
     , 400, 300);
     try h.settle();
     try h.expect("log.join()", "#b,1,,0,TypeError");
+}
+
+/// Signs users in: it hands out cookies on the way through redirects, and answers with what it was sent.
+fn serveSignIn(server: *std.Io.net.Server) void {
+    while (true) {
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var in_buffer: [4096]u8 = undefined;
+        var out_buffer: [4096]u8 = undefined;
+        var in = stream.reader(io, &in_buffer);
+        var out = stream.writer(io, &out_buffer);
+        var http: std.http.Server = .init(&in.interface, &out.interface);
+        answerSignIn(&http) catch {};
+    }
+}
+
+fn answerSignIn(http: *std.http.Server) !void {
+    var request = try http.receiveHead();
+    var target_buffer: [100]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buffer, "{s}", .{request.head.target});
+    var seen_buffer: [1000]u8 = undefined;
+    var seen: std.Io.Writer = .fixed(&seen_buffer);
+    try seen.print("{t}", .{request.head.method});
+    var headers = request.iterateHeaders();
+    while (headers.next()) |h| {
+        for ([_][]const u8{ "cookie", "content-type" }) |name| if (std.ascii.eqlIgnoreCase(h.name, name)) try seen.print("|{s}", .{h.value});
+        if (std.ascii.eqlIgnoreCase(h.name, "origin")) try seen.writeAll("|from page");
+    }
+    if (request.head.method == .POST) {
+        var buffer: [100]u8 = undefined;
+        const body = try request.readerExpectNone(&buffer).allocRemaining(gpa, .limited(1000));
+        defer gpa.free(body);
+        try seen.print("|{s}", .{body});
+    }
+    if (std.mem.eql(u8, target, "/")) return request.respond(
+        \\<form method=post action=/check><input name=user value="a b&c"><textarea name=t>é</textarea><button id=go name=how value=1>Go</button></form>
+        \\<script>document.cookie = "script=1"; document.cookie = "hidden=0; HttpOnly"</script>
+    , .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "text/html" }} });
+    if (std.mem.eql(u8, target, "/check")) {
+        const session = try std.fmt.allocPrint(gpa, "got={x}", .{seen.buffered()});
+        defer gpa.free(session);
+        return request.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &.{
+            .{ .name = "location", .value = "/step" },
+            .{ .name = "set-cookie", .value = "session=2; HttpOnly" },
+            .{ .name = "set-cookie", .value = session },
+        } });
+    }
+    if (std.mem.eql(u8, target, "/step")) return request.respond("", .{ .status = .see_other, .keep_alive = false, .extra_headers = &.{
+        .{ .name = "location", .value = "home" },
+        .{ .name = "set-cookie", .value = "got=; Max-Age=0" },
+        .{ .name = "set-cookie", .value = "form=" },
+    } });
+    try request.respond(seen.buffered(), .{ .keep_alive = false, .extra_headers = &.{
+        .{ .name = "content-type", .value = "text/plain" },
+        .{ .name = "set-cookie", .value = "late=3; HttpOnly" },
+    } });
+}
+
+test "forms that are posted sign in with cookies set by redirects" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    var serving = try io.concurrent(serveSignIn, .{&server});
+    defer {
+        serving.cancel(io);
+        server.deinit(io);
+    }
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    try h.expect("document.cookie", "script=1");
+
+    _ = try h.eval("go.click()");
+    const wanted = h.engine.navigation.?.push;
+    try std.testing.expectEqualStrings("user=a+b%26c&t=%C3%A9&how=1", wanted.post.?.body);
+    try std.testing.expectEqualStrings("application/x-www-form-urlencoded", wanted.post.?.content_type);
+    h.engine.navigation = null;
+    try h.load(wanted);
+    try h.expect("location.pathname + ' ' + document.body.textContent.trim()", "/home GET|script=1; session=2; form=");
+    try h.expect("document.cookie", "script=1; form=");
+
+    _ = try h.eval(
+        \\var log = [];
+        \\(async () => { for (const credentials of ["omit", "same-origin"]) {
+        \\  const r = await fetch("/echo", { method: "POST", body: "x", headers: { "content-type": "a/b", cookie: "fake=1" }, credentials });
+        \\  log.push(await r.text(), r.headers.get("set-cookie")); } log.push("done"); })()
+    );
+    for (0..500) |_| {
+        try h.settle();
+        if (std.mem.eql(u8, try h.eval("log.at(-1)"), "done")) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try h.expect("log.join()", "POST|a/b|from page|x,,POST|a/b|from page|script=1; session=2; form=; late=3|x,,done");
 }

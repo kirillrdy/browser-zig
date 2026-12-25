@@ -6,6 +6,7 @@ const js = @import("../js/js.zig");
 const b = @import("bind.zig");
 const events = @import("events.zig");
 const tree = @import("tree.zig");
+const url_parser = @import("url.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Error = b.Error;
@@ -104,10 +105,15 @@ pub fn requestSubmit(form: *Node, submitter: ?*Node) Error!void {
 
 pub fn submit(form: *Node, submitter: ?*Node) Error!void {
     const page = b.pageOfNode(form);
-    const method = form.attr("method") orelse "get";
-    if (!std.ascii.eqlIgnoreCase(method, "get")) return;
+    const method = attributeOf(form, submitter, "method", "formmethod") orelse "get";
+    if (std.ascii.eqlIgnoreCase(method, "dialog")) return;
+    const is_post = std.ascii.eqlIgnoreCase(method, "post");
+    const is_multipart = is_post and std.ascii.eqlIgnoreCase(attributeOf(form, submitter, "enctype", "formenctype") orelse "", "multipart/form-data");
     const a = b.scratch(page.engine.vm);
-    var query: std.ArrayList(u8) = .empty;
+    var random: [16]u8 = undefined;
+    page.engine.io.random(&random);
+    const boundary = try std.fmt.allocPrint(a, "----form{x}", .{&random});
+    var data: std.ArrayList(u8) = .empty;
     var it: ?*Node = form.following(form);
     while (it) |n| : (it = n.following(form)) {
         const name = n.attr("name") orelse continue;
@@ -122,15 +128,50 @@ pub fn submit(form: *Node, submitter: ?*Node) Error!void {
             .select, .textarea => {},
             else => continue,
         }
-        if (query.items.len > 0) try query.append(a, '&');
-        try encode(a, &query, name);
-        try query.append(a, '=');
-        try encode(a, &query, try valueOf(a, n));
+        const value = try withFullNewlines(a, try valueOf(a, n));
+        if (is_multipart) {
+            try data.print(a, "--{s}\r\nContent-Disposition: form-data; name=\"", .{boundary});
+            for (name) |c| switch (c) {
+                '"', '\r', '\n' => try data.print(a, "%{X:0>2}", .{c}),
+                else => try data.append(a, c),
+            };
+            try data.print(a, "\"\r\n\r\n{s}\r\n", .{value});
+            continue;
+        }
+        if (data.items.len > 0) try data.append(a, '&');
+        try encode(a, &data, name);
+        try data.append(a, '=');
+        try encode(a, &data, value);
     }
-    const action = form.attr("action") orelse "";
-    const base = if (action.len == 0) page.url else action;
-    const end = std.mem.findAny(u8, base, "?#") orelse base.len;
-    try page.navigate(try std.fmt.allocPrint(a, "{s}?{s}", .{ base[0..end], query.items }), false);
+    if (is_multipart) try data.print(a, "--{s}--\r\n", .{boundary});
+    const action = attributeOf(form, submitter, "action", "formaction") orelse "";
+    const url = (try url_parser.parse(a, if (action.len == 0) page.url else action, page.base_url)) orelse return;
+    const target = page.targetOf(form);
+    if (is_post) return target.navigateFrom(page, try url.format(a), .{
+        .body = data.items,
+        .content_type = if (is_multipart) try std.fmt.allocPrint(a, "multipart/form-data; boundary={s}", .{boundary}) else "application/x-www-form-urlencoded",
+    }, false);
+    var with_query = url;
+    with_query.fragment = "";
+    with_query.query = try std.fmt.allocPrint(a, "?{s}", .{data.items});
+    try target.navigateFrom(page, try with_query.format(a), null, false);
+}
+
+/// An attribute of a form, unless the button that submits it has its own.
+fn attributeOf(form: *const Node, submitter: ?*const Node, name: []const u8, own_name: []const u8) ?[]const u8 {
+    if (submitter) |s| if (s.attr(own_name)) |v| return v;
+    return form.attr(name);
+}
+
+fn withFullNewlines(a: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (std.mem.findAny(u8, text, "\r\n") == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    for (text, 0..) |c, i| switch (c) {
+        '\r' => try out.appendSlice(a, "\r\n"),
+        '\n' => if (i == 0 or text[i - 1] != '\r') try out.appendSlice(a, "\r\n"),
+        else => try out.append(a, c),
+    };
+    return out.items;
 }
 
 fn encode(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) std.mem.Allocator.Error!void {

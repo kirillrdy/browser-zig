@@ -42,6 +42,7 @@ needs_paint: bool = true,
 content: u32 = 0,
 video_area: Canvas.Rect = .empty,
 quit: bool = false,
+save_cookies_at: f64 = 0,
 
 address: TextField = .{},
 address_focused: bool = false,
@@ -70,7 +71,7 @@ const Navigation = union(enum) {
 
 const Target = enum { back, forward, reload, address, scrollbar, content, menu };
 
-pub fn run(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, url: []const u8) !void {
+pub fn run(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, cookies_path: ?[]const u8, url: []const u8) !void {
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
     const wake: posix.fd_t = @intCast(rc);
@@ -78,10 +79,25 @@ pub fn run(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, wind
     const engine = try Engine.create(gpa, io, client, lib, wake);
     defer engine.destroy();
     engine.sound = sound;
+    engine.cookies.path = cookies_path;
+    engine.cookies.load() catch |err| {
+        std.log.err("cannot read {s}: {s}", .{ cookies_path.?, @errorName(err) });
+        engine.cookies.path = null;
+    };
+    defer saveCookies(engine);
     var b: Browser = .{ .gpa = gpa, .io = io, .lib = lib, .window = window, .wake = wake, .engine = engine, .input = .{ .engine = engine } };
     defer b.deinit();
-    try b.navigate(url, .push);
-    while (!b.quit) try b.step();
+    try b.navigate(.{ .url = url }, .push);
+    while (!b.quit) {
+        try b.step();
+        if (engine.now() < b.save_cookies_at) continue;
+        b.save_cookies_at = engine.now() + 3000;
+        saveCookies(engine);
+    }
+}
+
+fn saveCookies(engine: *Engine) void {
+    engine.cookies.save() catch |err| std.log.err("cannot write {s}: {s}", .{ engine.cookies.path.?, @errorName(err) });
 }
 
 fn deinit(b: *Browser) void {
@@ -202,11 +218,11 @@ fn resized(b: *Browser) !void {
     if (b.next) |n| try n.page.setViewport(b.viewport());
 }
 
-fn navigate(b: *Browser, url: []const u8, navigation: Navigation) !void {
+fn navigate(b: *Browser, to: Engine.Destination, navigation: Navigation) !void {
     b.stopLoading();
-    const page = try b.engine.prepare(url, b.viewport());
+    const page = try b.engine.prepare(to, b.viewport());
     b.next = .{ .page = page, .navigation = navigation };
-    if (!b.address_focused) try b.address.set(b.gpa, url);
+    if (!b.address_focused) try b.address.set(b.gpa, to.url);
     b.needs_paint = true;
 }
 
@@ -221,8 +237,8 @@ fn follow(b: *Browser) !void {
     if (b.engine.navigation) |wanted| {
         b.engine.navigation = null;
         switch (wanted) {
-            .url => |url| try b.navigate(url, .push),
-            .replace => |url| try b.navigate(url, .replace),
+            .push => |to| try b.navigate(to, .push),
+            .replace => |to| try b.navigate(to, .replace),
             .reload => try b.reload(),
             .traverse => |delta| try b.travel(delta),
         }
@@ -297,13 +313,13 @@ fn travel(b: *Browser, delta: i32) !void {
     const outer = @as(i64, @intCast(b.history_index)) + delta;
     if (outer < 0 or outer >= b.history.items.len) return;
     const index: usize = @intCast(outer);
-    try b.navigate(b.history.items[index].url, .{ .traverse = index });
+    try b.navigate(.{ .url = b.history.items[index].url }, .{ .traverse = index });
 }
 
 fn reload(b: *Browser) !void {
     b.saveScroll();
     b.engine.clearCache();
-    if (b.history.items.len > 0) try b.navigate(b.history.items[b.history_index].url, .{ .traverse = b.history_index });
+    if (b.history.items.len > 0) try b.navigate(.{ .url = b.history.items[b.history_index].url }, .{ .traverse = b.history_index });
 }
 
 fn viewport(b: *Browser) css.Viewport {
@@ -511,7 +527,7 @@ fn addressKey(b: *Browser, code: u32) !void {
             if (fragment != null) if (b.current()) |page| if (std.mem.eql(u8, clean, net.splitFragment(page.url)[0])) {
                 return page.navigate(url, false);
             };
-            try b.navigate(url, .push);
+            try b.navigate(.{ .url = url }, .push);
         },
         keys.esc => {
             b.address_focused = false;

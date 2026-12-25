@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const dom = @import("dom.zig");
 const Node = dom.Node;
 const net = @import("net.zig");
+const Cookies = @import("Cookies.zig");
 const css = @import("css/style.zig");
 const Cascade = @import("css/cascade.zig");
 const css_parser = @import("css/parser.zig");
@@ -80,7 +81,6 @@ frame_callbacks: std.ArrayList(FrameCallback) = .empty,
 frame_id: i32 = 0,
 geometry_observer: Value = .undefined,
 has_geometry_observers: bool = false,
-cookies: std.ArrayList(u8) = .empty,
 entries: std.ArrayList(Entry) = .empty,
 entry: usize = 0,
 
@@ -268,14 +268,38 @@ pub fn readyState(page: *const Page) []const u8 {
     };
 }
 
-pub fn open(page: *Page, url: []const u8) Error!void {
+/// The address that decides the origin: a frame without one of its own has that of its parent.
+pub fn ownUrl(page: *const Page) []const u8 {
+    var p = page;
+    while (std.mem.startsWith(u8, p.url, "about:")) p = p.parent orelse break;
+    return p.url;
+}
+
+/// Whether the page is inside one of another site.
+pub fn isThirdParty(page: *const Page) Allocator.Error!bool {
+    if (page.parent == null) return false;
+    const a = page.engine.scratch.allocator();
+    const own = try url_parser.parse(a, page.ownUrl(), null) orelse return true;
+    var it = page.parent;
+    while (it) |p| : (it = p.parent) {
+        const other = try url_parser.parse(a, p.ownUrl(), null) orelse return true;
+        if (!Cookies.isSameSite(&own, &other)) return true;
+    }
+    return false;
+}
+
+pub fn open(page: *Page, to: Engine.Destination) Error!void {
+    const url = to.url;
     const clean, _ = net.splitFragment(url);
     if (std.mem.startsWith(u8, clean, "about:")) {
         const html = if (page.parent == null and !std.mem.eql(u8, clean, "about:blank")) home_page else "";
         return page.show(url, html);
     }
     page.url = try page.keep(url);
-    _ = try page.engine.fetch(.{ .url = clean }, .{ .page = page, .context = page, .notify = documentLoaded }, page.parent != null);
+    var headers: [1]std.http.Header = undefined;
+    var request = to.request(&headers);
+    request.is_navigation = true;
+    _ = try page.engine.fetch(request, .{ .page = page, .context = page, .notify = documentLoaded }, false);
 }
 
 pub fn show(page: *Page, url: []const u8, html: []const u8) Error!void {
@@ -671,18 +695,26 @@ fn fireSelectionChange(page: *Page) Error!void {
 
 pub fn followLink(page: *Page, node: *Node) Error!void {
     const href = node.attr("href") orelse return;
-    var target = page;
-    if (node.attr("target")) |t| {
-        if (std.ascii.eqlIgnoreCase(t, "_top") or std.ascii.eqlIgnoreCase(t, "_blank")) while (target.parent) |p| {
-            target = p;
-        };
-        if (std.ascii.eqlIgnoreCase(t, "_parent")) target = page.parent orelse page;
-    }
     const url = (try url_parser.parse(page.engine.scratch.allocator(), href, page.base_url)) orelse return;
-    try target.navigate(try url.format(page.engine.scratch.allocator()), false);
+    try page.targetOf(node).navigateFrom(page, try url.format(page.engine.scratch.allocator()), null, false);
+}
+
+/// The page that a link or form in this page loads into.
+pub fn targetOf(page: *Page, node: *const Node) *Page {
+    const name = node.attr("target") orelse return page;
+    if (std.ascii.eqlIgnoreCase(name, "_parent")) return page.parent orelse page;
+    var target = page;
+    if (std.ascii.eqlIgnoreCase(name, "_top") or std.ascii.eqlIgnoreCase(name, "_blank")) while (target.parent) |p| {
+        target = p;
+    };
+    return target;
 }
 
 pub fn navigate(page: *Page, reference: []const u8, replace: bool) Error!void {
+    try page.navigateFrom(page, reference, null, replace);
+}
+
+pub fn navigateFrom(page: *Page, from: *const Page, reference: []const u8, post: ?net.Post, replace: bool) Error!void {
     const a = page.engine.scratch.allocator();
     const parsed = (try url_parser.parse(a, reference, page.base_url)) orelse return;
     if (std.mem.eql(u8, parsed.scheme, "javascript:")) {
@@ -697,7 +729,7 @@ pub fn navigate(page: *Page, reference: []const u8, replace: bool) Error!void {
     const url = try parsed.format(a);
     const clean, const fragment = net.splitFragment(url);
     const current, _ = net.splitFragment(page.url);
-    if (fragment != null and std.mem.eql(u8, clean, current)) {
+    if (post == null and fragment != null and std.mem.eql(u8, clean, current)) {
         if (!std.mem.eql(u8, url, page.url)) {
             const old = page.url;
             try page.pushEntry(try page.keep(url), .null, replace);
@@ -708,9 +740,14 @@ pub fn navigate(page: *Page, reference: []const u8, replace: bool) Error!void {
         return;
     }
     if (!net.mayAccess(page.url, url)) return;
-    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, url);
-    const kept = try page.engine.permanent.allocator().dupe(u8, url);
-    page.engine.navigation = if (replace) .{ .replace = kept } else .{ .url = kept };
+    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = url, .post = post, .initiator = from.ownUrl() });
+    const kept = page.engine.permanent.allocator();
+    const to: Engine.Destination = .{
+        .url = try kept.dupe(u8, url),
+        .post = if (post) |p| .{ .body = try kept.dupe(u8, p.body), .content_type = try kept.dupe(u8, p.content_type) } else null,
+        .initiator = try kept.dupe(u8, from.ownUrl()),
+    };
+    page.engine.navigation = if (replace) .{ .replace = to } else .{ .push = to };
 }
 
 fn unescape(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
@@ -738,7 +775,7 @@ fn hashEvent(vm: *js.Vm, c: *const js.Vm.Call) Error!Value {
 }
 
 pub fn reload(page: *Page) Error!void {
-    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, page.url);
+    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = page.url });
     page.engine.navigation = .reload;
 }
 

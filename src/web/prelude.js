@@ -382,7 +382,7 @@
         if (!out.headers.has("content-type") && result[4]) out.headers.set("content-type", result[4]);
         setBody(out, result[5]); out.url = result[2]; out.type = "basic";
         resolve(out);
-      });
+      }, r.credentials);
     });
   });
 
@@ -422,7 +422,7 @@
         this.#state(2); this.#state(3); this.#state(4);
         const init = { lengthComputable: true, loaded: result[5].length, total: result[5].length };
         for (const t of ["progress", "load", "loadend"]) this.dispatchEvent(new ProgressEvent(t, init));
-      });
+      }, this.withCredentials ? "include" : "same-origin");
     }
     abort() { if (this.readyState > 0 && this.readyState < 4) { this.#aborted = true; this.#state(4); this.dispatchEvent(new ProgressEvent("abort")); this.dispatchEvent(new ProgressEvent("loadend")); this.readyState = 0; } }
     getResponseHeader(k) { return this.readyState > 1 ? this.#headers.get(k) : null; }
@@ -658,7 +658,7 @@
     get doNotTrack() { return null; }
     get webdriver() { return false; }
     get clipboard() { return { writeText: async () => {}, readText: async () => "" }; }
-    sendBeacon(url, body) { fetch(url, { method: "POST", body }).catch(() => {}); return true; }
+    sendBeacon(url, body) { fetch(url, { method: "POST", body, credentials: "include" }).catch(() => {}); return true; }
     javaEnabled() { return false; }
     vibrate() { return false; }
   }

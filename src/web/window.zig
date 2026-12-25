@@ -1,6 +1,7 @@
 const std = @import("std");
 const base64 = @import("../base64.zig");
 const media = @import("../css/media.zig");
+const net = @import("../net.zig");
 const Page = @import("../Page.zig");
 const js = @import("../js/js.zig");
 const b = @import("bind.zig");
@@ -295,13 +296,23 @@ fn request(vm: *Vm, c: *const Call) Error!Value {
         while (i + 1 < n) : (i += 2) {
             const name = try b.string(vm, try vm.get(c.arg(2), .int(i)));
             const value = try b.string(vm, try vm.get(c.arg(2), .int(i + 1)));
-            if (std.mem.findAny(u8, name, "\r\n:") != null or std.mem.findAny(u8, value, "\r\n") != null) continue;
+            if (std.mem.findAny(u8, name, "\r\n:") != null or std.mem.findAny(u8, value, "\r\n") != null or isForbidden(name)) continue;
             try headers.append(a, .{ .name = name, .value = value });
         }
     }
     const body: ?[]const u8 = if (c.arg(3).isNullish()) null else js.typed_array.bytesOf(c.arg(3)) orelse try b.string(vm, c.arg(3));
-    try page.engine.request(page, .{ .url = try target.format(a), .method = try b.string(vm, c.arg(0)), .headers = headers.items, .body = body }, c.arg(4));
+    const mode = try b.string(vm, c.arg(5));
+    const credentials = std.meta.stringToEnum(net.Credentials, mode) orelse .same_origin;
+    try page.engine.request(page, .{ .url = try target.format(a), .method = try b.string(vm, c.arg(0)), .headers = headers.items, .body = body, .credentials = credentials }, c.arg(4));
     return .undefined;
+}
+
+/// Whether only the browser may set a header.
+fn isForbidden(name: []const u8) bool {
+    for ([_][]const u8{ "connection", "content-length", "cookie", "cookie2", "host", "origin", "referer", "te", "trailer", "transfer-encoding", "upgrade" }) |n| {
+        if (std.ascii.eqlIgnoreCase(name, n)) return true;
+    }
+    return false;
 }
 
 fn registerBlob(vm: *Vm, c: *const Call) Error!Value {

@@ -10,6 +10,8 @@ const TreeBuilder = @import("../html/TreeBuilder.zig");
 const b = @import("bind.zig");
 const events = @import("events.zig");
 const tree = @import("tree.zig");
+const url_parser = @import("url.zig");
+const Cookies = @import("../Cookies.zig");
 const forms = @import("forms.zig");
 const collections = @import("collections.zig");
 const range = @import("range.zig");
@@ -820,28 +822,27 @@ fn implementation(vm: *Vm, _: *const Call) Error!Value {
 }
 
 fn getCookie(vm: *Vm, c: *const Call) Error!Value {
-    return b.text(vm, b.pageOfNode(try b.thisNode(vm, c)).cookies.items);
+    const page = b.pageOfNode(try b.thisNode(vm, c));
+    const a = b.scratch(vm);
+    const url = try urlForCookies(page, a) orelse return vm.name(.empty);
+    return b.text(vm, try page.engine.cookies.get(a, &url, try cookieAccess(page)));
 }
 
 fn setCookie(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(try b.thisNode(vm, c));
-    const whole = try b.string(vm, c.arg(0));
-    const pair = std.mem.trim(u8, whole[0 .. std.mem.findScalar(u8, whole, ';') orelse whole.len], " ");
-    const name = pair[0 .. std.mem.findScalar(u8, pair, '=') orelse pair.len];
-    const a = page.arena.allocator();
-    var out: std.ArrayList(u8) = .empty;
-    var it = std.mem.splitSequence(u8, page.cookies.items, "; ");
-    while (it.next()) |old| {
-        if (old.len == 0 or std.mem.eql(u8, old[0 .. std.mem.findScalar(u8, old, '=') orelse old.len], name)) continue;
-        if (out.items.len > 0) try out.appendSlice(a, "; ");
-        try out.appendSlice(a, old);
-    }
-    if (std.ascii.findIgnoreCase(whole, "max-age=0") == null and std.ascii.findIgnoreCase(whole, "1970") == null) {
-        if (out.items.len > 0) try out.appendSlice(a, "; ");
-        try out.appendSlice(a, pair);
-    }
-    page.cookies = out;
+    const text = try b.string(vm, c.arg(0));
+    const url = try urlForCookies(page, b.scratch(vm)) orelse return .undefined;
+    try page.engine.cookies.set(&url, text, try cookieAccess(page));
     return .undefined;
+}
+
+fn urlForCookies(page: *Page, a: std.mem.Allocator) Error!?url_parser.Url {
+    const url = try url_parser.parse(a, page.ownUrl(), null) orelse return null;
+    return if (std.mem.startsWith(u8, url.scheme, "http")) url else null;
+}
+
+fn cookieAccess(page: *Page) Error!Cookies.Access {
+    return .{ .is_script = true, .site = if (try page.isThirdParty()) .cross else .same };
 }
 
 pub fn install(vm: *Vm, page: *Page) Error!void {

@@ -812,7 +812,7 @@ pub fn isImageLoading(page: *Page, node: *const Node) bool {
     return if (page.loader.images.get(url)) |p| !p.done else false;
 }
 
-pub fn navigateFrame(page: *Page, node: *Node, url: []const u8) Error!void {
+pub fn navigateFrame(page: *Page, node: *Node, to: Engine.Destination) Error!void {
     const a = page.arena.allocator();
     const state = try node.ensureState();
     var blocks = page.loader.phase != .complete;
@@ -822,12 +822,13 @@ pub fn navigateFrame(page: *Page, node: *Node, url: []const u8) Error!void {
         blocks = blocks or old.blocks_load;
     }
     const load = try a.create(FrameLoad);
-    load.* = .{ .page = page, .node = node, .url = try a.dupe(u8, url), .blocks_load = blocks };
+    load.* = .{ .page = page, .node = node, .url = try a.dupe(u8, to.url), .blocks_load = blocks };
     if (blocks) page.loader.blockers += 1;
     state.load = load;
     const clean, _ = net.splitFragment(load.url);
     if (std.mem.startsWith(u8, clean, "about:")) return page.engine.queue(page, openBlankFrames);
-    try hold(page, try page.engine.fetch(.{ .url = clean }, .{ .page = page, .context = load, .notify = frameLoaded }, true));
+    var headers: [1]std.http.Header = undefined;
+    try hold(page, try page.engine.fetch(to.request(&headers), .{ .page = page, .context = load, .notify = frameLoaded }, false));
 }
 
 fn openBlankFrames(page: *Page) Error!void {
@@ -837,7 +838,7 @@ fn openBlankFrames(page: *Page) Error!void {
         const load: *FrameLoad = @ptrCast(@alignCast((n.state orelse continue).load orelse continue));
         if (!std.mem.startsWith(u8, load.url, "about:")) continue;
         const child = try replaceFrame(page, n);
-        try child.open(load.url);
+        try child.open(.{ .url = load.url });
         if (page.detached) return;
     }
 }
@@ -890,7 +891,7 @@ pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void 
             if (reference.len > 0) {
                 const url = net.resolve(page.arena.allocator(), page.base_url, reference) catch return;
                 if (!net.mayAccess(page.url, url)) return;
-                return navigateFrame(page, node, url);
+                return navigateFrame(page, node, .{ .url = url });
             }
             if (node.attr("srcdoc")) |html| {
                 const fresh = try replaceFrame(page, node);
@@ -950,7 +951,7 @@ pub fn attributeChanged(page: *Page, node: *Node, name: []const u8, value: ?[]co
             if (eql(u8, name, "src")) {
                 const url = net.resolve(page.arena.allocator(), page.base_url, if (value.?.len == 0) "about:blank" else value.?) catch return;
                 if (!net.mayAccess(page.url, url)) return;
-                try navigateFrame(page, node, url);
+                try navigateFrame(page, node, .{ .url = url });
             } else if (eql(u8, name, "srcdoc")) {
                 const child = try replaceFrame(page, node);
                 try child.show("about:srcdoc", value.?);
