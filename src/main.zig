@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const net = @import("net.zig");
+const ReuseAllocator = @import("ReuseAllocator.zig");
 const Browser = @import("Browser.zig");
 const wayland = @import("wayland.zig");
 const Canvas = @import("Canvas.zig");
@@ -17,7 +18,7 @@ const height = 800;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    const gpa = init.gpa;
+    const gpa = if (std.debug.runtime_safety) init.gpa else ReuseAllocator.init();
 
     var input: []const u8 = "about:home";
     var screenshot_path: ?[]const u8 = null;
@@ -46,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
 
     const lib = try Library.init(gpa, io, init.environ_map);
     defer lib.deinit();
-    if (screenshot_path) |path| return screenshot(init, &client, lib, url, path);
+    if (screenshot_path) |path| return screenshot(gpa, io, &client, lib, url, path);
 
     const window = wayland.Window.open(gpa, io, init.environ_map, width, height) catch |err| switch (err) {
         error.NoWaylandDisplay => std.process.fatal("cannot connect to a Wayland compositor; use --screenshot to render without one", .{}),
@@ -58,10 +59,9 @@ pub fn main(init: std.process.Init) !void {
     try Browser.run(gpa, io, &client, lib, window, if (sound) |*s| s else null, url);
 }
 
-fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, url: []const u8, path: []const u8) !void {
-    const io = init.io;
+fn screenshot(gpa: std.mem.Allocator, io: Io, client: *std.http.Client, lib: *Library, url: []const u8, path: []const u8) !void {
     const viewport: css.Viewport = .{ .width = width, .height = height };
-    const engine = try Engine.create(init.gpa, io, client, lib, null);
+    const engine = try Engine.create(gpa, io, client, lib, null);
     defer engine.destroy();
     const page = try engine.open(url, viewport);
     const start = engine.now();
@@ -81,8 +81,8 @@ fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, u
     try page.ensureLayout();
 
     const full_height: u32 = @intFromFloat(std.math.clamp(@ceil(page.tree.height), height, 32768));
-    const pixels = try init.gpa.alloc(u32, @as(usize, width) * full_height);
-    defer init.gpa.free(pixels);
+    const pixels = try gpa.alloc(u32, @as(usize, width) * full_height);
+    defer gpa.free(pixels);
     var canvas: Canvas = .init(pixels, width, full_height);
     var painter: Painter = .{ .canvas = &canvas, .lib = lib, .scale = 1 };
     try painter.document(page.tree);
@@ -91,11 +91,12 @@ fn screenshot(init: std.process.Init, client: *std.http.Client, lib: *Library, u
     defer file.close(io);
     var buffer: [64 * 1024]u8 = undefined;
     var writer = file.writer(io, &buffer);
-    try canvas.writePng(init.gpa, &writer.interface);
+    try canvas.writePng(gpa, &writer.interface);
     try writer.interface.flush();
 }
 
 test {
+    _ = @import("ReuseAllocator.zig");
     _ = @import("base64.zig");
     _ = @import("dom.zig");
     _ = @import("html/entities.zig");

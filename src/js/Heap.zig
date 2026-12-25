@@ -7,11 +7,15 @@ const Heap = @This();
 
 gpa: Allocator,
 blocks: std.AutoArrayHashMapUnmanaged(usize, void) = .empty,
+/// Empty blocks to use again.
+spare: std.ArrayList(*Block) = .empty,
+/// The block of each class that still has cells that were never used.
+open: [class_count]?*Block = @splat(null),
 free_lists: [class_count]?*FreeCell = @splat(null),
 low: usize = std.math.maxInt(usize),
 high: usize = 0,
 allocated: usize = 0,
-threshold: usize = 128 << 20,
+threshold: usize = least_threshold,
 gray: std.ArrayList(*anyopaque) = .empty,
 ephemerons: std.ArrayList(*anyopaque) = .empty,
 live_external: usize = 0,
@@ -30,17 +34,27 @@ const Header = packed struct(u64) {
 const FreeCell = struct { next: ?*FreeCell };
 
 const block_size = 256 << 10;
+const least_threshold = 128 << 20;
+const max_spare = least_threshold / block_size;
 const cell_unit = 16;
 const class_count = 1024 / cell_unit + 1;
 pub const max_cell = 1024 - @sizeOf(Header);
 
 const Block = struct {
-    cell_size: usize,
+    cell_size: u32,
+    capacity: u32,
+    /// Only this many cells were ever used, the others hold nothing.
+    count: u32,
 
     const first = std.mem.alignForward(usize, @sizeOf(Block), cell_unit);
 
-    fn count(b: *const Block) usize {
-        return (block_size - first) / b.cell_size;
+    fn init(b: *Block, class: usize) void {
+        const cell_size = class * cell_unit;
+        b.* = .{ .cell_size = @intCast(cell_size), .capacity = @intCast((block_size - first) / cell_size), .count = 0 };
+    }
+
+    fn memory(b: *Block) []align(block_size) u8 {
+        return @as([*]align(block_size) u8, @ptrCast(@alignCast(b)))[0..block_size];
     }
 
     fn cell(b: *Block, i: usize) *Header {
@@ -60,9 +74,11 @@ fn headerOf(ptr: *const anyopaque) *Header {
 pub fn deinit(h: *Heap) void {
     for (h.blocks.keys()) |address| {
         const block: *Block = @ptrFromInt(address);
-        for (0..block.count()) |i| h.finalize(block.cell(i));
-        h.gpa.free(@as([*]align(block_size) u8, @ptrFromInt(address))[0..block_size]);
+        for (0..block.count) |i| h.finalize(block.cell(i));
+        h.gpa.free(block.memory());
     }
+    for (h.spare.items) |block| h.gpa.free(block.memory());
+    h.spare.deinit(h.gpa);
     h.blocks.deinit(h.gpa);
     h.gray.deinit(h.gpa);
     h.ephemerons.deinit(h.gpa);
@@ -76,7 +92,7 @@ pub fn createWithTail(h: *Heap, T: type, tail: usize) Allocator.Error!*T {
     comptime std.debug.assert(@alignOf(T) <= 8);
     const size = std.mem.alignForward(usize, @sizeOf(Header) + @sizeOf(T) + tail, cell_unit);
     const class = size / cell_unit;
-    const free = h.free_lists[class] orelse try h.addBlock(class);
+    const free = h.free_lists[class] orelse try h.refill(class);
     h.free_lists[class] = free.next;
     h.allocated += size;
     const header = headerOf(free);
@@ -84,22 +100,31 @@ pub fn createWithTail(h: *Heap, T: type, tail: usize) Allocator.Error!*T {
     return @ptrCast(@alignCast(free));
 }
 
-fn addBlock(h: *Heap, class: usize) Allocator.Error!*FreeCell {
-    @branchHint(.cold);
-    try h.blocks.ensureUnusedCapacity(h.gpa, 1);
-    const memory = try h.gpa.alignedAlloc(u8, .fromByteUnits(block_size), block_size);
-    const block: *Block = @ptrCast(memory.ptr);
-    block.* = .{ .cell_size = class * cell_unit };
-    const address = @intFromPtr(block);
-    h.blocks.putAssumeCapacity(address, {});
-    h.low = @min(h.low, address);
-    h.high = @max(h.high, address + block_size);
-    var i = block.count();
-    while (i > 0) {
+/// Prepares a few cells at a time, so that they are still in the processor's cache when they are used.
+fn refill(h: *Heap, class: usize) Allocator.Error!*FreeCell {
+    @branchHint(.unlikely);
+    const block = h.open[class] orelse try h.addBlock(class);
+    const start = block.count;
+    block.count = @min(block.capacity, start + @max(1, 2048 / block.cell_size));
+    if (block.count == block.capacity) h.open[class] = null;
+    var i = block.count;
+    while (i > start) {
         i -= 1;
         h.release(block.cell(i), class);
     }
     return h.free_lists[class].?;
+}
+
+fn addBlock(h: *Heap, class: usize) Allocator.Error!*Block {
+    try h.blocks.ensureUnusedCapacity(h.gpa, 1);
+    const block = h.spare.pop() orelse @as(*Block, @ptrCast(try h.gpa.alignedAlloc(u8, .fromByteUnits(block_size), block_size)));
+    block.init(class);
+    const address = @intFromPtr(block);
+    h.blocks.putAssumeCapacity(address, {});
+    h.low = @min(h.low, address);
+    h.high = @max(h.high, address + block_size);
+    h.open[class] = block;
+    return block;
 }
 
 fn release(h: *Heap, header: *Header, class: usize) void {
@@ -166,7 +191,7 @@ pub fn markConservatively(h: *Heap, word: usize) void {
         const block: *Block = @ptrFromInt(base);
         if (address < base + Block.first) continue;
         const i = (address - base - Block.first) / block.cell_size;
-        if (i >= block.count()) continue;
+        if (i >= block.count) continue;
         const header = block.cell(i);
         if (header.kind != free_kind) h.markCell(@ptrFromInt(@intFromPtr(header) + @sizeOf(Header)));
         return;
@@ -204,7 +229,7 @@ pub fn sweep(h: *Heap) void {
         const class = block.cell_size / cell_unit;
         const before = h.free_lists[class];
         var used: usize = 0;
-        var n = block.count();
+        var n = block.count;
         while (n > 0) {
             n -= 1;
             const header = block.cell(n);
@@ -219,7 +244,11 @@ pub fn sweep(h: *Heap) void {
         if (used == 0) {
             h.free_lists[class] = before;
             h.blocks.swapRemoveAt(i);
-            h.gpa.free(@as([*]align(block_size) u8, @ptrCast(@alignCast(block)))[0..block_size]);
+            if (h.open[class] == block) h.open[class] = null;
+            if (h.spare.items.len < max_spare) {
+                if (h.spare.append(h.gpa, block)) continue else |_| {}
+            }
+            h.gpa.free(block.memory());
             continue;
         }
         live += used * block.cell_size;
@@ -228,7 +257,7 @@ pub fn sweep(h: *Heap) void {
     const kept_external = h.live_external;
     h.live_external = 0;
     h.allocated = live + kept_external;
-    h.threshold = @max(128 << 20, h.allocated * 2);
+    h.threshold = @max(least_threshold, h.allocated * 2);
 }
 
 pub fn countExternal(h: *Heap, bytes: usize) void {
