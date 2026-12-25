@@ -454,6 +454,8 @@ pub const Sheet = struct {
     rules: std.ArrayList([]const u8) = .empty,
     split: bool = false,
     disabled: bool = false,
+    /// Made by a script that has not adopted it yet.
+    unused: bool = false,
     page: *Page,
     owner: ?*Node = null,
     object: ?*Object = null,
@@ -461,6 +463,10 @@ pub const Sheet = struct {
     base_url: ?[]const u8 = null,
     imported: std.ArrayList(*Sheet) = .empty,
     resource: ?*@import("Engine.zig").Resource = null,
+
+    fn changed(s: *Sheet) void {
+        if (!s.unused) s.page.sheetsChanged();
+    }
 
     pub fn setText(s: *Sheet, text: []const u8) void {
         s.text = text;
@@ -514,7 +520,7 @@ pub const Sheet = struct {
     fn joinRules(s: *Sheet) Allocator.Error!void {
         s.text = try std.mem.join(s.page.arena.allocator(), "\n", s.rules.items);
         s.parsed = null;
-        s.page.sheetsChanged();
+        s.changed();
     }
 };
 
@@ -542,7 +548,7 @@ pub fn constructSheet(vm: *Vm, c: *const Call) Error!Value {
     if (!c.isConstruct()) return vm.throwType("Illegal constructor", .{});
     const page = b.pageOf(vm);
     const s = try page.arena.allocator().create(Sheet);
-    s.* = .{ .page = page };
+    s.* = .{ .page = page, .unused = true };
     return sheetObject(vm, s);
 }
 
@@ -585,7 +591,7 @@ fn insertRule(vm: *Vm, c: *const Call) Error!Value {
         return .int(@intCast(at));
     }
     s.setText(try std.mem.concat(s.page.arena.allocator(), u8, &.{ s.text, "\n", text }));
-    s.page.sheetsChanged();
+    s.changed();
     return .int(0);
 }
 
@@ -602,7 +608,7 @@ fn deleteRule(vm: *Vm, c: *const Call) Error!Value {
 fn replaceSync(vm: *Vm, c: *const Call) Error!Value {
     const s = try thisSheet(vm, c);
     s.setText(try s.page.arena.allocator().dupe(u8, try b.argString(vm, c, 0)));
-    s.page.sheetsChanged();
+    s.changed();
     if (c.native().magic == 0) return .undefined;
     const p = try js.promise.new(vm);
     try js.promise.resolve(vm, p, c.this);
@@ -616,7 +622,7 @@ fn getDisabled(vm: *Vm, c: *const Call) Error!Value {
 fn setDisabled(vm: *Vm, c: *const Call) Error!Value {
     const s = try thisSheet(vm, c);
     s.disabled = c.arg(0).truthy();
-    s.page.sheetsChanged();
+    s.changed();
     return .undefined;
 }
 
@@ -645,17 +651,14 @@ fn setAdopted(vm: *Vm, c: *const Call) Error!Value {
     const copy = try vm.newArray(&.{});
     for (0..count) |i| {
         const v = try vm.get(c.arg(0), .int(@intCast(i)));
-        try sheets.append(a, sheetFrom(v) orelse return vm.throwType("Failed to convert value to 'CSSStyleSheet'.", .{}));
+        const sheet = sheetFrom(v) orelse return vm.throwType("Failed to convert value to 'CSSStyleSheet'.", .{});
+        sheet.unused = false;
+        try sheets.append(a, sheet);
         try copy.push(&vm.heap, v);
     }
     (try n.ensureState()).adopted = sheets;
     try vm.define(c.this.asObject(), .symbol(page.engine.private[6]), .object(copy), .method);
-    page.sheetsChanged();
-    if (n.isShadowRoot()) {
-        n.host.?.dirty.subtree = true;
-        n.host.?.dirty.style = true;
-        @import("../css/cascade.zig").markAncestors(n.host.?);
-    }
+    page.sheetsChangedAt(n);
     return .undefined;
 }
 

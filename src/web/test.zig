@@ -666,6 +666,24 @@ test "elements that come and go restyle what depends on their position" {
     try h.expect("b.remove(); l.firstChild.remove(); left()", ",auto,3px,auto,5px");
 }
 
+test "style sheets in shadow trees restyle their tree and host" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<style>p { left: 1px }</style><p id=o></p><div id=d><p id=c></p></div>
+        \\<script>const root = d.attachShadow({ mode: "open" }); root.innerHTML = "<p></p><slot></slot>";
+        \\const left = () => [o, d, c, root.firstChild].map(n => getComputedStyle(n).left).join(), sheet = new CSSStyleSheet();</script>
+    , 400, 300);
+    try h.expect("left()", "1px,auto,1px,auto");
+    try h.expect("sheet.replaceSync('p { left: 2px } :host { left: 3px } ::slotted(p) { left: 4px }'); root.adoptedStyleSheets = [sheet]; left()", "1px,3px,1px,2px");
+    try h.expect("sheet.replaceSync('p { left: 7px }'); left()", "1px,auto,1px,7px");
+    try h.expect("sheet.replaceSync('p { left: 2px } :host { left: 3px } ::slotted(p) { left: 4px }'); left()", "1px,3px,1px,2px");
+    try h.expect("const style = document.createElement('style'); style.textContent = 'p, :host { left: 5px }'; root.append(style); left()", "1px,3px,1px,2px");
+    try h.expect("root.adoptedStyleSheets = []; left()", "1px,5px,1px,5px");
+    try h.expect("style.textContent = 'p { left: 6px }'; left()", "1px,auto,1px,6px");
+    try h.expect("style.remove(); left()", "1px,auto,1px,auto");
+}
+
 test "random documents survive scripts, layout and painting" {
     const h = try Harness.init();
     defer h.deinit();

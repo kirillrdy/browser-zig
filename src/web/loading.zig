@@ -874,7 +874,7 @@ pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void 
         .script => if (!page.parsing) try prepareScript(page, node, false),
         .style => {
             if (node.state) |s| s.sheet = null;
-            page.sheetsChanged();
+            page.sheetsChangedAt(node);
         },
         .link => try startSheet(page, node, from_parser),
         .img => try updateImage(page, node),

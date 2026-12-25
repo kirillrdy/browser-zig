@@ -350,7 +350,7 @@ fn escapeHtml(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
 
 pub fn styleElementChanged(page: *Page, node: *Node) Allocator.Error!void {
     if (sheetFor(node)) |s| s.setText(try loading.styleText(page, node));
-    page.sheetsChanged();
+    page.sheetsChangedAt(node);
 }
 
 fn sheetFor(node: *Node) ?*@import("web/declarations.zig").Sheet {
@@ -361,6 +361,18 @@ pub fn sheetsChanged(page: *Page) void {
     page.needs_rules = true;
     page.needs_style = true;
     page.loader.shadow_sheets.clearRetainingCapacity();
+}
+
+/// Style sheets in a shadow tree only affect that tree and its host.
+pub fn sheetsChangedAt(page: *Page, node: *Node) void {
+    const top = node.topmost();
+    if (!top.isShadowRoot()) return page.sheetsChanged();
+    _ = page.loader.shadow_sheets.remove(top);
+    const host = top.host.?;
+    host.dirty.style = true;
+    host.dirty.subtree = true;
+    Cascade.markAncestors(host);
+    page.needs_style = true;
 }
 
 pub fn stateChanged(page: *Page, node: *Node) Error!void {
