@@ -120,6 +120,7 @@ test {
     _ = @import("image/jpeg.zig");
     _ = @import("media/Track.zig");
     _ = @import("media/WebM.zig");
+    _ = @import("media/Mp4.zig");
     _ = @import("media/stretch.zig");
     _ = @import("web/media.zig");
     _ = @import("js/js.zig");

@@ -853,17 +853,24 @@
   };
   const timeRanges = (list) => { const r = new TimeRanges(); rangeLists.set(r, list); return r; };
 
+  const mediaContainer = (type) => {
+    const mime = String(type).split(";", 1)[0].trim().toLowerCase();
+    if (mime === "video/webm" || mime === "audio/webm") return "webm";
+    if (mime === "video/mp4" || mime === "audio/mp4") return "mp4";
+    return null;
+  };
   // What `type` says about a format: "", "maybe" or "probably".
   const mediaSupport = (type) => {
     const [mime, ...rest] = String(type).split(";").map((s) => s.trim());
-    if (!/^(video|audio)\/webm$/i.test(mime)) return "";
+    if (!/^(video|audio)\/(webm|mp4)$/i.test(mime)) return "";
     let codecs = null;
     for (const part of rest) {
+      if (!part) continue;
       const [, k, v] = /^([\w-]+)\s*=\s*"?([^"]*)"?$/.exec(part) ?? [];
       if (k === undefined) return "";
       const n = Number(v);
       switch (k.toLowerCase()) {
-        case "codecs": codecs = v.split(",").map((s) => s.trim()); break;
+        case "codecs": codecs = v.split(",").map((s) => s.trim()).filter(Boolean); if (!codecs.length) return ""; break;
         case "width": case "height": if (!(n > 0 && n <= 8192)) return ""; break;
         case "framerate": if (!(n > 0 && n <= 240)) return ""; break;
         case "bitrate": if (!(n > 0 && n <= 1e9)) return ""; break;
@@ -875,6 +882,10 @@
     if (!codecs) return "maybe";
     const known = (c) => /^opus$/i.test(c) || (/^vp9(\.0)?$|^vp09\.00\.\d\d\.08(\.|$)/.test(c) && /^video/i.test(mime));
     return codecs.every(known) ? "probably" : "";
+  };
+  const mseSupport = (type) => {
+    const s = mediaSupport(type);
+    return mediaContainer(type) === "mp4" ? s === "probably" : s !== "";
   };
 
   const media = new WeakMap();
@@ -991,34 +1002,69 @@
     const m = mediaOf(e);
     if (!restart && (m.networkState === 1 || m.networkState === 2)) return;
     const load = ++m.loads;
-    const source = e.getAttribute("src") ?? [...e.querySelectorAll("source[src]")].find((s) => !s.type || mediaSupport(s.type))?.getAttribute("src") ?? (e.querySelector("source[src]") ? "" : null);
+    const attrSrc = e.getAttribute("src");
+    const candidates = attrSrc !== null ? [{ el: null, src: attrSrc }] : [...e.querySelectorAll("source[src]")].filter((s) => !s.type || mediaSupport(s.type)).map((el) => ({ el, src: el.getAttribute("src") }));
+    const hasAnySource = attrSrc !== null || !!e.querySelector("source[src]");
     if (m.source) { m.source._detach(); m.source = null; }
     if (m.networkState === 1 || m.networkState === 2) fire(e, "abort");
     if (m.networkState !== 0) fire(e, "emptied");
     m.player?.reset();
     if (!m.paused) { m.paused = true; settle(m, new DOMException("The play() request was interrupted by a new load request.", "AbortError")); }
     Object.assign(m, { error: null, networkState: 0, readyState: 0, currentSrc: "", ended: false, seeking: false, autoplaying: true, duration: NaN, info: null, complete: false, start: 0, played: [], from: null, stalled: false, size: [0, 0], loadedData: false, playbackRate: m.defaultPlaybackRate });
-    if (source === null && !m.srcObject) return;
-    let url = null;
-    if (m.srcObject instanceof MediaSource) url = "";
-    else if (source) try { url = new URL(source, host.baseUrl()).href; m.currentSrc = url; } catch {}
-    m.networkState = 3;
-    if (url === null) return host.task(() => { if (load === m.loads) failMedia(e, 4, "MEDIA_ELEMENT_ERROR: Empty src attribute"); });
+    if (!hasAnySource && !m.srcObject) return;
+    if (m.srcObject instanceof MediaSource) {
+      m.networkState = 2;
+      fire(e, "loadstart");
+      m.player ??= host.media(e);
+      m.player.setRate(m.playbackRate);
+      setVolume(e);
+      return host.task(() => { if (load === m.loads && !m.srcObject._attach(e)) failMedia(e, 4, "MEDIA_ELEMENT_ERROR: Unable to attach MediaSource"); });
+    }
+    if (!candidates.length || (attrSrc !== null && !attrSrc)) {
+      m.networkState = 3;
+      return host.task(() => { if (load === m.loads) failMedia(e, 4, "MEDIA_ELEMENT_ERROR: Empty src attribute"); });
+    }
     m.networkState = 2;
     fire(e, "loadstart");
     m.player ??= host.media(e);
     m.player.setRate(m.playbackRate);
     setVolume(e);
-    const mediaSource = url === "" ? m.srcObject : mediaSources.get(url);
-    if (mediaSource) return host.task(() => { if (load === m.loads && !mediaSource._attach(e)) failMedia(e, 4, "MEDIA_ELEMENT_ERROR: Unable to attach MediaSource"); });
-    m.player.load(url, (ok) => {
+    let idx = 0;
+    const tryNext = () => {
       if (load !== m.loads) return;
-      if (!ok) return failMedia(e, 4, "MEDIA_ELEMENT_ERROR: Format error");
-      m.networkState = 1; m.complete = true;
-      m.duration = m.player.ranges(0).at(-1) ?? 0;
-      fire(e, "progress", "suspend");
-      describeMedia(e, m.player.info(0));
-    });
+      while (idx < candidates.length) {
+        const { el, src } = candidates[idx++];
+        let url = null;
+        if (src) try { url = new URL(src, host.baseUrl()).href; } catch {}
+        if (!url) {
+          if (el) fire(el, "error");
+          continue;
+        }
+        m.currentSrc = url;
+        const mediaSource = mediaSources.get(url);
+        if (mediaSource) return host.task(() => { if (load === m.loads && !mediaSource._attach(e)) failMedia(e, 4, "MEDIA_ELEMENT_ERROR: Unable to attach MediaSource"); });
+        m.player.load(url, (ok) => {
+          if (load !== m.loads) return;
+          if (!ok) {
+            if (el) {
+              fire(el, "error");
+              m.player.reset();
+              return tryNext();
+            }
+            return failMedia(e, 4, "MEDIA_ELEMENT_ERROR: Format error");
+          }
+          m.networkState = 1; m.complete = true;
+          m.duration = m.player.ranges(0).at(-1) ?? 0;
+          fire(e, "progress", "suspend");
+          describeMedia(e, m.player.info(0));
+        });
+        return;
+      }
+      m.currentSrc = "";
+      m.networkState = 3;
+      host.task(() => { if (load === m.loads) failMedia(e, 4, "MEDIA_ELEMENT_ERROR: Format error"); });
+    };
+    tryNext();
   };
   const members = (c, list) => { for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(list))) Object.defineProperty(c.prototype, k, { ...d, enumerable: true }); };
   members(HTMLMediaElement, {
@@ -1143,9 +1189,9 @@
     }
     changeType(type) {
       const s = idleSource(this);
-      if (!mediaSupport(type)) throw new DOMException(`The type provided ('${type}') is not supported.`, "NotSupportedError");
+      if (!mseSupport(type)) throw new DOMException(`The type provided ('${type}') is not supported.`, "NotSupportedError");
       reopen(s);
-      playerOf(s)?.abort(this._id);
+      playerOf(s)?.changeType(this._id, mediaContainer(type));
     }
     _fire(name) { this.dispatchEvent(new Event(name)); }
     _run(work) {
@@ -1201,7 +1247,7 @@
   class MediaSource extends EventTarget {
     _state = "closed"; _duration = NaN; _element = null; _live = null;
     sourceBuffers = new SourceBufferList(); activeSourceBuffers = new SourceBufferList();
-    static isTypeSupported(type) { return mediaSupport(type) !== ""; }
+    static isTypeSupported(type) { return mseSupport(type); }
     static get canConstructInDedicatedWorker() { return false; }
     get readyState() { return this._state; }
     get duration() { return this._state === "closed" ? NaN : this._duration; }
@@ -1219,10 +1265,10 @@
     addSourceBuffer(type) {
       type = String(type);
       if (type === "") throw new TypeError("The type provided is empty.");
-      if (!mediaSupport(type)) throw new DOMException(`Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${type}') is unsupported.`, "NotSupportedError");
+      if (!mseSupport(type)) throw new DOMException(`Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${type}') is unsupported.`, "NotSupportedError");
       if (this._state !== "open") throw new DOMException("The MediaSource's readyState is not 'open'.", "InvalidStateError");
       if (this.sourceBuffers.length >= 2 || mediaOf(this._element).info) throw new DOMException("This MediaSource has reached the limit of SourceBuffer objects it can handle.", "QuotaExceededError");
-      const b = new SourceBuffer(this, type, playerOf(this).addBuffer());
+      const b = new SourceBuffer(this, type, playerOf(this).addBuffer(mediaContainer(type)));
       this.sourceBuffers._update([...this.sourceBuffers._list, b]);
       return b;
     }

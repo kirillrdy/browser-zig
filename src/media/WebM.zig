@@ -27,7 +27,7 @@ pub const Info = struct {
     tracks: [max_tracks]Track = undefined,
     count: usize = 0,
 
-    const max_tracks = 4;
+    pub const max_tracks = 4;
 
     pub fn all(i: *const Info) []const Track {
         return i.tracks[0..i.count];

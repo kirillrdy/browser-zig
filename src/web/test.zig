@@ -549,6 +549,88 @@ test "a video plays what a script appends" {
     try h.expect("v.getVideoPlaybackQuality().totalVideoFrames >= 9", "true");
 }
 
+fn base64Alloc(a: std.mem.Allocator, data: []const u8) ![]u8 {
+    const out = try a.alloc(u8, std.base64.standard.Encoder.calcSize(data.len));
+    _ = std.base64.standard.Encoder.encode(out, data);
+    return out;
+}
+
+test "a video plays from an MP4 file" {
+    const Mp4 = @import("../media/Mp4.zig");
+    for ([_]bool{ false, true }) |mdat_first| {
+        const bytes = try Mp4.buildTestMp4(gpa, mdat_first);
+        defer gpa.free(bytes);
+        const encoded = try base64Alloc(gpa, bytes);
+        defer gpa.free(encoded);
+
+        const html = try std.fmt.allocPrint(gpa,
+            \\<!doctype html>{s}<video id=v></video><script>var log = [];
+            \\const mp4 = Uint8Array.from(atob('{s}'), c => c.charCodeAt(0));
+            \\for (const n of ["loadedmetadata", "loadeddata", "canplaythrough", "play", "playing", "seeking", "seeked", "pause", "ended", "error"]) v.addEventListener(n, () => log.push(n));
+            \\const s1 = document.createElement("source"); s1.type = "video/mp4"; s1.src = URL.createObjectURL(new Blob([new Uint8Array([0, 0, 0, 8, 102, 116, 121, 112])], {{ type: "video/mp4" }}));
+            \\s1.addEventListener("error", () => log.push("source-fallback"));
+            \\const s2 = document.createElement("source"); s2.type = 'video/mp4; codecs="vp09.00.10.08, opus"'; s2.src = URL.createObjectURL(new Blob([mp4], {{ type: "video/mp4" }}));
+            \\v.append(s1, s2);
+            \\v.addEventListener("canplaythrough", () => {{ v.currentTime = 0.65; v.playbackRate = 2; v.play().then(() => log.push("resolved")); }}, {{ once: true }});</script>
+        , .{ rects, encoded });
+        defer gpa.free(html);
+
+        const h = try Harness.init();
+        defer h.deinit();
+        const page = try h.open(html, 400, 300);
+        try h.playUntilEnd();
+        try h.expect("log.join()", "source-fallback,loadedmetadata,loadeddata,canplaythrough,seeking,play,seeked,playing,resolved,canplaythrough,pause,ended");
+        try h.expect("[v.videoWidth, v.videoHeight, v.paused, v.currentTime === v.duration, v.duration > 0.9 && v.duration < 1.1, v.played.start(0)].join()", "96,64,true,true,true,0.65");
+        try h.expect("rect('v')", "0,0,96,64");
+
+        try page.ensureLayout();
+        const pixels = try gpa.alloc(u32, 96 * 64);
+        defer gpa.free(pixels);
+        var canvas: Canvas = .init(pixels, 96, 64);
+        var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 1 };
+        try painter.document(page.tree);
+        try std.testing.expect(pixels[60 * 96 + 4] & 0xF0F0F0 == 0);
+    }
+}
+
+test "a video plays fragmented MP4 via MediaSource" {
+    const Mp4 = @import("../media/Mp4.zig");
+    const bytes = try Mp4.buildTestFmp4(gpa);
+    defer gpa.free(bytes);
+    const encoded = try base64Alloc(gpa, bytes);
+    defer gpa.free(encoded);
+
+    const html = try std.fmt.allocPrint(gpa,
+        \\<!doctype html><video id=v muted autoplay></video><script>var log = [];{s}
+        \\const fmp4 = Uint8Array.from(atob('{s}'), c => c.charCodeAt(0));
+        \\const mseTypes = ['video/mp4; codecs="vp09.00.10.08, opus"', 'audio/mp4; codecs="opus"', 'video/mp4; codecs="vp9"', 'video/mp4', 'video/mp4; codecs="avc1.4d401f"', 'audio/mp4; codecs="mp4a.40.2"', 'video/mp4; codecs="vp09.02.10.10"', 'audio/mp4; codecs="vp09.00.10.08"'];
+        \\log.push(mseTypes.map(t => +MediaSource.isTypeSupported(t)).join(""));
+        \\log.push([v.canPlayType('video/mp4'), v.canPlayType('video/mp4; codecs="vp09.00.10.08"'), v.canPlayType('video/mp4; codecs="avc1.4d401f"')].join("|"));
+        \\navigator.mediaCapabilities.decodingInfo({{ type: "media-source", video: {{ contentType: 'video/mp4; codecs="vp09.00.10.08"', width: 1280, height: 720, framerate: 30 }} }}).then(r => log.push("cap:" + (+r.supported) + (+r.smooth)));
+        \\const s = new MediaSource(); v.src = URL.createObjectURL(s);
+        \\for (const n of ["ended", "error"]) v.addEventListener(n, () => log.push(n));
+        \\s.addEventListener("sourceopen", async () => {{
+        \\  const b = s.addSourceBuffer(mseTypes[0]);
+        \\  const add = (d) => new Promise(r => {{ b.addEventListener("updateend", r, {{ once: true }}); b.appendBuffer(d); }});
+        \\  for (let i = 0; i < fmp4.length; i += 1000) await add(fmp4.subarray(i, i + 1000));
+        \\  b.changeType('video/webm; codecs="vp9,opus"');
+        \\  b.timestampOffset = 1;
+        \\  await add(clip);
+        \\  s.endOfStream();
+        \\  log.push(s.readyState + " " + Math.round(v.duration * 10));
+        \\}}, {{ once: true }});</script>
+    , .{ clip, encoded });
+    defer gpa.free(html);
+
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(html, 400, 300);
+    try h.playUntilEnd();
+    try h.expect("log.filter(x => x !== 'cap:11').join()", "11100000,maybe|probably|,ended 20,ended");
+    try h.expect("log.includes('cap:11')", "true");
+    try h.expect("[v.videoWidth, v.videoHeight, v.getVideoPlaybackQuality().totalVideoFrames >= 15].join()", "96,64,true");
+}
+
 test "mutation observers hear about changes" {
     const h = try Harness.init();
     defer h.deinit();

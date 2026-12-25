@@ -8,6 +8,7 @@ const js = @import("../js/js.zig");
 const svg = @import("../image/svg.zig");
 const Player = @import("../media/Player.zig");
 const Track = @import("../media/Track.zig");
+const Mp4 = @import("../media/Mp4.zig");
 const WebM = @import("../media/WebM.zig");
 const b = @import("bind.zig");
 const Engine = @import("Engine.zig");
@@ -19,8 +20,43 @@ const Error = b.Error;
 const Node = b.Node;
 const HostClass = js.object.HostClass;
 
+const Demuxer = union(enum) {
+    webm: WebM,
+    mp4: Mp4,
+
+    const DemuxError = WebM.Error || Mp4.Error;
+
+    fn deinit(d: *Demuxer, gpa: Allocator) void {
+        switch (d.*) {
+            .webm => |*w| w.deinit(gpa),
+            .mp4 => |*m| m.deinit(gpa),
+        }
+    }
+
+    fn abort(d: *Demuxer) void {
+        switch (d.*) {
+            .webm => |*w| w.abort(),
+            .mp4 => |*m| m.abort(),
+        }
+    }
+
+    fn push(d: *Demuxer, gpa: Allocator, data: []const u8) Allocator.Error!void {
+        switch (d.*) {
+            .webm => |*w| try w.push(gpa, data),
+            .mp4 => |*m| try m.push(gpa, data),
+        }
+    }
+
+    fn next(d: *Demuxer, gpa: Allocator) DemuxError!?WebM.Event {
+        return switch (d.*) {
+            .webm => |*w| try w.next(),
+            .mp4 => |*m| try m.next(gpa),
+        };
+    }
+};
+
 const Buffer = struct {
-    demuxer: WebM = .{},
+    demuxer: Demuxer = .{ .webm = .{} },
     info: ?WebM.Info = null,
     has_video: bool = false,
     has_audio: bool = false,
@@ -64,7 +100,7 @@ pub const Media = struct {
         return .{ if (x.has_video) &m.player.video else null, if (x.has_audio) &m.player.audio else null };
     }
 
-    fn append(m: *Media, x: *Buffer, data: []const u8, offset: i64, start: i64, end: i64) WebM.Error!bool {
+    fn append(m: *Media, x: *Buffer, data: []const u8, offset: i64, start: i64, end: i64) Demuxer.DemuxError!bool {
         const gpa = m.page.gpa;
         const p = m.player;
         try x.demuxer.push(gpa, data);
@@ -77,7 +113,7 @@ pub const Media = struct {
                 if (x.has_audio) p.startAudio();
             }
         }
-        while (try x.demuxer.next()) |event| switch (event) {
+        while (try x.demuxer.next(gpa)) |event| switch (event) {
             .info => |info| {
                 if (info.count == 0) return error.UnsupportedWebM;
                 for (info.all()) |t| switch (t.codec) {
@@ -229,11 +265,11 @@ pub fn create(vm: *Vm, c: *const Call) Error!Value {
     state.media = m;
     o.data = .{ .host = .{ .class = &media_class, .ptr = m } };
     for ([_]struct { []const u8, @import("../js/function.zig").NativeFn }{
-        .{ "reset", reset },    .{ "load", load },     .{ "addBuffer", addBuffer },     .{ "removeBuffer", removeBuffer },
-        .{ "append", append },  .{ "info", getInfo },  .{ "ranges", ranges },           .{ "size", getSize },
-        .{ "remove", remove },  .{ "abort", abort },   .{ "setComplete", setComplete }, .{ "time", getTime },
-        .{ "seek", seek },      .{ "run", run },       .{ "setRate", setRate },         .{ "setVolume", setVolume },
-        .{ "state", getState }, .{ "wakeIn", wakeIn },
+        .{ "reset", reset },         .{ "load", load },      .{ "addBuffer", addBuffer },   .{ "removeBuffer", removeBuffer },
+        .{ "append", append },       .{ "info", getInfo },   .{ "ranges", ranges },         .{ "size", getSize },
+        .{ "remove", remove },       .{ "abort", abort },    .{ "changeType", changeType }, .{ "setComplete", setComplete },
+        .{ "time", getTime },        .{ "seek", seek },      .{ "run", run },               .{ "setRate", setRate },
+        .{ "setVolume", setVolume }, .{ "state", getState }, .{ "wakeIn", wakeIn },
     }) |entry| {
         const key = try vm.keyFrom(entry[0]);
         try vm.define(o, key, .object(try vm.newNative(key, entry[1], .{})), .method);
@@ -270,8 +306,11 @@ fn received(context: *anyopaque, r: *Engine.Resource) Error!void {
     const f = m.loaded;
     if (!f.isObject()) return;
     m.loaded = .undefined;
-    try m.buffers.append(m.page.gpa, .{});
-    const is_playable = m.append(&m.buffers.items[m.buffers.items.len - 1], r.body(), 0, std.math.minInt(i64), std.math.maxInt(i64)) catch |err| switch (err) {
+    const body = r.body();
+    try m.buffers.append(m.page.gpa, .{
+        .demuxer = if (Mp4.sniff(body)) .{ .mp4 = .{ .complete = true } } else .{ .webm = .{} },
+    });
+    const is_playable = m.append(&m.buffers.items[m.buffers.items.len - 1], body, 0, std.math.minInt(i64), std.math.maxInt(i64)) catch |err| switch (err) {
         error.OutOfMemory => |x| return x,
         else => false,
     };
@@ -283,7 +322,8 @@ fn received(context: *anyopaque, r: *Engine.Resource) Error!void {
 
 fn addBuffer(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
-    try m.buffers.append(m.page.gpa, .{});
+    const is_mp4 = c.args.len > 0 and std.mem.eql(u8, try b.string(vm, c.arg(0)), "mp4");
+    try m.buffers.append(m.page.gpa, .{ .demuxer = if (is_mp4) .{ .mp4 = .{} } else .{ .webm = .{} } });
     return .int(@intCast(m.buffers.items.len - 1));
 }
 
@@ -395,6 +435,16 @@ fn abort(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     const x = try bufferOf(vm, c) orelse return .undefined;
     x.demuxer.abort();
+    for (m.tracks(x)) |track| if (track) |t| t.interrupt();
+    return .undefined;
+}
+
+fn changeType(vm: *Vm, c: *const Call) Error!Value {
+    const m = try this(vm, c);
+    const x = try bufferOf(vm, c) orelse return .undefined;
+    const is_mp4 = c.args.len > 1 and std.mem.eql(u8, try b.string(vm, c.arg(1)), "mp4");
+    x.demuxer.deinit(m.page.gpa);
+    x.demuxer = if (is_mp4) .{ .mp4 = .{} } else .{ .webm = .{} };
     for (m.tracks(x)) |track| if (track) |t| t.interrupt();
     return .undefined;
 }
