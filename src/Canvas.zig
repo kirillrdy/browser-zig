@@ -215,11 +215,14 @@ pub fn drawPicture(c: *Canvas, gpa: std.mem.Allocator, levels: []const Bitmap, r
         width = w;
         height = h;
     }
+    const area: [4]f32 = .{ @floatFromInt(rect.left), @floatFromInt(rect.top), @floatFromInt(rect.right - rect.left), @floatFromInt(rect.bottom - rect.top) };
+    const level = chooseLevel(levels, @floatFromInt(width), @floatFromInt(height));
+    if (level.width == width and level.height == height) return c.drawBitmap(level, area, invert);
     const pixels = try gpa.alloc(u32, @as(usize, width) * height);
     defer gpa.free(pixels);
     const reduced: Bitmap = .{ .width = width, .height = height, .pixels = pixels };
-    reduce(chooseLevel(levels, @floatFromInt(width), @floatFromInt(height)), reduced);
-    c.drawBitmap(reduced, .{ @floatFromInt(rect.left), @floatFromInt(rect.top), @floatFromInt(rect.right - rect.left), @floatFromInt(rect.bottom - rect.top) }, invert);
+    reduce(level, reduced);
+    c.drawBitmap(reduced, area, invert);
 }
 
 fn chooseLevel(levels: []const Bitmap, width: f32, height: f32) Bitmap {
@@ -269,20 +272,29 @@ fn drawBitmapPart(c: *Canvas, bitmap: Bitmap, area: [4]f32, r: Rect, origin: [2]
     const x, const y, const width, const height = area;
     const columns: Samples = .init(bitmap.width, x, width, origin[0], start, 127);
     const rows: Samples = .init(bitmap.height, y, height, origin[1], origin[1], 1);
-    for (@intCast(r.top)..@intCast(r.bottom)) |py| {
-        const v = rows.at(@intCast(py));
-        const upper = bitmap.pixels[v.first * bitmap.width ..][0..bitmap.width];
-        const lower = bitmap.pixels[v.second * bitmap.width ..][0..bitmap.width];
-        for (c.pixels[py * c.width ..][@intCast(r.left)..@intCast(r.right)], @intCast(r.left)..) |*p, px| {
-            const u = columns.at(@intCast(px));
-            const wx: @Vector(4, u16) = @splat(u.sixteenths());
+    const Column = struct { first: u32, second: u32, weight: u16 };
+    var buffer: [512]Column = undefined;
+    var left = r.left;
+    while (left < r.right) : (left += buffer.len) {
+        const across = buffer[0..@intCast(@min(r.right - left, buffer.len))];
+        for (across, 0..) |*column, i| {
+            const u = columns.at(left + @as(i32, @intCast(i)));
+            column.* = .{ .first = @intCast(u.first), .second = @intCast(u.second), .weight = u.sixteenths() };
+        }
+        for (@intCast(r.top)..@intCast(r.bottom)) |py| {
+            const v = rows.at(@intCast(py));
+            const upper = bitmap.pixels[v.first * bitmap.width ..][0..bitmap.width];
+            const lower = bitmap.pixels[v.second * bitmap.width ..][0..bitmap.width];
             const wy: @Vector(4, u16) = @splat(v.sixteenths());
             const all: @Vector(4, u16) = @splat(16);
-            const top = channels(upper[u.first]) * (all - wx) + channels(upper[u.second]) * wx;
-            const bottom = channels(lower[u.first]) * (all - wx) + channels(lower[u.second]) * wx;
-            const sum = (top * (all - wy) + bottom * wy) >> @splat(8);
-            const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
-            p.* = over(p.*, pixel, invert);
+            for (c.pixels[py * c.width + @as(usize, @intCast(left)) ..][0..across.len], across) |*p, u| {
+                const wx: @Vector(4, u16) = @splat(u.weight);
+                const top = channels(upper[u.first]) * (all - wx) + channels(upper[u.second]) * wx;
+                const bottom = channels(lower[u.first]) * (all - wx) + channels(lower[u.second]) * wx;
+                const sum = (top * (all - wy) + bottom * wy) >> @splat(8);
+                const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
+                if (pixel >> 24 == 255 and !invert) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, invert);
+            }
         }
     }
 }
@@ -442,8 +454,7 @@ pub fn fillShadow(c: *Canvas, area: [4]f32, hole: Rect, deviation: f32, color: C
 }
 
 fn blendShadow(p: *u32, source: u32, amount: f32) void {
-    const coverage: u8 = @intFromFloat(@round(amount));
-    if (coverage > 0) p.* = blend(p.*, source, coverage);
+    p.* = blend(p.*, source, @intFromFloat(@round(amount)));
 }
 
 fn covered(at: f32, from: f32, to: f32, deviation: f32) f32 {
@@ -452,6 +463,8 @@ fn covered(at: f32, from: f32, to: f32, deviation: f32) f32 {
 
 fn normal(x: f32) f32 {
     const z = @abs(x);
+    // Beyond this, the tail is lost when it is taken from 1.
+    if (z > 6) return if (x > 0) 1 else 0;
     const t = 1 / (1 + 0.2316419 * z);
     const tail = 0.3989423 * @exp(-z * z / 2) * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
     return if (x > 0) 1 - tail else tail;

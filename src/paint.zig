@@ -33,18 +33,25 @@ pub const Painter = struct {
     pub fn document(p: *Painter, tree: layout.Tree) Allocator.Error!void {
         p.canvas.tiles = .{ .top = Canvas.snap(p.y), .width = @intCast(p.canvas.width) };
         defer p.canvas.tiles = null;
-        p.canvas.fill(p.canvas.clip, .white);
+        if (tree.root == null or p.color(backdropOf(tree.root.?).style.background).a != 255) p.canvas.fill(p.canvas.clip, .white);
         try p.contents(tree);
+    }
+
+    /// The box whose background covers the whole page.
+    fn backdropOf(root: *const Box) *const Box {
+        if (root.style.background.a != 0 or root.background_image != null) return root;
+        var source = root;
+        for (root.children) |c| {
+            if (c.node) |n| if (n.isTag(.body)) {
+                source = c;
+            };
+        }
+        return source;
     }
 
     pub fn contents(p: *Painter, tree: layout.Tree) Allocator.Error!void {
         const root = tree.root orelse return;
-        var source = root;
-        if (root.style.background.a == 0 and root.background_image == null) for (root.children) |c| {
-            if (c.node) |n| if (n.isTag(.body)) {
-                source = c;
-            };
-        };
+        const source = backdropOf(root);
         p.canvas.fill(p.canvas.clip, p.color(source.style.background));
         if (source.background_image != null) {
             const area = root.*;
