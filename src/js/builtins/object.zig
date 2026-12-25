@@ -431,13 +431,13 @@ fn functionToString(vm: *Vm, c: *const Call) Error!Value {
     const o = c.this.asObject();
     if (o.class == .function) {
         const code = o.cell(bytecode.Closure).code;
-        if (code.end > code.start) return vm.newString(code.source.text[code.start..code.end]);
+        if (!std.mem.startsWith(u8, code.source.url, "browser:") and code.end > code.start) return vm.newString(code.source.text[code.start..code.end]);
     }
-    const own: []u8 = if (o.class == .native_function) blk: {
+    const own: []u8 = blk: {
         const e = o.shape.find(vm.name(.name)) orelse break :blk try vm.gpa.dupe(u8, "");
         const v = o.slot(e.slot).*;
         break :blk if (v.isString()) try vm.utf8(vm.gpa, v) else try vm.gpa.dupe(u8, "");
-    } else try vm.gpa.dupe(u8, "");
+    };
     defer vm.gpa.free(own);
     const text = try std.fmt.allocPrint(vm.gpa, "function {s}() {{ [native code] }}", .{own});
     defer vm.gpa.free(text);

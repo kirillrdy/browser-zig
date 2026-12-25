@@ -223,7 +223,8 @@ fn tokensOf(vm: *Vm, v: Value) Error!Tokens {
         const o = v.asObject();
         const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
         const attribute = o.shape.find(.symbol(b.engineOf(vm).private[2]));
-        return .{ .node = node, .attribute = if (attribute) |a| (if (o.slot(a.slot).* == Value.int(0)) "class" else "rel") else "class" };
+        const kind = if (attribute) |a| o.slot(a.slot).* else Value.int(0);
+        return .{ .node = node, .attribute = if (kind == Value.int(2)) "sandbox" else if (kind == Value.int(1)) "rel" else "class" };
     }
     return vm.throwType("Illegal invocation", .{});
 }
@@ -241,10 +242,15 @@ fn tokenAt(vm: *Vm, t: Tokens, index: usize) Error!?Value {
 
 const tokens_class: HostClass = .{ .name = "DOMTokenList", .get = tokensGet, .trace = b.node_class.trace };
 
-pub fn tokenList(vm: *Vm, node: *Node, which: u1) Error!Value {
+pub fn tokenList(vm: *Vm, node: *Node, which: u2) Error!Value {
     const page = b.pageOfNode(node);
     const wrapper = (try b.wrap(node)).asObject();
-    const key: Value = .symbol(page.engine.private[3 + @as(usize, which)]);
+    const slot: usize = switch (which) {
+        0 => 3,
+        1 => 4,
+        else => 7,
+    };
+    const key: Value = .symbol(page.engine.private[slot]);
     if (wrapper.shape.find(key)) |e| return wrapper.slot(e.slot).*;
     const o = try vm.newObjectWith(page.prototype(.DOMTokenList), .host);
     o.data = .{ .host = .{ .class = &tokens_class, .ptr = node } };
@@ -353,6 +359,31 @@ fn tokensForEach(vm: *Vm, c: *const Call) Error!Value {
     const t = try tokensOf(vm, c.this);
     for (try split(vm, t.node.attr(t.attribute) orelse ""), 0..) |w, i| _ = try vm.call(c.arg(0), c.arg(1), &.{ try b.text(vm, w), .int(@intCast(i)), c.this });
     return .undefined;
+}
+
+fn tokensSupports(vm: *Vm, c: *const Call) Error!Value {
+    const t = try tokensOf(vm, c.this);
+    const token = try b.string(vm, c.arg(0));
+    if (std.mem.eql(u8, t.attribute, "sandbox")) {
+        for ([_][]const u8{
+            "allow-downloads", "allow-forms", "allow-modals", "allow-orientation-lock",
+            "allow-pointer-lock", "allow-popups", "allow-popups-to-escape-sandbox",
+            "allow-presentation", "allow-same-origin", "allow-scripts",
+            "allow-storage-access-by-user-activation", "allow-top-navigation",
+            "allow-top-navigation-by-user-activation", "allow-top-navigation-to-custom-protocols",
+        }) |k| if (std.ascii.eqlIgnoreCase(token, k)) return .true;
+        return .false;
+    }
+    if (std.mem.eql(u8, t.attribute, "rel")) {
+        for ([_][]const u8{
+            "alternate", "author", "bookmark", "canonical", "dns-prefetch", "external", "help",
+            "icon", "license", "manifest", "modulepreload", "next", "nofollow", "noopener",
+            "noreferrer", "opener", "pingback", "preconnect", "prefetch", "preload", "prev",
+            "search", "stylesheet", "tag",
+        }) |k| if (std.ascii.eqlIgnoreCase(token, k)) return .true;
+        return .false;
+    }
+    return vm.throwType("DOMTokenList has no supported tokens.", .{});
 }
 
 const data_class: HostClass = .{ .name = "DOMStringMap", .get = dataGet, .set = dataSet, .delete = dataDelete, .keys = dataKeys, .trace = b.node_class.trace };
@@ -489,6 +520,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try nodes.accessor(vm, page, .DOMTokenList, "length", tokensLength, null, 0);
     try nodes.method(vm, page, .DOMTokenList, "item", tokensItem, 1, 0);
     try nodes.method(vm, page, .DOMTokenList, "forEach", tokensForEach, 1, 0);
+    try nodes.method(vm, page, .DOMTokenList, "supports", tokensSupports, 1, 0);
     try nodes.method(vm, page, .DOMTokenList, "toString", tokensValue, 0, 0);
     try iterable(vm, page, .DOMTokenList, true);
     try nodes.accessor(vm, page, .NamedNodeMap, "length", attributesLength, null, 0);

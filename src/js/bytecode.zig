@@ -80,6 +80,7 @@ pub const Op = enum(u8) {
     jump_seq,
     jump_eq,
     call,
+    direct_eval,
     call_spread,
     construct,
     construct_spread,
@@ -172,6 +173,7 @@ pub const Cache = struct {
 pub const Handler = struct { start: u32, end: u32, target: u32, register: u16, is_catch: bool };
 
 pub const UpvalueSource = struct { from_parent_register: bool, index: u16 };
+pub const EvalBinding = struct { name: []const u8, from_register: bool, index: u16 };
 
 pub const Source = struct {
     text: []const u8,
@@ -208,6 +210,7 @@ pub const Code = struct {
     functions: []const *Code = &.{},
     handlers: []const Handler = &.{},
     upvalues: []const UpvalueSource = &.{},
+    eval_envs: []const []const EvalBinding = &.{},
     regexps: []const RegExpLiteral = &.{},
     templates: []TemplateLiteral = &.{},
     source: *Source,
@@ -261,6 +264,11 @@ pub const Code = struct {
         gpa.free(c.functions);
         gpa.free(c.handlers);
         gpa.free(c.upvalues);
+        for (c.eval_envs) |env| {
+            for (env) |eb| gpa.free(eb.name);
+            gpa.free(env);
+        }
+        gpa.free(c.eval_envs);
         gpa.free(c.regexps);
         for (c.templates) |t| {
             gpa.free(t.cooked);

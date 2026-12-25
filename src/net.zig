@@ -109,18 +109,42 @@ fn exchange(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, opti
     const is_safe = method == .GET or method == .HEAD;
 
     var headers: std.ArrayList(std.http.Header) = .empty;
-    try headers.append(arena, .{ .name = "accept", .value = "text/html,text/css,text/plain;q=0.9,*/*;q=0.5" });
+    var has_accept = false;
+    for (options.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "accept")) {
+        has_accept = true;
+        break;
+    };
+    if (!has_accept) try headers.append(arena, .{ .name = "accept", .value = if (options.is_navigation) "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" else "*/*" });
+    try headers.append(arena, .{ .name = "accept-language", .value = "en-US,en;q=0.9" });
     try headers.appendSlice(arena, options.headers);
     const own_origin = if (own) |o| try o.origin(arena) else null;
     const is_foreign = if (own_origin) |o| !std.mem.eql(u8, o, try url.origin(arena)) else false;
     if (own_origin) |o| if (!is_safe or (options.is_script and is_foreign)) try headers.append(arena, .{ .name = "origin", .value = o });
+    if (own) |o| {
+        if (std.mem.eql(u8, o.scheme, "http:") or std.mem.eql(u8, o.scheme, "https:")) {
+            var ref_url = o.*;
+            ref_url.fragment = "";
+            if (!is_foreign) {
+                try headers.append(arena, .{ .name = "referer", .value = try ref_url.format(arena) });
+            } else if (!std.mem.eql(u8, o.scheme, "https:") or std.mem.eql(u8, url.scheme, "https:")) {
+                try headers.append(arena, .{ .name = "referer", .value = try std.mem.concat(arena, u8, &.{ own_origin.?, "/" }) });
+            }
+        }
+    }
+    const is_same_site = !options.is_third_party and (if (own) |o| Cookies.isSameSite(o, &url) else true);
+    const fetch_site: []const u8 = if (own == null) "none" else if (!is_foreign) "same-origin" else if (is_same_site) "same-site" else "cross-site";
+    const fetch_mode: []const u8 = if (options.is_navigation) "navigate" else if (options.is_script) "no-cors" else if (is_foreign) "cors" else "same-origin";
+    const fetch_dest: []const u8 = if (options.is_navigation) "document" else if (options.is_script) "script" else "empty";
+    try headers.append(arena, .{ .name = "sec-fetch-site", .value = fetch_site });
+    try headers.append(arena, .{ .name = "sec-fetch-mode", .value = fetch_mode });
+    try headers.append(arena, .{ .name = "sec-fetch-dest", .value = fetch_dest });
+    if (options.is_navigation) try headers.append(arena, .{ .name = "upgrade-insecure-requests", .value = "1" });
 
     const jar = switch (options.credentials) {
         .include => cookies,
         .same_origin => if (is_foreign) null else cookies,
         .omit => null,
     };
-    const is_same_site = !options.is_third_party and (if (own) |o| Cookies.isSameSite(o, &url) else true);
     if (jar) |c| {
         const text = try c.get(arena, &url, .{ .site = if (is_same_site) .same else if (options.is_navigation and is_safe) .link else .cross });
         if (text.len > 0) try headers.append(arena, .{ .name = "cookie", .value = text });
@@ -129,7 +153,7 @@ fn exchange(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, opti
     var request = try client.request(method, uri, .{
         .redirect_behavior = .unhandled,
         .headers = .{
-            .user_agent = .{ .override = "Mozilla/5.0 (X11; Linux x86_64)" },
+            .user_agent = .{ .override = "Mozilla/5.0 (X11; Linux x86_64) BrowserZig/1.0 Chrome/153.0.0.0 AppleWebKit/537.36 Safari/537.36" },
             .accept_encoding = .{ .override = "gzip, deflate" },
         },
         .extra_headers = headers.items,

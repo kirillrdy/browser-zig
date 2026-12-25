@@ -549,6 +549,19 @@ fn execute(vm: *Vm) Error!Value {
                 pc += 1;
                 continue :sw i.op;
             },
+            .direct_eval => {
+                frame.pc = @intCast(pc);
+                const callee_v = regs[i.b];
+                const count = i.x;
+                if (callee_v.isObject() and callee_v.asObject() == vm.realm.get(.eval)) {
+                    regs[i.a] = try vm.directEval(frame, i.c, if (count > 0) regs[i.b + 2] else .undefined);
+                } else {
+                    regs[i.a] = try vm.call(callee_v, regs[i.b + 1], regs[i.b + 2 .. i.b + 2 + count]);
+                }
+                i = instructions[pc];
+                pc += 1;
+                continue :sw i.op;
+            },
             .call => {
                 var callee = regs[i.b];
                 var this = regs[i.b + 1];

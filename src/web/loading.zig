@@ -26,9 +26,11 @@ pub const Loader = struct {
     phase: enum { waiting, parsing, deferred, loading, complete } = .waiting,
     builder: ?TreeBuilder = null,
     pumping: bool = false,
+    flushing_ordered: bool = false,
     queued: bool = false,
     parser_script: ?*Script = null,
     deferred: std.ArrayList(*Script) = .empty,
+    ordered: std.ArrayList(*Script) = .empty,
     scripts: std.ArrayList(*Script) = .empty,
     pending_sheets: u32 = 0,
     blockers: u32 = 0,
@@ -70,6 +72,7 @@ const Script = struct {
     is_module: bool,
     is_external: bool,
     is_async: bool = false,
+    is_ordered: bool = false,
     text: []const u8 = "",
     url: []const u8,
     state: enum { loading, ready, failed } = .loading,
@@ -312,7 +315,10 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
     const s = try a.create(Script);
     s.* = .{ .page = page, .node = node, .is_module = is_module, .is_external = source != null, .url = page.base_url, .text = text.items };
     try l.scripts.append(a, s);
-    s.is_async = node.attr("async") != null or !from_parser;
+    s.is_async = node.attr("async") != null or (!from_parser and !state.indeterminate);
+    const ordered_dynamic = !from_parser and !s.is_async and source != null and !is_module;
+    s.is_ordered = ordered_dynamic;
+    if (ordered_dynamic) try l.ordered.append(a, s);
     const defers = from_parser and !s.is_async and (is_module or (source != null and node.attr("defer") != null));
     if (source) |reference| {
         const url = net.resolve(a, page.base_url, std.mem.trim(u8, reference, " \t\r\n")) catch "";
@@ -341,6 +347,13 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
         l.parser_script = s;
         return;
     }
+    if (ordered_dynamic) {
+        if (!s.done and l.phase != .complete) {
+            s.blocks_load = true;
+            l.blockers += 1;
+        }
+        return flushOrdered(page);
+    }
     if (s.state != .loading and !s.is_module) return execute(s);
     if (l.phase != .complete) {
         s.blocks_load = true;
@@ -349,9 +362,22 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
     if (s.state != .loading) try executeAsync(s);
 }
 
+fn flushOrdered(page: *Page) Error!void {
+    const l = &page.loader;
+    if (l.flushing_ordered) return;
+    l.flushing_ordered = true;
+    defer l.flushing_ordered = false;
+    while (l.ordered.items.len > 0 and l.ordered.items[0].state != .loading) {
+        const s = l.ordered.orderedRemove(0);
+        try executeAsync(s);
+        if (page.detached) return;
+    }
+}
+
 fn scriptLoaded(context: *anyopaque, r: *Resource) Error!void {
     const s: *Script = @ptrCast(@alignCast(context));
     s.state = if (r.ok()) .ready else .failed;
+    if (s.is_ordered) return flushOrdered(s.page);
     if (s.is_async) return executeAsync(s);
     try pump(s.page);
 }

@@ -80,6 +80,7 @@ const Function = struct {
     functions: std.ArrayList(*Code) = .empty,
     handlers: std.ArrayList(bytecode.Handler) = .empty,
     upvalues: std.ArrayList(bytecode.UpvalueSource) = .empty,
+    eval_envs: std.ArrayList([]const bytecode.EvalBinding) = .empty,
     regexps: std.ArrayList(bytecode.RegExpLiteral) = .empty,
     templates: std.ArrayList(bytecode.TemplateLiteral) = .empty,
     chain_exits: ?*Jumps = null,
@@ -94,6 +95,32 @@ fn fail(c: *Compiler, message: []const u8) Error {
 
 fn failName(c: *Compiler, comptime format: []const u8, name: []const u8) Error {
     return c.fail(try std.fmt.allocPrint(c.arena, format, .{name}));
+}
+
+pub fn compileDirectEval(c: *Compiler, program: *const ast.Program, env: []const bytecode.EvalBinding) Error!*Code {
+    var f: Function = .{ .parent = null, .node = program.function, .is_global = true };
+    c.f = &f;
+    var scope: Scope = .{ .base = 0, .parent = null };
+    f.scope = &scope;
+    for (env, 0..) |eb, i| {
+        const idx: u16 = @intCast(i);
+        try scope.bindings.put(c.arena, eb.name, .{ .name = eb.name, .storage = .{ .upvalue = idx } });
+        try f.upvalues.append(c.arena, .{ .from_parent_register = false, .index = idx });
+    }
+    const node = program.function;
+    f.completion = c.temp();
+    try c.emit(.load_value, 0, f.completion.?, 0, 0);
+    var inner_scope: Scope = .{ .base = @intCast(f.next_register), .parent = &scope };
+    f.scope = &inner_scope;
+    for (node.variables) |name| {
+        const r = try c.declare(name, .{});
+        try c.loadConstant(r, .undefined);
+    }
+    try c.declareLexicals(node.body.lexicals, false);
+    try c.hoistFunctions(&node.body);
+    for (node.body.body) |s| try c.statement(s);
+    try c.emit(.ret, 0, f.completion.?, 0, 0);
+    return c.finish(&f, "");
 }
 
 pub fn compileScript(c: *Compiler, program: *const ast.Program) Error!*Code {
@@ -173,6 +200,15 @@ fn finish(c: *Compiler, f: *Function, name: []const u8) Error!*Code {
     code.functions = try gpa.dupe(*Code, f.functions.items);
     code.handlers = try gpa.dupe(bytecode.Handler, f.handlers.items);
     code.upvalues = try gpa.dupe(bytecode.UpvalueSource, f.upvalues.items);
+    if (f.eval_envs.items.len > 0) {
+        const envs = try gpa.alloc([]const bytecode.EvalBinding, f.eval_envs.items.len);
+        for (f.eval_envs.items, envs) |src_env, *dst_env| {
+            const copy = try gpa.alloc(bytecode.EvalBinding, src_env.len);
+            for (src_env, copy) |eb, *ceb| ceb.* = .{ .name = try gpa.dupe(u8, eb.name), .from_register = eb.from_register, .index = eb.index };
+            dst_env.* = copy;
+        }
+        code.eval_envs = envs;
+    }
     code.regexps = try gpa.dupe(bytecode.RegExpLiteral, f.regexps.items);
     code.templates = try gpa.dupe(bytecode.TemplateLiteral, f.templates.items);
     code.start = node.start;
@@ -1336,7 +1372,39 @@ fn compileCall(c: *Compiler, n: *const Node, call: @FieldType(Node.Data, "call")
     try c.chainCheck(base, call.optional);
     if (try c.arguments(call.arguments)) |count| {
         c.position = n.pos;
-        try c.emit(.call, 0, dst, base, count);
+        if (!call.optional and call.callee.data == .identifier and std.mem.eql(u8, call.callee.data.identifier, "eval") and !c.f.is_global) {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var list: std.ArrayList(bytecode.EvalBinding) = .empty;
+            var pf: ?*Function = c.f;
+            while (pf) |ff| : (pf = ff.parent) {
+                var sc = ff.scope;
+                while (sc) |s| : (sc = s.parent) {
+                    for (s.bindings.keys()) |bname| {
+                        if (std.mem.eql(u8, bname, "this") or std.mem.eql(u8, bname, "%callee") or std.mem.eql(u8, bname, "new.target") or std.mem.eql(u8, bname, "arguments") or (bname.len > 0 and bname[0] == '%')) continue;
+                        if (seen.contains(bname)) continue;
+                        try seen.put(c.arena, bname, {});
+                        const ref = try c.resolve(c.f, bname, null);
+                        switch (ref.storage) {
+                            .register => |r| {
+                                var cs = c.f.scope;
+                                while (cs) |cs_item| : (cs = cs_item.parent) if (r >= cs_item.base) {
+                                    cs_item.captured = true;
+                                    break;
+                                };
+                                try list.append(c.arena, .{ .name = bname, .from_register = true, .index = r });
+                            },
+                            .upvalue => |u| try list.append(c.arena, .{ .name = bname, .from_register = false, .index = u }),
+                            .global => {},
+                        }
+                    }
+                }
+            }
+            const env_id: u16 = @intCast(c.f.eval_envs.items.len);
+            try c.f.eval_envs.append(c.arena, list.items);
+            try c.emit(.direct_eval, @intCast(@min(count, 255)), dst, base, env_id);
+        } else {
+            try c.emit(.call, 0, dst, base, count);
+        }
     } else {
         c.position = n.pos;
         try c.emit(.call_spread, 0, dst, base, 0);

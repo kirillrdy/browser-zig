@@ -555,6 +555,19 @@
   }
   Object.defineProperty(Performance.prototype, "now", { value: host.now, writable: true, configurable: true, enumerable: true });
   tag(Performance);
+  const navEntry = {
+    name: location.href, entryType: "navigation", startTime: 0, duration: 0, initiatorType: "navigation",
+    nextHopProtocol: "h2", workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: 0,
+    domainLookupStart: 0, domainLookupEnd: 0, connectStart: 0, connectEnd: 0, secureConnectionStart: 0,
+    requestStart: 0, responseStart: 0, responseEnd: 0, transferSize: 0, encodedBodySize: 0, decodedBodySize: 0,
+    unloadEventStart: 0, unloadEventEnd: 0, domInteractive: 0, domContentLoadedEventStart: 0,
+    domContentLoadedEventEnd: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0, type: "navigate", redirectCount: 0,
+    toJSON() { return { ...this }; },
+  };
+  class PerformanceNavigationTiming { constructor() {} }
+  Object.setPrototypeOf(navEntry, PerformanceNavigationTiming.prototype);
+  tag(PerformanceNavigationTiming);
+  entries.push(navEntry);
   define("performance", new Performance());
   class PerformanceObserver {
     #callback; #types = []; #list = [];
@@ -639,22 +652,41 @@
   define("matchMedia", (q) => new MediaQueryList(String(q)));
   window.addEventListener("resize", () => { for (const q of queries) { const m = q.matches; if (m !== q._last) { q._last = m; q.dispatchEvent(new MediaQueryListEvent("change", { media: q.media, matches: m })); } } });
 
+  class PluginArray {
+    get length() { return 0; }
+    item() { return null; }
+    namedItem() { return null; }
+    refresh() {}
+    *[Symbol.iterator]() {}
+  }
+  class MimeTypeArray {
+    get length() { return 0; }
+    item() { return null; }
+    namedItem() { return null; }
+    *[Symbol.iterator]() {}
+  }
+  tag(PluginArray); tag(MimeTypeArray);
+  const pluginArray = new PluginArray();
+  const mimeTypeArray = new MimeTypeArray();
+
   class Navigator {
-    get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64)"; }
-    get appVersion() { return "5.0 (X11; Linux x86_64)"; }
+    get userAgent() { return "Mozilla/5.0 (X11; Linux x86_64) BrowserZig/1.0 Chrome/153.0.0.0 AppleWebKit/537.36 Safari/537.36"; }
+    get appVersion() { return "5.0 (X11; Linux x86_64) BrowserZig/1.0 Chrome/153.0.0.0 AppleWebKit/537.36 Safari/537.36"; }
     get appName() { return "Netscape"; }
     get appCodeName() { return "Mozilla"; }
     get product() { return "Gecko"; }
+    get productSub() { return "20030107"; }
     get platform() { return "Linux x86_64"; }
-    get vendor() { return ""; }
+    get vendor() { return "Google Inc."; }
     get language() { return "en-US"; }
     get languages() { return ["en-US", "en"]; }
     get onLine() { return true; }
     get cookieEnabled() { return true; }
+    get pdfViewerEnabled() { return false; }
     get hardwareConcurrency() { return 4; }
     get maxTouchPoints() { return 0; }
-    get plugins() { return []; }
-    get mimeTypes() { return []; }
+    get plugins() { return pluginArray; }
+    get mimeTypes() { return mimeTypeArray; }
     get doNotTrack() { return null; }
     get webdriver() { return false; }
     get clipboard() { return { writeText: async () => {}, readText: async () => "" }; }
@@ -674,10 +706,54 @@
   for (const n of ["locationbar", "menubar", "personalbar", "scrollbars", "statusbar", "toolbar"]) define(n, bar());
 
   const digits = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
-  define("crypto", {
-    getRandomValues: host.random,
-    randomUUID() { const b = host.random(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map((x) => digits[x]).join(""); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; },
-  });
+  const b64url = (u8) => btoa(String.fromCharCode(...u8)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  class CryptoKey {
+    constructor(type, extractable, algorithm, usages, raw) {
+      this.type = type; this.extractable = extractable; this.algorithm = algorithm; this.usages = usages;
+      Object.defineProperty(this, "_raw", { value: raw });
+    }
+  }
+  tag(CryptoKey);
+  class SubtleCrypto {
+    async digest(alg, data) {
+      const name = (typeof alg === "string" ? alg : alg?.name || "").toUpperCase();
+      if (name === "SHA-256") return host.sha256(bytesOf(data)).buffer;
+      throw new DOMException("Unsupported digest algorithm", "NotSupportedError");
+    }
+    async generateKey(alg, extractable, usages) {
+      const name = (typeof alg === "string" ? alg : alg?.name || "").toUpperCase();
+      if (name === "ECDH" || name === "ECDSA") {
+        const buf = host.ecGenerateP256();
+        const priv = buf.slice(0, 32), pub = buf.slice(32, 97);
+        const a = { name, namedCurve: alg?.namedCurve || "P-256" };
+        return {
+          publicKey: new CryptoKey("public", true, a, usages.filter((u) => u === "verify"), pub),
+          privateKey: new CryptoKey("private", !!extractable, a, usages.filter((u) => u !== "verify"), { priv, pub }),
+        };
+      }
+      throw new DOMException("Unsupported algorithm", "NotSupportedError");
+    }
+    async exportKey(format, key) {
+      const f = String(format).toLowerCase();
+      if (f === "raw" && key.type === "public") return key._raw.slice().buffer;
+      if (f === "jwk") {
+        const pub = key.type === "public" ? key._raw : key._raw.pub;
+        const jwk = { kty: "EC", crv: "P-256", x: b64url(pub.slice(1, 33)), y: b64url(pub.slice(33, 65)), ext: key.extractable, key_ops: key.usages };
+        if (key.type === "private") jwk.d = b64url(key._raw.priv);
+        return jwk;
+      }
+      throw new DOMException("Unsupported exportKey format", "NotSupportedError");
+    }
+  }
+  tag(SubtleCrypto);
+  class Crypto {
+    get subtle() { return subtleCrypto; }
+    getRandomValues(a) { return host.random(a); }
+    randomUUID() { const b = host.random(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map((x) => digits[x]).join(""); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; }
+  }
+  tag(Crypto);
+  const subtleCrypto = new SubtleCrypto();
+  define("crypto", new Crypto());
 
   tag(class TextEncoder { get encoding() { return "utf-8"; } encode(s = "") { return host.encode(String(s)); } encodeInto(s, to) { const b = host.encode(String(s)).subarray(0, to.length); to.set(b); return { read: s.length, written: b.length }; } });
   tag(class TextDecoder { constructor(label = "utf-8", options = {}) { this.encoding = String(label).toLowerCase(); this.fatal = !!options.fatal; this.ignoreBOM = !!options.ignoreBOM; } decode(v) { return v === undefined ? "" : host.decode(bytesOf(v)); } });

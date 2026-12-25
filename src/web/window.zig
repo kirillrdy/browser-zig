@@ -343,6 +343,28 @@ fn randomBytes(vm: *Vm, c: *const Call) Error!Value {
     return c.arg(0);
 }
 
+fn sha256Digest(vm: *Vm, c: *const Call) Error!Value {
+    const bytes = js.typed_array.bytesOf(c.arg(0)) orelse "";
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    const array = try js.typed_array.newArray(vm, .uint8, 32);
+    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..32], &out);
+    return .object(array);
+}
+
+fn ecGenerateP256(vm: *Vm, _: *const Call) Error!Value {
+    const P256 = std.crypto.ecc.P256;
+    var priv: [32]u8 = undefined;
+    b.engineOf(vm).io.random(&priv);
+    const pub_pt = P256.basePoint.mul(priv, .big) catch return vm.throwType("Key generation failed", .{});
+    const uncomp = pub_pt.toUncompressedSec1();
+    const array = try js.typed_array.newArray(vm, .uint8, 32 + 65);
+    const dst = js.typed_array.bytesOf(.object(array)).?;
+    @memcpy(dst[0..32], &priv);
+    @memcpy(dst[32..97], &uncomp);
+    return .object(array);
+}
+
 fn watchGeometry(vm: *Vm, c: *const Call) Error!Value {
     b.pageOf(vm).geometry_observer = c.arg(0);
     return .undefined;
@@ -357,11 +379,12 @@ fn setNeedsFrame(vm: *Vm, c: *const Call) Error!Value {
 
 fn postTarget(vm: *Vm, c: *const Call) Error!Value {
     const page = thisPage(vm, c);
+    const sender: *Page = if (vm.depth > 0) @ptrCast(@alignCast(vm.frames[vm.depth - 1].closure.realm.host.?)) else b.pageOf(vm);
     const receive = try vm.getNamed(page.prelude, "receive");
     const clone = try vm.getNamed(page.prelude, "clone");
     const data = try vm.call(clone, .undefined, &.{c.arg(0)});
-    const origin = if (try url_parser.parse(b.scratch(vm), b.pageOf(vm).url, null)) |u| try u.origin(b.scratch(vm)) else "null";
-    const packet = try vm.newArray(&.{ data, try b.text(vm, origin), .object(b.pageOf(vm).window.?), if (c.args.len > 2) c.arg(2) else if (c.arg(1).isObject()) try b.member(vm, c.arg(1), "transfer") else .undefined });
+    const origin = if (try url_parser.parse(b.scratch(vm), sender.url, null)) |u| try u.origin(b.scratch(vm)) else "null";
+    const packet = try vm.newArray(&.{ data, try b.text(vm, origin), .object(sender.window.?), if (c.args.len > 2) c.arg(2) else if (c.arg(1).isObject()) try b.member(vm, c.arg(1), "transfer") else .undefined });
     try page.engine.queueCallback(page, receive, .object(packet));
     return .undefined;
 }
@@ -471,6 +494,8 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "encode", .{}, encodeUtf8 },
         .{ "decode", .{}, decodeUtf8 },
         .{ "random", .{}, randomBytes },
+        .{ "sha256", .{}, sha256Digest },
+        .{ "ecGenerateP256", .{}, ecGenerateP256 },
         .{ "parseDocument", .{}, nodes.parseDocument },
         .{ "serialize", .{}, serialize },
         .{ "watchGeometry", .{}, watchGeometry },

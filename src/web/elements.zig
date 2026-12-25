@@ -122,7 +122,12 @@ fn getClassList(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn setClassList(vm: *Vm, c: *const Call) Error!Value {
-    try tree.setAttribute(try b.thisElement(vm, c), if (c.native().magic == 0) "class" else "rel", try b.string(vm, c.arg(0)));
+    const attr: []const u8 = switch (c.native().magic) {
+        0 => "class",
+        1 => "rel",
+        else => "sandbox",
+    };
+    try tree.setAttribute(try b.thisElement(vm, c), attr, try b.string(vm, c.arg(0)));
     return .undefined;
 }
 
@@ -808,13 +813,13 @@ fn imageComplete(vm: *Vm, c: *const Call) Error!Value {
 
 fn asyncFlag(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    return .boolean(n.attr("async") != null or (n.state != null and n.state.?.load == null and n.state.?.adopted == null and n.wrapper != null and n.parent == null));
+    return .boolean(n.attr("async") != null or ((n.state == null or !n.state.?.indeterminate) and n.parent == null));
 }
 
 fn setAsyncFlag(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     try tree.setAttribute(n, "async", if (c.arg(0).truthy()) "" else null);
-    if (!c.arg(0).truthy()) (try n.ensureState()).indeterminate = true;
+    (try n.ensureState()).indeterminate = !c.arg(0).truthy();
     return .undefined;
 }
 
@@ -1097,6 +1102,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try accessor(vm, page, .HTMLAnchorElement, "text", scriptText, setScriptText, 0);
     try accessor(vm, page, .HTMLIFrameElement, "contentDocument", contentDocument, null, 0);
     try accessor(vm, page, .HTMLIFrameElement, "contentWindow", contentDocument, null, 1);
+    try accessor(vm, page, .HTMLIFrameElement, "sandbox", getClassList, setClassList, 2);
     try accessor(vm, page, .HTMLTemplateElement, "content", templateContent, null, 0);
     try method(vm, page, .HTMLSlotElement, "assignedNodes", assignedNodes, 0, 0);
     try method(vm, page, .HTMLSlotElement, "assignedElements", assignedNodes, 0, 1);

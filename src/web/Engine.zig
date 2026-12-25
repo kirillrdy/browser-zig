@@ -243,6 +243,7 @@ pub fn create(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, w
         .now_ms = wallClock,
     };
     vm.timezone = localTimezone(e);
+    vm.timezone_name = localTimezoneName(e);
     return e;
 }
 
@@ -250,6 +251,21 @@ fn localTimezone(e: *Engine) ?std.tz.Tz {
     const data = Io.Dir.cwd().readFileAlloc(e.io, "/etc/localtime", e.permanent.allocator(), .limited(1 << 20)) catch return null;
     var reader: Io.Reader = .fixed(data);
     return std.tz.Tz.parse(e.permanent.allocator(), &reader) catch null;
+}
+
+fn localTimezoneName(e: *Engine) []const u8 {
+    var buf: [512]u8 = undefined;
+    var path: []const u8 = "/etc/localtime";
+    for (0..4) |_| {
+        const n = Io.Dir.cwd().readLink(e.io, path, &buf) catch break;
+        const target = buf[0..n];
+        if (std.mem.indexOf(u8, target, "zoneinfo/")) |i| {
+            const name = target[i + "zoneinfo/".len ..];
+            if (name.len > 0) return e.permanent.allocator().dupe(u8, name) catch "UTC";
+        }
+        path = target;
+    }
+    return "UTC";
 }
 
 pub fn destroy(e: *Engine) void {

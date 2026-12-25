@@ -57,6 +57,7 @@ random: std.Random.DefaultPrng = .init(0x2545F4914F6CDD1D),
 ready: bool = false,
 has_realm: bool = false,
 timezone: ?std.tz.Tz = null,
+timezone_name: []const u8 = "UTC",
 host: Host = .{},
 regexp_cache: @import("regexp.zig").Cache = .empty,
 regexp_scratch: @import("Pattern.zig").Scratch = .{},
@@ -1618,6 +1619,38 @@ pub fn runCode(vm: *Vm, code: *Code, this: Value) Error!Value {
     const f = try vm.functionObject(c);
     try vm.checkNative();
     try vm.pushFrame(f, this, .undefined, &.{}, true);
+    return interpreter.run(vm, null);
+}
+
+pub fn directEval(vm: *Vm, frame: *Frame, env_id: u16, arg: Value) Error!Value {
+    if (!arg.isString()) return arg;
+    const text = try vm.utf8(vm.gpa, arg);
+    defer vm.gpa.free(text);
+    const env = frame.code.eval_envs[env_id];
+    var arena: std.heap.ArenaAllocator = .init(vm.gpa);
+    defer arena.deinit();
+    const owned = try vm.newSource(text, "eval");
+    var parser: @import("Parser.zig") = .init(arena.allocator(), owned.text);
+    const program = parser.parseProgram(.{ .strict = frame.code.strict }) catch |err| return vm.syntaxError(err, parser.message, owned, parser.position);
+    var compiler: @import("Compiler.zig") = .{ .arena = arena.allocator(), .heap = &vm.heap, .atoms = &vm.atoms, .source = owned };
+    const code = compiler.compileDirectEval(program, env) catch |err| return vm.syntaxError(err, compiler.message, owned, compiler.position);
+    const size = env.len * @sizeOf(*Upvalue);
+    const large = size > Heap.max_cell - @sizeOf(Closure);
+    const cl = try vm.heap.createWithTail(Closure, if (large) 0 else size);
+    cl.* = .{ .code = code, .realm = vm.realm, .module = frame.closure.module };
+    if (large) {
+        cl.owned = try vm.gpa.alloc(*Upvalue, env.len);
+        cl.external = cl.owned.?[0..0];
+    }
+    const own = frame.closure.upvalues();
+    const tail: [*]*Upvalue = if (cl.owned) |o| o.ptr else @ptrFromInt(@intFromPtr(cl) + @sizeOf(Closure));
+    for (env, 0..) |eb, i| {
+        tail[i] = if (eb.from_register) try vm.openUpvalue(frame, &frame.registers[eb.index]) else own[eb.index];
+        if (cl.owned) |o| cl.external = o[0 .. i + 1] else cl.upvalue_count += 1;
+    }
+    const f = try vm.functionObject(cl);
+    try vm.checkNative();
+    try vm.pushFrame(f, frame.this, .undefined, &.{}, true);
     return interpreter.run(vm, null);
 }
 

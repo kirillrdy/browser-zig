@@ -224,7 +224,7 @@ fn compare(vm: *Vm, c: *const Call) Error!Value {
 }
 
 const source =
-    \\(function (formatNumber, formatDate, compare) {
+    \\(function (formatNumber, formatDate, compare, defaultTimeZone) {
     \\  "use strict";
     \\  const Intl = {};
     \\  const locale = (l) => { const x = Array.isArray(l) ? l[0] : l; return x === undefined ? "en-US" : String(x); };
@@ -234,7 +234,7 @@ const source =
     \\    define(f, "supportedLocalesOf", (l) => l === undefined ? [] : Array.isArray(l) ? l.slice() : [l]);
     \\    Object.defineProperty(f.prototype, Symbol.toStringTag, { value: "Intl." + name, configurable: true });
     \\    const methods = make();
-    \\    methods.resolvedOptions ??= function () { return { numberingSystem: "latn", calendar: "gregory", timeZone: "UTC", ...this._ }; };
+    \\    methods.resolvedOptions ??= function () { return { numberingSystem: "latn", calendar: "gregory", timeZone: defaultTimeZone, ...this._ }; };
     \\    for (const key of Object.keys(methods)) {
     \\      if (key === "format" || key === "compare") Object.defineProperty(f.prototype, key, { get() { const self = this, m = methods[key]; return (...args) => m.apply(self, args); }, configurable: true });
     \\      else define(f.prototype, key, methods[key]);
@@ -260,7 +260,8 @@ fn load(vm: *Vm, c: *const Call) Error!Value {
     const format_date = try vm.newNative(try vm.keyFrom("formatDate"), formatDate, .{ .length = 2, .magic = 1 });
     const format_number = try vm.newNative(try vm.keyFrom("formatNumber"), formatNumber, .{ .length = 2 });
     const collate = try vm.newNative(try vm.keyFrom("compare"), compare, .{ .length = 3 });
-    n.captures[0] = try vm.call(try vm.evaluate(source, ""), .undefined, &.{ .object(format_number), .object(format_date), .object(collate) });
+    const tz = try vm.newString(vm.timezone_name);
+    n.captures[0] = try vm.call(try vm.evaluate(source, "browser:intl"), .undefined, &.{ .object(format_number), .object(format_date), .object(collate), tz });
     try vm.define(vm.realm.global, try vm.keyFrom("Intl"), n.captures[0], .method);
     return n.captures[0];
 }
