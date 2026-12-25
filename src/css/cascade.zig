@@ -110,18 +110,24 @@ pub const RuleSet = struct {
     ids: std.StringHashMapUnmanaged(Invalidation) = .empty,
     attributes: std.StringHashMapUnmanaged(Invalidation) = .empty,
     structural: Invalidation = .{},
-    states: Invalidation = .{},
+    states: std.ArrayList(StateRule) = .empty,
 };
+
+/// What to restyle when a state such as `:hover` changes on an element that has everything else `compound` asks for.
+const StateRule = struct {
+    /// Null if the state belongs to another element than the one that `effect` starts from.
+    compound: ?*const selector.Compound,
+    reaches_ancestors: bool,
+    source: StateSource,
+    effect: Invalidation,
+};
+
+/// What the states of an element depend on.
+pub const StateSource = enum { value, checked, other };
 
 const no_rules: RuleSet = .{};
 
-const Matched = struct {
-    declarations: []const parser.Declaration,
-    origin: Origin,
-    inner: bool,
-    specificity: selector.Specificity,
-    order: u32,
-};
+const Matched = struct { candidate: *const Candidate, inner: bool };
 
 const Applied = struct {
     declaration: *const parser.Declaration,
@@ -174,6 +180,7 @@ pub fn compile(c: *Cascade, sheets: []const *const parser.Stylesheet) Allocator.
 
 pub fn forgetRules(c: *Cascade, arena: Allocator) void {
     c.compiled = .empty;
+    c.memo = .empty;
     c.user_agent = &no_rules;
     c.document_rules = &no_rules;
     c.rules_arena = arena;
@@ -241,28 +248,58 @@ fn recordFeatures(a: Allocator, rules: *RuleSet, s: *const selector.Selector) Al
             .child, .descendant => effect = .{ .descendants = true, .siblings = effect.siblings },
             .adjacent, .sibling => effect = .{ .siblings = true, .descendants = effect.descendants },
         };
-        for (compound.parts) |*part| try recordPart(a, rules, part, effect);
+        for (compound.parts) |*part| try recordPart(a, rules, part, compound, effect);
     }
 }
 
-fn recordPart(a: Allocator, rules: *RuleSet, part: *const selector.Simple, effect: Invalidation) Allocator.Error!void {
+fn recordPart(a: Allocator, rules: *RuleSet, part: *const selector.Simple, compound: ?*const selector.Compound, effect: Invalidation) Allocator.Error!void {
     switch (part.*) {
         .class => |v| (try rules.classes.getOrPutValue(a, v, .{})).value_ptr.merge(effect),
         .id => |v| (try rules.ids.getOrPutValue(a, v, .{})).value_ptr.merge(effect),
         .attribute => |v| (try rules.attributes.getOrPutValue(a, v.name, .{})).value_ptr.merge(effect),
-        .not, .is => |list| for (list) |*s| for (s.compounds) |*compound| for (compound.parts) |*p| try recordPart(a, rules, p, effect),
-        .host => |maybe| if (maybe) |list| {
-            for (list) |*s| for (s.compounds) |*compound| for (compound.parts) |*p| try recordPart(a, rules, p, .{ .self = true, .descendants = true });
-        },
+        .not, .is => |list| try recordList(a, rules, list, compound, effect),
+        .host => |maybe| if (maybe) |list| try recordList(a, rules, list, compound, .{ .self = true, .descendants = true }),
         .has => |list| {
-            rules.structural.merge(.{ .self = true, .descendants = true, .siblings = true });
-            for (list) |*s| for (s.compounds) |*compound| for (compound.parts) |*p| try recordPart(a, rules, p, .{ .self = true, .descendants = true, .siblings = true });
+            const all: Invalidation = .{ .self = true, .descendants = true, .siblings = true };
+            rules.structural.merge(all);
+            for (list) |*s| for (s.compounds) |*inner| for (inner.parts) |*p| try recordPart(a, rules, p, null, all);
         },
         .nth, .empty => rules.structural.merge(effect),
-        .state, .checked, .disabled, .enabled => rules.states.merge(effect),
+        .state, .checked, .disabled, .enabled => try rules.states.append(a, .{
+            .compound = compound,
+            .reaches_ancestors = compound == null or (part.* == .state and switch (part.state) {
+                .hover, .active, .focus_within => true,
+                else => false,
+            }),
+            .source = switch (part.*) {
+                .checked => .checked,
+                .state => |state| if (state == .placeholder_shown) .value else .other,
+                else => .other,
+            },
+            .effect = effect,
+        }),
         else => {},
     }
     if (effect.siblings) rules.structural.siblings = true;
+}
+
+fn recordList(a: Allocator, rules: *RuleSet, list: []const selector.Selector, compound: ?*const selector.Compound, effect: Invalidation) Allocator.Error!void {
+    for (list) |*s| {
+        const alone = s.compounds.len == 1;
+        const reach: Invalidation = if (alone) effect else .{ .self = true, .descendants = true, .siblings = true };
+        for (s.compounds) |*inner| for (inner.parts) |*p| try recordPart(a, rules, p, if (alone) compound else null, reach);
+    }
+}
+
+fn stateEffect(rules: *const RuleSet, node: *const Node, source: ?StateSource, is_ancestor: bool) Invalidation {
+    var effect: Invalidation = .{};
+    for (rules.states.items) |*rule| {
+        if (is_ancestor and !rule.reaches_ancestors) continue;
+        if (source) |s| if (rule.source != s) continue;
+        if (rule.compound) |compound| if (!selector.mayMatch(compound, node)) continue;
+        effect.merge(rule.effect);
+    }
+    return effect;
 }
 
 pub fn invalidateNode(node: *Node, effect: Invalidation) void {
@@ -322,8 +359,9 @@ pub fn attributeChanged(c: *Cascade, node: *Node, name: []const u8, old: ?[]cons
                 for ([_]?[]const u8{ old, new }) |value| if (value) |v| if (rules.ids.get(v)) |found| effect.merge(found);
             }
             if (rules.attributes.get(name)) |found| effect.merge(found);
-            if (isStateAttribute(name)) effect.merge(rules.states);
+            if (isStateAttribute(name)) effect.merge(stateEffect(rules, node, null, false));
         };
+        if (node.isTag(.fieldset) and std.mem.eql(u8, name, "disabled")) effect.merge(.{ .self = true, .descendants = true });
         if (isPresentational(node, name)) effect.self = true;
         if (std.mem.eql(u8, name, "slot") or (node.isTag(.slot) and std.mem.eql(u8, name, "name"))) {
             if (node.flatParent()) |p| invalidateNode(p, .{ .self = true, .descendants = true });
@@ -348,13 +386,15 @@ fn isPresentational(node: *const Node, name: []const u8) bool {
     return false;
 }
 
-pub fn stateChanged(c: *Cascade, node: *Node) Allocator.Error!void {
+/// Without a source, any state may have changed.
+pub fn stateChanged(c: *Cascade, node: *Node, source: ?StateSource) Allocator.Error!void {
     var it: ?*Node = node;
     while (it) |n| : (it = parentOf(n)) {
         if (n.data != .element) continue;
-        var effect = c.user_agent.states;
-        effect.merge((try c.rulesAround(n)).states);
-        if (n.shadow) |s| effect.merge((try c.scopeRules(s)).states);
+        const is_ancestor = n != node;
+        var effect = stateEffect(c.user_agent, n, source, is_ancestor);
+        effect.merge(stateEffect(try c.rulesAround(n), n, source, is_ancestor));
+        if (n.shadow) |s| effect.merge(stateEffect(try c.scopeRules(s), n, source, is_ancestor));
         invalidateNode(n, effect);
     }
 }
@@ -431,6 +471,42 @@ fn computeAll(c: *Cascade, node: *Node, parent: *const Style, is_root: bool) All
     return computed;
 }
 
+/// Points equal lists and custom properties of `new` to those of `old`, so that `sameStyle` need not look inside.
+fn shareValues(new: *Style, old: *const Style) void {
+    inline for (@typeInfo(Style).@"struct".field_names) |field| shareValue(&@field(new, field), @field(old, field));
+}
+
+fn shareValue(to: anytype, from: @TypeOf(to.*)) void {
+    switch (@TypeOf(from)) {
+        ?*const CustomProperties => {
+            const a = to.* orelse return;
+            const b = from orelse return;
+            if (a != b and sameProperties(a, b)) to.* = b;
+        },
+        ?[]const u8 => {
+            const a = to.* orelse return;
+            const b = from orelse return;
+            if (std.mem.eql(u8, a, b)) to.* = b;
+        },
+        else => |T| if (@typeInfo(T) == .pointer) {
+            if (to.len != from.len) return;
+            for (to.*, from) |a, b| if (!std.meta.eql(a, b)) return;
+            to.* = from;
+        },
+    }
+}
+
+fn sameProperties(a: *const CustomProperties, b: *const CustomProperties) bool {
+    if (a.parent != b.parent or a.map.count() != b.map.count()) return false;
+    var it = a.map.iterator();
+    while (it.next()) |e| {
+        const other = b.map.get(e.key_ptr.*) orelse return false;
+        if ((other.ptr == CustomProperties.invalid.ptr) != (e.value_ptr.ptr == CustomProperties.invalid.ptr)) return false;
+        if (!std.mem.eql(u8, other, e.value_ptr.*)) return false;
+    }
+    return true;
+}
+
 fn sameStyle(a: *const Style, b: *const Style) bool {
     return a == b or std.meta.eql(a.*, b.*);
 }
@@ -443,7 +519,7 @@ fn samePseudo(a: ?*const Style, b: ?*const Style) bool {
 const Force = enum { none, inherited, all };
 
 fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root: bool, filter: Filter) Allocator.Error!void {
-    const old: ?*const Computed = if (node.computed) |p| (if (node.style_generation == c.generation) @ptrCast(@alignCast(p)) else null) else null;
+    const old = c.previousStyle(node);
     var computed = old;
     var all = force == .all or node.dirty.subtree or old == null;
     var descend = false;
@@ -527,7 +603,7 @@ fn collect(c: *Cascade, node: *Node) Allocator.Error!void {
                 if (!selector.matchesAny(candidate.selector.slotted, node, .{})) continue;
                 const slot = node.flatParent() orelse continue;
                 if (!selector.matchesIn(candidate.selector, slot, .{ .scope = shadow })) continue;
-                try c.matched.getPtr(.none).append(c.arena, .{ .declarations = candidate.declarations, .origin = candidate.origin, .inner = true, .specificity = candidate.selector.specificity, .order = candidate.order });
+                try c.matched.getPtr(.none).append(c.arena, .{ .candidate = candidate, .inner = true });
             }
         };
     }
@@ -541,25 +617,34 @@ fn compute(c: *Cascade, node: *Node, pseudo: selector.PseudoElement, parent: *co
     const sharable = hints.len == 0 and own == null and !is_root;
     var hash: u64 = 0;
     if (sharable) {
-        var h: std.hash.Wyhash = .init(@intFromPtr(parent));
-        h.update(&.{@backingInt(pseudo)});
-        for (matched) |m| h.update(std.mem.asBytes(&[_]usize{ @intFromPtr(m.declarations.ptr), m.order, @as(u32, @bitCast(m.specificity)) }));
-        hash = h.final();
+        hash = @intFromPtr(parent) +% @backingInt(pseudo);
+        for (matched) |m| {
+            hash = (hash ^ @intFromPtr(m.candidate)) *% 0x9E37_79B9_7F4A_7C15;
+            hash ^= hash >> 32;
+        }
         if (c.memo.get(hash)) |memo| if (memo.parent == parent and memo.pseudo == pseudo and sameMatches(memo.matched, matched)) return memo.style;
     }
     c.applied.clearRetainingCapacity();
-    for (matched) |m| try c.addDeclarations(m);
-    if (hints.len > 0) try c.addDeclarations(.{ .declarations = hints, .origin = .hint, .inner = false, .specificity = .{}, .order = 0 });
-    if (own) |text| try c.addDeclarations(.{ .declarations = try parser.parseDeclarations(c.arena, text), .origin = .inline_style, .inner = false, .specificity = .{}, .order = 0 });
+    for (matched) |m| try c.addDeclarations(m.candidate.declarations, m.candidate.origin, m.inner, m.candidate.selector.specificity, m.candidate.order);
+    if (hints.len > 0) try c.addDeclarations(hints, .hint, false, .{}, 0);
+    if (own) |text| try c.addDeclarations(try parser.parseDeclarations(c.arena, text), .inline_style, false, .{}, 0);
     std.sort.block(Applied, c.applied.items, {}, struct {
         fn lessThan(_: void, a: Applied, b: Applied) bool {
             return a.key < b.key;
         }
     }.lessThan);
     const style = try c.apply(parent, is_root);
-    if (pseudo == .none) finish(node, style, is_root);
+    if (pseudo == .none) {
+        finish(node, style, is_root);
+        if (c.previousStyle(node)) |old| shareValues(style, old.style);
+    }
     if (sharable) try c.memo.put(c.arena, hash, .{ .parent = parent, .pseudo = pseudo, .matched = try c.arena.dupe(Matched, matched), .style = style });
     return style;
+}
+
+fn previousStyle(c: *const Cascade, node: *const Node) ?*const Computed {
+    if (node.style_generation != c.generation) return null;
+    return @ptrCast(@alignCast(node.computed orelse return null));
 }
 
 fn finish(node: *const Node, style: *Style, is_root: bool) void {
@@ -575,7 +660,7 @@ fn finish(node: *const Node, style: *Style, is_root: bool) void {
 
 fn sameMatches(a: []const Matched, b: []const Matched) bool {
     if (a.len != b.len) return false;
-    for (a, b) |x, y| if (x.declarations.ptr != y.declarations.ptr or x.order != y.order or @as(u32, @bitCast(x.specificity)) != @as(u32, @bitCast(y.specificity))) return false;
+    for (a, b) |x, y| if (x.candidate != y.candidate or x.inner != y.inner) return false;
     return true;
 }
 
@@ -597,25 +682,19 @@ fn collectScope(c: *Cascade, scope: Scope, node: *Node) Allocator.Error!void {
 fn consider(c: *Cascade, candidate: *const Candidate, node: *const Node, context: selector.Context, inner: bool) Allocator.Error!void {
     if (@reduce(.Or, candidate.ancestors & ~c.filter) != 0) return;
     if (!selector.matchesIn(candidate.selector, node, context)) return;
-    try c.matched.getPtr(candidate.selector.pseudo_element).append(c.arena, .{
-        .declarations = candidate.declarations,
-        .origin = candidate.origin,
-        .inner = inner,
-        .specificity = candidate.selector.specificity,
-        .order = candidate.order,
-    });
+    try c.matched.getPtr(candidate.selector.pseudo_element).append(c.arena, .{ .candidate = candidate, .inner = inner });
 }
 
-fn addDeclarations(c: *Cascade, m: Matched) Allocator.Error!void {
-    for (m.declarations) |*d| {
-        const level: u128 = if (d.important) @as(u8, 7) - @backingInt(m.origin) else @backingInt(m.origin);
-        const important_inline: u128 = if (d.important and m.origin == .inline_style) 1 else 0;
-        const spec: u32 = @bitCast(m.specificity);
+fn addDeclarations(c: *Cascade, declarations: []const parser.Declaration, origin: Origin, inner: bool, specificity: selector.Specificity, order: u32) Allocator.Error!void {
+    for (declarations) |*d| {
+        const level: u128 = if (d.important) @as(u8, 7) - @backingInt(origin) else @backingInt(origin);
+        const important_inline: u128 = if (d.important and origin == .inline_style) 1 else 0;
+        const spec: u32 = @bitCast(specificity);
         const adjusted = if (important_inline == 1) @as(u128, 7) - @backingInt(Origin.author) else level;
-        const outer: u128 = if (m.inner == d.important) 1 else 0;
+        const outer: u128 = if (inner == d.important) 1 else 0;
         try c.applied.append(c.arena, .{
             .declaration = d,
-            .key = adjusted << 66 | important_inline << 65 | outer << 64 | @as(u128, spec) << 32 | m.order,
+            .key = adjusted << 66 | important_inline << 65 | outer << 64 | @as(u128, spec) << 32 | order,
         });
     }
 }

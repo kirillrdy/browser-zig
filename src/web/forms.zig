@@ -37,10 +37,10 @@ pub fn isDisabled(n: *const Node) bool {
     return false;
 }
 
-fn restyle(n: *Node) Error!void {
+fn restyle(n: *Node, source: ?Cascade.StateSource) Error!void {
     const page = b.pageOfNode(n);
     if (!n.isConnected()) return;
-    try page.cascade.stateChanged(n);
+    try page.cascade.stateChanged(n, source);
     Cascade.markLayout(n);
     page.needs_style = true;
     page.needs_layout = true;
@@ -51,10 +51,10 @@ pub fn setChecked(n: *Node, checked: bool) Error!void {
     if (n.isChecked() == checked and state.checked != null) return;
     if (checked and n.isTag(.input) and inputType(n) == .radio) if (checkedInGroup(n)) |other| if (other != n) {
         (try other.ensureState()).checked = false;
-        try restyle(other);
+        try restyle(other, .checked);
     };
     state.checked = checked;
-    try restyle(n);
+    try restyle(n, .checked);
 }
 
 pub fn checkedInGroup(n: *Node) ?*Node {
@@ -148,7 +148,7 @@ pub fn reset(form: *Node) Error!void {
     while (it) |n| : (it = n.following(form)) if (n.state) |s| {
         s.value = null;
         s.checked = null;
-        if (n.data == .element) try restyle(n);
+        if (n.data == .element) try restyle(n, null);
     };
 }
 
@@ -199,7 +199,7 @@ pub fn select(owner: *Node, option: ?*Node) Error!void {
         if (n == option) (try n.ensureState()).checked = true else if (!multiple) (try n.ensureState()).checked = false;
     };
     (try owner.ensureState()).value = if (option == null) "" else null;
-    try restyle(owner);
+    try restyle(owner, null);
 }
 
 pub fn setValue(n: *Node, value: []const u8) Error!void {
@@ -230,7 +230,7 @@ pub fn setValue(n: *Node, value: []const u8) Error!void {
     s.value = try page.keep(cleaned);
     const end: u32 = @intCast(utf16Length(cleaned));
     s.selection = .{ end, end };
-    try restyle(n);
+    try restyle(n, .value);
 }
 
 pub fn utf16Length(text: []const u8) usize {

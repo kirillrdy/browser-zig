@@ -538,6 +538,78 @@ test "elements in hidden trees are measured after styles were forgotten" {
     try h.expect("a.style.display = 'none'; var r = document.createRange(); r.selectNodeContents(b); [b.offsetWidth, b.offsetParent, b.getClientRects().length, r.getClientRects().length, b.innerText, c.offsetWidth > 0].join()", "0,,0,0,x,true");
 }
 
+test "restyling after changes gives the same styles as starting over" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const page = try h.open(
+        \\<style>:root { --x: 3px; --y: calc(var(--x) * 2); font-family: a, var(--none, b) } .a { --x: 5px } .b { --y: 7px; --x: 5px }
+        \\* { margin-left: var(--x); padding-left: var(--y) } .a .b { width: 1px } .a > .c { width: 2px } .b + .c { width: 3px } .c ~ div { height: 4px }
+        \\:hover { top: 1px } .a:hover .b { top: 2px } .b:hover + * { top: 3px } div:not(.a:hover) { left: 1px } :is(.a:hover .c) { left: 2px } p:active > * { left: 3px }
+        \\:focus { right: 1px } .c:focus ~ .a { right: 2px } .a:focus-within .c { right: 3px } div:has(:focus) .b { bottom: 1px }
+        \\input:checked + * { height: 5px } input:checked { height: 6px } fieldset :disabled { width: 7px } :disabled + .a { width: 8px }
+        \\p:nth-child(2n) { max-width: 1px } div:first-child .a { max-width: 2px } :empty { max-width: 3px } #i .a { min-width: 1px } #i + .b { min-width: 2px }
+        \\[title] .c { min-width: 3px } [title=x] { min-width: 4px } .c::before { content: "x"; width: var(--x) } .a .c::after { content: "y" }
+        \\.b { font: 10px var(--none, c); box-shadow: 0 0 1px red; transform: translate(1px) } .d { display: none } .a { font-size: 2em } .c { grid-template-columns: 1fr 2px }</style>
+        \\<body><div class=a><div class=b><p class=c>1<p>2<p class="a b"></div><fieldset><input type=checkbox><div class=c><input></div></fieldset></div>
+        \\<div id=i tabindex=0><p class=b><input type=checkbox><span class=a></span></p><div class=c tabindex=0><p>3</div></div>
+    , 400, 300);
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    for (0..1500) |round| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const change = switch (r.uintLessThan(u8, 9)) {
+            0, 1, 2 => try std.fmt.allocPrint(arena, "x.classList.toggle('{c}')", .{"abcd"[r.uintLessThan(usize, 4)]}),
+            3 => "x.focus()",
+            4 => "document.activeElement?.blur(); if (x.type == 'checkbox') x.checked = !x.checked",
+            5 => "x.toggleAttribute('disabled')",
+            6 => "x.id = x.id ? '' : 'i'; x.title = x.title ? '' : 'x'",
+            7 => "try { y.append(x) } catch {}",
+            else => "try { y.before(x) } catch {}",
+        };
+        const code = try std.fmt.allocPrint(arena, "(all=>{{const x=all[{d}%all.length],y=all[{d}%all.length];{s}}})(document.body.querySelectorAll('*'))", .{ r.int(u8), r.int(u8), change });
+        if (std.mem.startsWith(u8, change, "try")) {
+            _ = try h.eval("document.activeElement?.blur()");
+            try h.input.leave();
+        }
+        _ = h.eval(code) catch |err| if (err != error.JsException) return err;
+        if (r.uintLessThan(u8, 3) == 0) try h.input.move(r.float(f32) * 100, r.float(f32) * 300);
+        try page.ensureLayout();
+
+        const Styles = std.AutoHashMapUnmanaged(*const @import("../dom.zig").Node, @import("../css/style.zig").Computed);
+        var kept: Styles = .empty;
+        const root = page.document.root;
+        const c = &page.cascade;
+        var it: ?*@import("../dom.zig").Node = root.following(root);
+        while (it) |n| : (it = n.following(root)) if (n.data == .element) try kept.put(arena, n, (try c.styleOf(n)).*);
+        c.forgetStyles();
+        root.dirty.subtree = true;
+        page.needs_style = true;
+        try page.ensureStyle();
+        var entries = kept.iterator();
+        while (entries.next()) |entry| {
+            const fresh = (try c.styleOf(@constCast(entry.key_ptr.*))).*;
+            inline for (@typeInfo(@TypeOf(fresh)).@"struct".field_names) |which| {
+                const a: ?*const @import("../css/style.zig").Style = @field(entry.value_ptr, which);
+                const other: ?*const @import("../css/style.zig").Style = @field(fresh, which);
+                try std.testing.expectEqual(other == null, a == null);
+                if (a) |s| {
+                    var x = s.*;
+                    var y = other.?.*;
+                    x.custom = null;
+                    y.custom = null;
+                    std.testing.expectEqualDeep(y, x) catch |err| {
+                        std.debug.print("round {d}, {s}, <{s} class='{s}'> {s}\n", .{ round, change, entry.key_ptr.*.element().?.name, entry.key_ptr.*.attr("class") orelse "", which });
+                        return err;
+                    };
+                }
+            }
+        }
+    }
+}
+
 test "random documents survive scripts, layout and painting" {
     const h = try Harness.init();
     defer h.deinit();

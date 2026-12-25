@@ -365,7 +365,7 @@ pub fn sheetsChanged(page: *Page) void {
 
 pub fn stateChanged(page: *Page, node: *Node) Error!void {
     if (!node.isConnected() or !node.document.has_view) return;
-    try page.cascade.stateChanged(node);
+    try page.cascade.stateChanged(node, null);
     page.needs_style = true;
     page.needs_paint = true;
     switch (node.tag() orelse return) {
