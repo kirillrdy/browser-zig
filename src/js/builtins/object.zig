@@ -378,7 +378,7 @@ fn functionConstructor(vm: *Vm, c: *const Call) Error!Value {
     return f;
 }
 
-fn call(vm: *Vm, c: *const Call) Error!Value {
+pub fn call(vm: *Vm, c: *const Call) Error!Value {
     if (!Vm.isCallable(c.this)) return vm.throwType("Function.prototype.call was called on a non-function", .{});
     return vm.call(c.this, c.arg(0), c.args[@min(1, c.args.len)..]);
 }
@@ -392,7 +392,7 @@ pub fn listFrom(vm: *Vm, v: Value, list: *std.ArrayList(Value)) Error!void {
     for (0..n) |i| list.appendAssumeCapacity(if (o.class == .array and i < o.element_count and o.elements[i] != .empty) o.elements[i] else try vm.get(v, .int(@intCast(i))));
 }
 
-fn apply(vm: *Vm, c: *const Call) Error!Value {
+pub fn apply(vm: *Vm, c: *const Call) Error!Value {
     if (!Vm.isCallable(c.this)) return vm.throwType("Function.prototype.apply was called on a non-function", .{});
     var list: std.ArrayList(Value) = .empty;
     defer list.deinit(vm.gpa);

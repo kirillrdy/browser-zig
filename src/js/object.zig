@@ -78,7 +78,15 @@ pub const Shape = struct {
 
     const TransitionKey = struct { key: Value, flags: Flags };
     const Transition = struct { key: TransitionKey, shape: *Shape };
-    const TransitionMap = std.AutoHashMapUnmanaged(TransitionKey, *Shape);
+    const TransitionMap = std.HashMapUnmanaged(TransitionKey, *Shape, TransitionContext, 80);
+    const TransitionContext = struct {
+        pub fn hash(_: TransitionContext, t: TransitionKey) u64 {
+            return (Value.HashContext{}).hash(t.key) +% @as(u64, @as(u8, @bitCast(t.flags))) *% 0x9E37_79B9_7F4A_7C15;
+        }
+        pub fn eql(_: TransitionContext, a: TransitionKey, b: TransitionKey) bool {
+            return a.key == b.key and a.flags == b.flags;
+        }
+    };
 
     pub fn trace(s: *Shape, h: *Heap) void {
         h.markOptional(s.prototype);

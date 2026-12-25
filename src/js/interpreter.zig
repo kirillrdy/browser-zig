@@ -13,6 +13,8 @@ const Instruction = bytecode.Instruction;
 const BigInt = @import("bigint.zig").BigInt;
 const number = @import("number.zig");
 const generator = @import("generator.zig");
+const function = @import("function.zig");
+const object_builtins = @import("builtins/object.zig");
 const promise = @import("promise.zig");
 const typed_array = @import("typed_array.zig");
 
@@ -548,15 +550,34 @@ fn execute(vm: *Vm) Error!Value {
                 continue :sw i.op;
             },
             .call => {
-                const callee = regs[i.b];
-                const args = regs[i.b + 2 ..][0..i.c];
+                var callee = regs[i.b];
+                var this = regs[i.b + 1];
+                var args = regs[i.b + 2 ..][0..i.c];
                 frame.pc = @intCast(pc);
                 if (callee.isObject()) {
-                    const o = callee.asObject();
+                    var o = callee.asObject();
+                    if (o.class == .native_function and Vm.isCallable(this)) {
+                        const native = o.cell(function.Native).function;
+                        if (native == &object_builtins.call and args.len > 0) {
+                            callee = this;
+                            o = callee.asObject();
+                            this = args[0];
+                            args = args[1..];
+                        } else if (native == &object_builtins.apply and args.len > 0 and args.len <= 2) {
+                            if (try applyFrame(vm, this.asObject(), args[0], if (args.len > 1) args[1] else .undefined)) {
+                                frame, regs, code, instructions, upvalues = topFrame(vm);
+                                frame.destination = i.a;
+                                pc = 0;
+                                i = instructions[pc];
+                                pc += 1;
+                                continue :sw i.op;
+                            }
+                        }
+                    }
                     if (o.class == .function) {
                         const target = o.cell(Closure).code;
                         if (!target.is_generator and !target.is_async and !target.is_class_constructor) {
-                            try vm.pushFrame(o, regs[i.b + 1], .undefined, args, false);
+                            try vm.pushFrame(o, this, .undefined, args, false);
                             frame, regs, code, instructions, upvalues = topFrame(vm);
                             frame.destination = i.a;
                             pc = 0;
@@ -567,7 +588,7 @@ fn execute(vm: *Vm) Error!Value {
                     }
                 }
                 if (!Vm.isCallable(callee)) return throwNotCallable(vm, code, @intCast(pc - 1), callee);
-                regs[i.a] = try vm.call(callee, regs[i.b + 1], args);
+                regs[i.a] = try vm.call(callee, this, args);
                 i = instructions[pc];
                 pc += 1;
                 continue :sw i.op;
@@ -953,6 +974,38 @@ fn execute(vm: *Vm) Error!Value {
             .get_upvalue_checked, .set_upvalue_checked, .init_upvalue => unreachable,
         }
     }
+}
+
+/// Pushes a frame for `f.apply(this, list)`, unless that takes more than copying the list.
+fn applyFrame(vm: *Vm, f: *Object, this: Value, list: Value) Error!bool {
+    if (f.class != .function) return false;
+    const code = f.cell(Closure).code;
+    if (code.is_generator or code.is_async or code.is_class_constructor) return false;
+    var items: []const Value = &.{};
+    if (list.isObject()) {
+        const o = list.asObject();
+        const length = switch (o.class) {
+            .array => o.length,
+            .arguments => blk: {
+                const e = o.shape.find(vm.name(.length)) orelse return false;
+                const v = o.slot(e.slot).*;
+                break :blk if (!e.flags.accessor and v.isInt() and v.asInt() >= 0) @as(u32, @intCast(v.asInt())) else return false;
+            },
+            else => return false,
+        };
+        if (length != o.element_count or length > 256) return false;
+        items = o.items();
+        for (items) |v| if (v == .empty) return false;
+    } else if (!list.isNullish()) return false;
+    const top = vm.stack_top;
+    if (top + items.len > vm.stack.len) return false;
+    const args = vm.stack[top..][0..items.len];
+    @memcpy(args, items);
+    vm.stack_top += items.len;
+    errdefer vm.stack_top = top;
+    try vm.pushFrame(f, this, .undefined, args, false);
+    vm.frames[vm.depth - 1].previous_top = top;
+    return true;
 }
 
 fn throwUninitialized(vm: *Vm, name: Value) Error {

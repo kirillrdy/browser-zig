@@ -237,6 +237,48 @@ test "a function can use more than 65536 properties" {
     , "0,2,2,2;0,6,6,6");
 }
 
+test "call and apply run functions directly, and errors pass through them" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 300, 200);
+    try h.expect("(function () { 'use strict'; return [this, arguments.length, ...arguments].join() }).call(1, 2, 3)", "1,2,2,3");
+    try h.expect("(function () { 'use strict'; return String(this) + arguments.length }).call()", "undefined0");
+    try h.expect("(function () { return this === window }).call(null)", "true");
+    try h.expect("(function () { return typeof this }).apply(5)", "object");
+    try h.expect("(function (a, b) { return a + b }).apply(null, [1, 2, 3])", "3");
+    try h.expect("(function (a, b) { return String(b) }).apply(null, [1, , 3])", "undefined");
+    try h.expect("(function (a, b) { return a + b }).apply(null, { length: 2, 0: 4, 1: 5 })", "9");
+    try h.expect("(function () { return (function () { arguments[0] = 9; return [...arguments].join() }).apply(null, arguments) + arguments[0] })(1, 2)", "9,21");
+    try h.expect("(function () { arguments.length = 1; return (function () { return arguments.length }).apply(null, arguments) })(1, 2)", "1");
+    try h.expect("(function (...r) { return r.length }).apply(null, Array.from({ length: 1000 }, (_, i) => i))", "1000");
+    try h.expect("try { (function () {}).apply(null, 1) } catch (e) { e.name }", "TypeError");
+    try h.expect("try { (class {}).call({}) } catch (e) { e.name }", "TypeError");
+    try h.expect("try { (class {}).apply({}, []) } catch (e) { e.name }", "TypeError");
+    try h.expect("Function.prototype.call.call(function () { return this.x }, { x: 7 })", "7");
+    try h.expect("(function* (a) { yield a }).apply(null, [3]).next().value", "3");
+    try h.expect("Math.max.apply(null, [1, 5, 2]) + Math.max.call(null, 1, 6)", "11");
+    try h.expect("let deep = 0; function f() { deep++; f.apply(this, arguments) } try { f(1, 2) } catch (e) { e.name + (deep > 100) }", "RangeErrortrue");
+    try h.expect("let n = 0; for (let i = 0; i < 100000; i++) try { (function (a) { if (a % 2) throw a; n++ }).apply(null, [i]) } catch { n += 2 } n", "150000");
+}
+
+test "looking up properties by name notices changes" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 300, 200);
+    _ = try h.eval("var get = (o, k) => o[k]; var P = { a: 1 }; var o = Object.create(P); get(o, 'a'); get(o, 'a')");
+    try h.expect("P.a = 2; get(o, 'a')", "2");
+    try h.expect("Object.defineProperty(P, 'a', { get() { return this === o }, configurable: true }); get(o, 'a')", "true");
+    try h.expect("o.a = 1; Object.defineProperty(o, 'a', { value: 5, configurable: true }); get(o, 'a')", "5");
+    try h.expect("delete o.a; delete P.a; String(get(o, 'a'))", "undefined");
+    try h.expect("Object.prototype.a = 8; const r = get(o, 'a'); delete Object.prototype.a; r + String(get(o, 'a'))", "8undefined");
+    try h.expect("var d = { x: 1, y: 2, z: 3 }; delete d.x; get(d, 'y'); delete d.y; d.w = 4; String([get(d, 'y'), get(d, 'z'), get(d, 'w')])", ",3,4");
+    try h.expect("var s = new String('abc'), l = Object.create(Array.prototype); l.length; [get(s, 'length'), get('ab', 'length'), get(l, 'length'), get([1, 2], 'length'), get(Object.create(s), 'length'), get(s, '1')].join()", "3,2,0,2,3,b");
+    try h.expect("var f = function () {}, g = () => 0; [get(f, 'prototype') === f.prototype, get(function () {}, 'prototype') !== get(function () {}, 'prototype'), get(g, 'prototype')].join()", "true,true,");
+    try h.expect("['0', '7', '10', '01', '-1', 'x1', ''].map((k, i) => { const q = []; q[k] = 1; return q.length }).join()", "1,8,11,0,0,0,0");
+    try h.expect("function two(a, b) {} const t = (a) => a; async function u() {} function* v() {} [two, t, u, v].map(f => Object.getOwnPropertyNames(f).join('/') + f.length + f.name).join()", "length/name/prototype2two,length/name1t,length/name0u,length/name/prototype0v");
+    try h.expect("const it = [1][Symbol.iterator](); JSON.stringify([it.next(), it.next()])", "[{\"value\":1,\"done\":false},{\"done\":true}]");
+}
+
 test "node interfaces without nodes still have prototypes" {
     const h = try Harness.init();
     defer h.deinit();

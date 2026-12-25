@@ -63,9 +63,14 @@ regexp_scratch: @import("Pattern.zig").Scratch = .{},
 guarded: std.ArrayList(*const std.ArrayList(Value)) = .empty,
 joining: std.ArrayList(*Object) = .empty,
 lookups: [2048]Lookup = @splat(.{}),
+/// Shapes that new functions, without and with a prototype, and iterator results end up with.
+function_shapes: [2]Growth = @splat(.{}),
+result_shape: Growth = .{},
 absent: ?*Object = null,
 realm_count: u32 = 0,
 wasm: @import("../wasm/store.zig").State,
+
+const Growth = struct { from: ?*Shape = null, to: *Shape = undefined };
 
 pub const Host = struct {
     context: ?*anyopaque = null,
@@ -246,6 +251,8 @@ pub noinline fn collect(vm: *Vm) void {
     h.markAll(&vm.names);
     h.markOptional(vm.absent);
     vm.lookups = @splat(.{});
+    vm.function_shapes = @splat(.{});
+    vm.result_shape = .{};
     for (vm.symbols) |s| h.markCell(s);
     for (vm.single_characters) |s| h.markCell(s);
     var registry = vm.symbol_registry.iterator();
@@ -466,14 +473,23 @@ pub fn functionObject(vm: *Vm, c: *Closure) Allocator.Error!*Object {
     const o = try vm.newObjectFrom(if (code.is_generator) (if (code.is_async) .async_generator_function_prototype else .generator_function_prototype) else if (code.is_async) .async_function_prototype else .function_prototype, .function);
     o.data = .{ .cell = c };
     o.callable = true;
+    const has_prototype = !code.is_generator and code.kind == .normal and !code.is_async;
+    const growth = &vm.function_shapes[@intFromBool(has_prototype)];
+    if (!code.is_generator and growth.from == o.shape) {
+        o.inline_slots[0..3].* = .{ .int(code.length), .string(code.name), if (has_prototype) .empty else .undefined };
+        o.shape = growth.to;
+        return o;
+    }
+    const before = o.shape;
     try o.addProperty(&vm.heap, vm.name(.length), .int(code.length), .read_only);
     try o.addProperty(&vm.heap, vm.name(.name), .string(code.name), .read_only);
     if (code.is_generator) {
         const p = try vm.newObjectFrom(if (code.is_async) .async_generator_prototype else .generator_prototype, .object);
         try o.addProperty(&vm.heap, vm.name(.prototype), .object(p), .{ .writable = true });
-    } else if (code.kind == .normal and !code.is_async) {
-        try o.addProperty(&vm.heap, vm.name(.prototype), .empty, .{ .writable = true });
+        return o;
     }
+    if (has_prototype) try o.addProperty(&vm.heap, vm.name(.prototype), .empty, .{ .writable = true });
+    growth.* = .{ .from = before, .to = o.shape };
     return o;
 }
 
@@ -517,6 +533,7 @@ pub fn toKey(vm: *Vm, v: Value) Error!Value {
 }
 
 pub fn stringKey(vm: *Vm, s: *String) Error!Value {
+    if (s.atom and s.len > 0 and (s.flat().at(0) > '9' or s.flat().at(0) < '0')) return .string(s);
     if (s.len <= 10 and s.len > 0) if (string.arrayIndex(try s.slice(&vm.heap))) |i| return .int(i);
     if (s.atom) return .string(s);
     return .string(try vm.atoms.intern(&vm.heap, s));
@@ -670,15 +687,37 @@ pub fn characterAt(vm: *Vm, s: *String, i: usize) Error!Value {
 
 pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value {
     var it: ?*Object = start;
+    // Whether what is found only depends on shapes.
+    var cachable = !key.isInt();
+    if (cachable) switch (start.class) {
+        .typed_array, .module_namespace, .host, .proxy => {},
+        else => {
+            const seen = vm.lookup(start.shape, key);
+            if (seen.shape == start.shape and seen.key == key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
+                const v = (seen.holder orelse start).slot(seen.slot).*;
+                if (seen.accessor) return vm.call(.object(v.asCell(Accessor).getter orelse return .undefined), receiver, &.{});
+                if (v != .empty) return v;
+            }
+        },
+    };
     while (it) |o| {
         switch (o.class) {
             .array => if (key == vm.name(.length)) return .from(o.length),
-            .string, .module_namespace, .host => {
+            .string => if (key.isInt() or key == vm.name(.length)) {
                 if (try vm.getOwn(o, key)) |p| return vm.propertyValue(p, receiver);
                 it = o.shape.prototype;
                 continue;
             },
-            .typed_array => if (typed_array.isIndexKey(vm, key)) return if (typed_array.getIndex(vm, o, key)) |v| v else .undefined,
+            .module_namespace, .host => {
+                cachable = false;
+                if (try vm.getOwn(o, key)) |p| return vm.propertyValue(p, receiver);
+                it = o.shape.prototype;
+                continue;
+            },
+            .typed_array => {
+                cachable = false;
+                if (typed_array.isIndexKey(vm, key)) return if (typed_array.getIndex(vm, o, key)) |v| v else .undefined;
+            },
             .proxy => return proxy.get(vm, o, key, receiver),
             else => {},
         }
@@ -692,6 +731,15 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
         }
         if (o.shape.find(key)) |e| {
             const slot = o.slot(e.slot);
+            if (cachable and (o == start or !start.shape.dictionary)) vm.lookup(start.shape, key).* = .{
+                .shape = start.shape,
+                .key = key,
+                .holder = if (o == start) null else o,
+                .slot = e.slot,
+                .epoch = vm.heap.prototype_epoch,
+                .accessor = e.flags.accessor,
+                .writable = e.flags.writable,
+            };
             if (e.flags.accessor) {
                 const getter = slot.asCell(Accessor).getter orelse return .undefined;
                 return vm.call(.object(getter), receiver, &.{});
@@ -1488,8 +1536,13 @@ pub fn pushFrame(vm: *Vm, callee: *Object, this: Value, new_target: Value, args:
     if (top + code.register_count + 64 > vm.stack.len or vm.depth >= max_depth) return vm.throwRange("Maximum call stack size exceeded", .{});
     const registers = vm.stack[top..].ptr;
     const n = @min(args.len, code.parameter_count);
-    @memcpy(registers[0..n], args[0..n]);
-    @memset(registers[n..code.register_count], .undefined);
+    switch (n) {
+        inline 0...4 => |few| registers[0..few].* = args[0..few].*,
+        else => @memcpy(registers[0..n], args[0..n]),
+    }
+    // There is room beyond the registers.
+    var unset: usize = n;
+    while (unset < code.register_count) : (unset += 4) registers[unset..][0..4].* = @splat(.undefined);
     vm.stack_top = top + code.register_count;
     vm.frames[vm.depth] = .{
         .code = code,
@@ -1640,7 +1693,14 @@ pub fn hasFastIteration(vm: *Vm, o: *Object) bool {
 
 pub fn iterResult(vm: *Vm, value: Value, done: bool) Error!Value {
     const o = try vm.newObject();
+    const before = o.shape;
+    if (vm.result_shape.from == before) {
+        o.inline_slots[0..2].* = .{ value, .boolean(done) };
+        o.shape = vm.result_shape.to;
+        return .object(o);
+    }
     try o.addProperty(&vm.heap, vm.name(.value), value, .data);
     try o.addProperty(&vm.heap, vm.name(.done), .boolean(done), .data);
+    vm.result_shape = .{ .from = before, .to = o.shape };
     return .object(o);
 }
