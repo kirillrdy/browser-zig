@@ -652,6 +652,20 @@ test "restyling after changes gives the same styles as starting over" {
     }
 }
 
+test "elements that come and go restyle what depends on their position" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<style>.a + .b { left: 1px } :is(.b ~ .c) p { left: 2px } .d:empty ~ p { left: 3px } .e:last-child { left: 4px } .e:first-child ~ s { left: 5px }</style>
+        \\<div class=b id=b></div><div class=c id=c><p id=p></p></div><div><i class=d id=d></i><p id=q></p></div><div id=l><u class=e id=e></u><s id=s></s></div>
+        \\<script>const [b, p, q, e, s] = [..."bpqes"].map(i => document.getElementById(i)), left = () => [b, p, q, e, s].map(n => getComputedStyle(n).left).join(), make = name => Object.assign(document.createElement("a"), { className: name });</script>
+    , 400, 300);
+    try h.expect("left()", "auto,2px,3px,auto,5px");
+    try h.expect("b.before(make('a')); d.append('x'); s.remove(); left()", "1px,2px,auto,4px,");
+    try h.expect("b.previousSibling.remove(); d.textContent = ''; e.before(make('')); e.after(s); left()", "auto,2px,3px,auto,auto");
+    try h.expect("b.remove(); l.firstChild.remove(); left()", ",auto,3px,auto,5px");
+}
+
 test "random documents survive scripts, layout and painting" {
     const h = try Harness.init();
     defer h.deinit();

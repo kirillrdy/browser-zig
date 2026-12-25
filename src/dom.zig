@@ -191,7 +191,8 @@ pub const Node = struct {
         custom: bool = false,
         observed: bool = false,
         lead: bool = false,
-        padding: u1 = 0,
+        /// The children whose styles depend on their position are marked.
+        positions: bool = false,
     } = .{},
 
     pub const Data = union(enum) {

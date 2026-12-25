@@ -109,7 +109,10 @@ pub const RuleSet = struct {
     classes: std.StringHashMapUnmanaged(Invalidation) = .empty,
     ids: std.StringHashMapUnmanaged(Invalidation) = .empty,
     attributes: std.StringHashMapUnmanaged(Invalidation) = .empty,
-    structural: Invalidation = .{},
+    /// What to restyle for each child when children come or go.
+    positions: std.ArrayList(PositionRule) = .empty,
+    /// The same for the parent.
+    parents: std.ArrayList(PositionRule) = .empty,
     states: std.ArrayList(StateRule) = .empty,
 };
 
@@ -121,6 +124,9 @@ const StateRule = struct {
     source: StateSource,
     effect: Invalidation,
 };
+
+/// Applies to elements that have everything else `compound` asks for, or to all without one.
+const PositionRule = struct { compound: ?*const selector.Compound, effect: Invalidation };
 
 /// What the states of an element depend on.
 pub const StateSource = enum { value, checked, other };
@@ -246,7 +252,10 @@ fn recordFeatures(a: Allocator, rules: *RuleSet, s: *const selector.Selector) Al
     for (s.compounds, 0..) |*compound, i| {
         if (i > 0) switch (s.compounds[i - 1].combinator) {
             .child, .descendant => effect = .{ .descendants = true, .siblings = effect.siblings },
-            .adjacent, .sibling => effect = .{ .siblings = true, .descendants = effect.descendants },
+            .adjacent, .sibling => {
+                try rules.positions.append(a, .{ .compound = &s.compounds[i - 1], .effect = effect });
+                effect = .{ .siblings = true, .descendants = effect.descendants };
+            },
         };
         for (compound.parts) |*part| try recordPart(a, rules, part, compound, effect);
     }
@@ -261,10 +270,12 @@ fn recordPart(a: Allocator, rules: *RuleSet, part: *const selector.Simple, compo
         .host => |maybe| if (maybe) |list| try recordList(a, rules, list, compound, .{ .self = true, .descendants = true }),
         .has => |list| {
             const all: Invalidation = .{ .self = true, .descendants = true, .siblings = true };
-            rules.structural.merge(all);
+            try rules.positions.append(a, .{ .compound = null, .effect = all });
+            try rules.parents.append(a, .{ .compound = null, .effect = .{ .self = true } });
             for (list) |*s| for (s.compounds) |*inner| for (inner.parts) |*p| try recordPart(a, rules, p, null, all);
         },
-        .nth, .empty => rules.structural.merge(effect),
+        .nth => try rules.positions.append(a, .{ .compound = compound, .effect = effect }),
+        .empty => try rules.parents.append(a, .{ .compound = compound, .effect = effect }),
         .state, .checked, .disabled, .enabled => try rules.states.append(a, .{
             .compound = compound,
             .reaches_ancestors = compound == null or (part.* == .state and switch (part.state) {
@@ -280,15 +291,27 @@ fn recordPart(a: Allocator, rules: *RuleSet, part: *const selector.Simple, compo
         }),
         else => {},
     }
-    if (effect.siblings) rules.structural.siblings = true;
 }
 
 fn recordList(a: Allocator, rules: *RuleSet, list: []const selector.Selector, compound: ?*const selector.Compound, effect: Invalidation) Allocator.Error!void {
     for (list) |*s| {
         const alone = s.compounds.len == 1;
         const reach: Invalidation = if (alone) effect else .{ .self = true, .descendants = true, .siblings = true };
+        for (s.compounds[0 .. s.compounds.len - 1]) |*inner| switch (inner.combinator) {
+            .adjacent, .sibling => try rules.positions.append(a, .{ .compound = null, .effect = reach }),
+            .child, .descendant => {},
+        };
         for (s.compounds) |*inner| for (inner.parts) |*p| try recordPart(a, rules, p, if (alone) compound else null, reach);
     }
+}
+
+fn positionEffect(rules: []const PositionRule, node: *const Node) Invalidation {
+    var effect: Invalidation = .{};
+    for (rules) |*rule| {
+        if (rule.compound) |compound| if (!selector.mayMatch(compound, node)) continue;
+        effect.merge(rule.effect);
+    }
+    return effect;
 }
 
 fn stateEffect(rules: *const RuleSet, node: *const Node, source: ?StateSource, is_ancestor: bool) Invalidation {
@@ -402,17 +425,20 @@ pub fn stateChanged(c: *Cascade, node: *Node, source: ?StateSource) Allocator.Er
 pub fn childrenChanged(c: *Cascade, parent: *Node) Allocator.Error!void {
     const owner = if (parent.isShadowRoot()) parent.host.? else parent;
     if (owner.data != .element and owner.data != .document) return;
-    const rules = try c.rulesAround(owner);
-    const s = rules.structural;
-    if (s.self or s.descendants or s.siblings) {
-        if (owner.data == .element) owner.dirty.style = true;
+    if (parent.isShadowRoot()) {
+        owner.dirty.subtree = true;
+    } else for ([_]*const RuleSet{ c.user_agent, try c.rulesAround(owner) }) |rules| {
+        if (owner.data == .element) invalidateNode(owner, positionEffect(rules.parents.items, owner));
+        if (rules.positions.items.len == 0 or owner.dirty.positions) continue;
         var child = parent.first_child;
+        // Siblings that depend on a child have rules of their own.
         while (child) |n| : (child = n.next) if (n.data == .element) {
-            n.dirty.style = true;
-            if (s.descendants) n.dirty.subtree = true;
+            const effect = positionEffect(rules.positions.items, n);
+            if (effect.self) n.dirty.style = true;
+            if (effect.descendants) n.dirty.subtree = true;
         };
-        owner.dirty.child = true;
     }
+    owner.dirty.positions = true;
     markAncestors(owner);
     owner.dirty.child = true;
 }
@@ -426,6 +452,7 @@ pub fn restyle(c: *Cascade, root: *Node) Allocator.Error!void {
     c.filter = everything;
     root.dirty.child = false;
     root.dirty.subtree = false;
+    root.dirty.positions = false;
 }
 
 fn rootParent(c: *Cascade, initial: *const Style) *const Style {
@@ -568,6 +595,7 @@ fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root
     }
     node.dirty.child = false;
     node.dirty.subtree = false;
+    node.dirty.positions = false;
 }
 
 pub fn markLayout(node: *Node) void {
