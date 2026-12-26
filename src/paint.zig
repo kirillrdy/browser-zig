@@ -202,15 +202,7 @@ pub const Painter = struct {
             const height: u32 = @intFromFloat(std.math.clamp(@ceil(e[1] * scale), 0, 4096) + margin * 2);
             const pixels = try gpa.alloc(u32, @as(usize, width) * height);
             defer gpa.free(pixels);
-            @memset(pixels, 0);
-            var target: Canvas = .init(pixels, width, height);
-            var inner = p.*;
-            inner.canvas = &target;
-            inner.x = margin;
-            inner.y = margin;
-            var video_area: Canvas.Rect = .empty;
-            inner.video_area = &video_area;
-            try inner.stack(b, 0, 0, how);
+            const has_video = try p.offscreen(pixels, width, height, .{ margin, margin }, b, .{ 0, 0 }, how);
             const place: Path.Transform = .{ .a = scale, .d = scale, .e = x * scale + p.x, .f = y * scale + p.y };
             const back: Path.Transform = .{ .a = 1 / scale, .d = 1 / scale, .e = -margin / scale, .f = -margin / scale };
             const full = place.compose(t).compose(back);
@@ -223,7 +215,7 @@ pub const Painter = struct {
             for ([_]Path.Point{ .{ w, 0 }, .{ w, h }, .{ 0, h } }) |c| try corners.lineTo(c);
             p.canvas.drawTransformed(.{ .width = width, .height = height, .pixels = pixels }, inverse, corners.bounds(), s.opacity);
             // The videos are somewhere in what the layer may cover.
-            if (!video_area.isEmpty()) if (p.video_area) |total| {
+            if (has_video) if (p.video_area) |total| {
                 total.* = total.unite(outer.clip);
             };
             return;
@@ -233,19 +225,24 @@ pub const Painter = struct {
         const height: u32 = @intCast(area.bottom - area.top);
         const pixels = try gpa.alloc(u32, @as(usize, width) * height);
         defer gpa.free(pixels);
-        @memset(pixels, 0);
-        var target: Canvas = .init(pixels, width, height);
-        var inner = p.*;
-        inner.canvas = &target;
-        inner.x -= @floatFromInt(area.left);
-        inner.y -= @floatFromInt(area.top);
-        var video_area: Canvas.Rect = .empty;
-        inner.video_area = &video_area;
-        try inner.stack(b, x, y, how);
-        if (!video_area.isEmpty()) if (p.video_area) |total| {
+        const has_video = try p.offscreen(pixels, width, height, .{ p.x - @as(f32, @floatFromInt(area.left)), p.y - @as(f32, @floatFromInt(area.top)) }, b, .{ x, y }, how);
+        if (has_video) if (p.video_area) |total| {
             total.* = total.unite(area);
         };
         p.canvas.drawLayer(.{ .width = width, .height = height, .pixels = pixels }, .{ @floatFromInt(area.left), @floatFromInt(area.top), @floatFromInt(width), @floatFromInt(height) }, s.opacity);
+    }
+
+    /// Paints a box onto transparent pixels of its own. Returns whether there is a video in it.
+    fn offscreen(p: *Painter, pixels: []u32, width: u32, height: u32, origin: [2]f32, b: *const Box, at: [2]f32, how: Situation) Allocator.Error!bool {
+        @memset(pixels, 0);
+        var target: Canvas = .init(pixels, width, height);
+        var video_area: Canvas.Rect = .empty;
+        var inner = p.*;
+        inner.canvas = &target;
+        inner.x, inner.y = origin;
+        inner.video_area = &video_area;
+        try inner.stack(b, at[0], at[1], how);
+        return !video_area.isEmpty();
     }
 
     fn decorations(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {

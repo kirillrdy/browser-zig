@@ -28,22 +28,19 @@ const Demuxer = union(enum) {
 
     fn deinit(d: *Demuxer, gpa: Allocator) void {
         switch (d.*) {
-            .webm => |*w| w.deinit(gpa),
-            .mp4 => |*m| m.deinit(gpa),
+            inline else => |*x| x.deinit(gpa),
         }
     }
 
     fn abort(d: *Demuxer) void {
         switch (d.*) {
-            .webm => |*w| w.abort(),
-            .mp4 => |*m| m.abort(),
+            inline else => |*x| x.abort(),
         }
     }
 
     fn push(d: *Demuxer, gpa: Allocator, data: []const u8) Allocator.Error!void {
         switch (d.*) {
-            .webm => |*w| try w.push(gpa, data),
-            .mp4 => |*m| try m.push(gpa, data),
+            inline else => |*x| try x.push(gpa, data),
         }
     }
 

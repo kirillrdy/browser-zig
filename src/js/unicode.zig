@@ -3,21 +3,20 @@ const Allocator = std.mem.Allocator;
 const tables = @import("unicode_tables.zig");
 const String = @import("string.zig").String;
 
-fn findRun(runs: []const tables.CaseRun, c: u21) ?u21 {
+/// The entry of a sorted list that starts with the first and the last character it is for.
+fn findRange(list: anytype, c: u21) ?std.meta.Elem(@TypeOf(list)) {
     var low: usize = 0;
-    var high: usize = runs.len;
+    var high: usize = list.len;
     while (low < high) {
         const mid = (low + high) / 2;
-        const r = runs[mid];
-        if (c < r[0]) high = mid else if (c > r[1]) low = mid + 1 else {
-            if ((c - r[0]) % r[2] != 0) return null;
-            return @intCast(@as(i32, c) + r[3]);
-        }
+        const r = list[mid];
+        if (c < r[0]) high = mid else if (c > r[1]) low = mid + 1 else return r;
     }
     return null;
 }
 
-fn findSpecial(list: []const tables.Special, c: u21) ?[]const u16 {
+/// What a sorted list of pairs has for a character.
+fn findPair(list: anytype, c: u21) ?@FieldType(std.meta.Elem(@TypeOf(list)), "1") {
     var low: usize = 0;
     var high: usize = list.len;
     while (low < high) {
@@ -25,6 +24,12 @@ fn findSpecial(list: []const tables.Special, c: u21) ?[]const u16 {
         if (c < list[mid][0]) high = mid else if (c > list[mid][0]) low = mid + 1 else return list[mid][1];
     }
     return null;
+}
+
+fn findRun(runs: []const tables.CaseRun, c: u21) ?u21 {
+    const r = findRange(runs, c) orelse return null;
+    if ((c - r[0]) % r[2] != 0) return null;
+    return @intCast(@as(i32, c) + r[3]);
 }
 
 pub fn simpleUpper(c: u21) u21 {
@@ -97,7 +102,7 @@ pub fn convertCase(gpa: Allocator, text: String.Slice, upper: bool) Allocator.Er
             try out.append(gpa, @intCast(if (upper) simpleUpper(c) else simpleLower(c)));
         } else if (!upper and c == 0x3A3) {
             try out.append(gpa, if (finalSigma(text, i)) 0x3C2 else 0x3C3);
-        } else if (findSpecial(if (upper) &tables.upper_special else &tables.lower_special, c)) |s| {
+        } else if (findPair(if (upper) &tables.upper_special else &tables.lower_special, c)) |s| {
             try out.appendSlice(gpa, s);
         } else try appendCodePoint(gpa, &out, if (upper) simpleUpper(c) else simpleLower(c));
         i += n;
@@ -188,26 +193,10 @@ pub fn eachCased(context: anytype, comptime f: fn (@TypeOf(context), u21) Alloca
 
 pub const Form = enum { NFC, NFD, NFKC, NFKD };
 
-fn decomposition(list: []const tables.Decomposition, c: u21) ?[]const u21 {
-    var low: usize = 0;
-    var high: usize = list.len;
-    while (low < high) {
-        const mid = (low + high) / 2;
-        if (c < list[mid][0]) high = mid else if (c > list[mid][0]) low = mid + 1 else return list[mid][1];
-    }
-    return null;
-}
-
 fn combiningClass(c: u21) u21 {
     if (c < 0x300) return 0;
-    var low: usize = 0;
-    var high: usize = tables.combining.len;
-    while (low < high) {
-        const mid = (low + high) / 2;
-        const r = tables.combining[mid];
-        if (c < r[0]) high = mid else if (c > r[1]) low = mid + 1 else return r[2];
-    }
-    return 0;
+    const r = findRange(&tables.combining, c) orelse return 0;
+    return r[2];
 }
 
 fn compose(a: u21, b: u21) ?u21 {
@@ -238,7 +227,7 @@ pub fn normalize(gpa: Allocator, text: String.Slice, form: Form) Allocator.Error
             if (s % 28 != 0) try points.append(gpa, 0x11A7 + s % 28);
             continue;
         }
-        const d = (if (compatible) decomposition(&tables.compatibility, c) else null) orelse decomposition(&tables.canonical, c);
+        const d = (if (compatible) findPair(&tables.compatibility, c) else null) orelse findPair(&tables.canonical, c);
         if (d) |list| try points.appendSlice(gpa, list) else try points.append(gpa, c);
     }
     const p = points.items;
