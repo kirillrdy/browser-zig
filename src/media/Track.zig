@@ -1,13 +1,20 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const WebM = @import("WebM.zig");
+
 const Track = @This();
+
+pub const Coding = struct { codec: WebM.Codec = .other, config: []const u8 = &.{}, shift: i64 = 0 };
 
 pub const Packet = struct {
     time: i64,
     end: i64,
     group: u32,
     is_key: bool,
+    codec: WebM.Codec = .other,
+    shift: i64 = 0,
+    config_size: usize = 0,
     data: []const u8,
 };
 
@@ -39,7 +46,7 @@ pub fn interrupt(t: *Track) void {
     t.needs_key = true;
 }
 
-pub fn append(t: *Track, gpa: Allocator, time: i64, duration: ?i64, is_key: bool, data: []const u8) Allocator.Error!void {
+pub fn append(t: *Track, gpa: Allocator, time: i64, duration: ?i64, is_key: bool, coding: Coding, data: []const u8) Allocator.Error!void {
     if (t.last) |last| {
         if (time <= last or time - last > @max(2 * t.last_duration, tolerance)) t.interrupt();
     }
@@ -59,9 +66,10 @@ pub fn append(t: *Track, gpa: Allocator, time: i64, duration: ?i64, is_key: bool
     t.removeFrames(gpa, first, t.after(time + length - 1));
 
     try t.packets.ensureUnusedCapacity(gpa, 1);
-    const copy = try gpa.dupe(u8, data);
+    const config = if (is_key) coding.config else &.{};
+    const copy = try std.mem.concat(gpa, u8, &.{ config, data });
     if (is_key) t.groups +%= 1;
-    t.packets.insertAssumeCapacity(first, .{ .time = time, .end = time + length, .group = t.groups, .is_key = is_key, .data = copy });
+    t.packets.insertAssumeCapacity(first, .{ .time = time, .end = time + length, .group = t.groups, .is_key = is_key, .codec = coding.codec, .shift = coding.shift, .config_size = config.len, .data = copy });
     t.size += copy.len;
     t.last = time;
     t.last_duration = length;
@@ -137,15 +145,15 @@ test "frames replace those they overlap" {
     const gpa = testing.allocator;
     var t: Track = .{};
     defer t.deinit(gpa);
-    try t.append(gpa, 0, null, false, "x");
+    try t.append(gpa, 0, null, false, .{}, "x");
     try testing.expectEqual(0, t.packets.items.len);
-    for (0..20) |i| try t.append(gpa, @intCast(i * 40 * ms), null, i % 10 == 0, "abc");
+    for (0..20) |i| try t.append(gpa, @intCast(i * 40 * ms), null, i % 10 == 0, .{}, "abc");
     try expectRanges(&t, &.{.{ 0, 800 }});
     try testing.expectEqual(60, t.size);
     try testing.expectEqual(10, t.keyOf(13));
 
     t.interrupt();
-    try t.append(gpa, 200 * ms, 40 * ms, true, "new");
+    try t.append(gpa, 200 * ms, 40 * ms, true, .{}, "new");
     try expectRanges(&t, &.{ .{ 0, 240 }, .{ 400, 800 } });
     try testing.expectEqual(5, t.at(210 * ms).?);
 

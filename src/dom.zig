@@ -181,6 +181,7 @@ pub const Node = struct {
     content: ?*Node = null,
     computed: ?*const anyopaque = null,
     style_generation: u32 = 0,
+    container_width: f32 = -1,
     box: ?*anyopaque = null,
     box_generation: u32 = 0,
     dirty: packed struct(u8) {

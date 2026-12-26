@@ -35,6 +35,7 @@ pub const Loader = struct {
     pending_sheets: u32 = 0,
     blockers: u32 = 0,
     modules: std.StringHashMapUnmanaged(*Entry) = .empty,
+    import_map: @import("ImportMap.zig") = .{},
     inline_modules: std.ArrayList(*Entry) = .empty,
     imports: std.ArrayList(*Import) = .empty,
     held: std.ArrayList(*Resource) = .empty,
@@ -298,6 +299,14 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
     if (!node.isConnected() or !node.document.has_view) return;
     const kind = std.mem.trim(u8, node.attr("type") orelse "", " \t\r\n");
     const is_module = std.ascii.eqlIgnoreCase(kind, "module");
+    if (std.ascii.eqlIgnoreCase(kind, "importmap")) {
+        const a = page.arena.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        try node.appendTextContent(a, &text);
+        state.script_done = true;
+        if (!try page.loader.import_map.add(a, text.items, page.base_url)) page.engine.print("error", "Failed to parse import map");
+        return;
+    }
     if (!is_module) for (script_types) |t| {
         if (std.ascii.eqlIgnoreCase(kind, t)) break;
     } else return;
@@ -473,7 +482,7 @@ fn parseModule(e: *Entry, text: []const u8, url: []const u8) Error!void {
     m.host = e;
     e.dependencies = try a.alloc(*Entry, m.requests.len);
     for (m.requests, 0..) |specifier, i| {
-        const target = resolveSpecifier(a, url, specifier) orelse {
+        const target = try page.loader.import_map.resolve(a, url, specifier) orelse {
             e.dependencies = &.{};
             e.state = .failed;
             e.failure = .object(try vm.newError(.type_error, try std.fmt.allocPrint(page.engine.scratch.allocator(), "Failed to resolve module specifier \"{s}\"", .{specifier})));
@@ -482,12 +491,6 @@ fn parseModule(e: *Entry, text: []const u8, url: []const u8) Error!void {
         e.dependencies[i] = try moduleEntry(page, target);
     }
     e.state = .ready;
-}
-
-fn resolveSpecifier(a: Allocator, base: []const u8, specifier: []const u8) ?[]const u8 {
-    const is_relative = std.mem.startsWith(u8, specifier, "/") or std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../");
-    if (!is_relative and std.mem.findScalar(u8, specifier, ':') == null) return null;
-    return net.resolve(a, base, specifier) catch null;
 }
 
 fn graphState(page: *Page, e: *Entry, mark: u32) union(enum) { loading, ready, failed: *Entry } {
@@ -576,7 +579,7 @@ pub fn importModule(page: *Page, base: []const u8, specifier: []const u8) Error!
     const vm = page.engine.vm;
     const a = page.arena.allocator();
     const p = try js.promise.new(vm);
-    const url = resolveSpecifier(a, base, specifier) orelse {
+    const url = try page.loader.import_map.resolve(a, base, specifier) orelse {
         try js.promise.reject(vm, p, .object(try vm.newError(.type_error, try std.fmt.allocPrint(page.engine.scratch.allocator(), "Failed to resolve module specifier '{s}'", .{specifier}))));
         return .object(p);
     };

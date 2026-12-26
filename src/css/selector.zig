@@ -92,6 +92,24 @@ fn parseListDepth(arena: Allocator, text: []const u8, depth: usize) ParseError![
     }
 }
 
+fn parseForgiving(arena: Allocator, text: []const u8, depth: usize) ParseError![]const Selector {
+    if (depth > 8) return error.Invalid;
+    var out: std.ArrayList(Selector) = .empty;
+    var pos: usize = 0;
+    while (pos <= text.len) {
+        const end = scanTo(text, pos, ",");
+        var p: Parser = .{ .arena = arena, .text = trim(text[pos..end]), .depth = depth };
+        if (p.complex()) |s| {
+            if (s.pseudo_element == .none) try out.append(arena, s);
+        } else |err| switch (err) {
+            error.Invalid => {},
+            error.OutOfMemory => |e| return e,
+        }
+        pos = end + 1;
+    }
+    return out.items;
+}
+
 const Parser = struct {
     arena: Allocator,
     text: []const u8,
@@ -311,7 +329,8 @@ const Parser = struct {
                 return .{ .has = try parseListDepth(p.arena, absolute, p.depth + 1) };
             },
             .not, .is, .where, .matches => {
-                const list = try parseListDepth(p.arena, argument orelse return error.Invalid, p.depth + 1);
+                const text = argument orelse return error.Invalid;
+                const list = if (kind == .not) try parseListDepth(p.arena, text, p.depth + 1) else try parseForgiving(p.arena, text, p.depth + 1);
                 if (kind != .where) {
                     var max: Specificity = .{};
                     for (list) |s| {

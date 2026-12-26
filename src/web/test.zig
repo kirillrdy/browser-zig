@@ -186,6 +186,55 @@ test "flex boxes grow, shrink, center and honor min-height" {
     try h.expect("rect('g').split(',')[2]", "200");
 }
 
+test "layers, containers, line breaks and collapsed borders lay out like in Chromium" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html>" ++ rects ++
+        \\<style>@layer low,high;@layer high{#a{width:30px}}@layer low{#a{width:20px!important;height:5px}#b{width:7px}}#b{height:5px;width:9px}
+        \\@layer high{#a{width:40px!important}} :is(#c,::nope){height:6px}
+        \\.box{container:side/inline-size;width:200px} .d{height:1px} @container side (min-width:150px){.d{height:8px}} @container (width>300px){.d{height:9px}}</style>
+        \\<div id=a></div><div id=b></div><div id=c></div><div class=box><div id=d class=d></div></div>
+        \\<div style="display:flex;width:200px"><div id=e style="flex:1 1 0;height:3px"></div><div style="width:50px"></div></div>
+        \\<div id=f style="width:1px">i7-13700K</div><div id=g style="width:1px">(-9 x?y</div>
+        \\<table style="border-collapse:collapse;width:100px"><tr><td id=t style="border:3px solid;padding:0;height:10px"></td><td id=u style="border:1px solid;padding:0"></td></tr></table>
+        \\<div style="font-size:27.2px;line-height:1.45" id=h>x</div>
+        \\<div style="font:600 16px / 1.5 sans-serif" id=i>x</div>
+        \\<div style="width:fit-content" id=j><div style="width:33px;height:1px"></div></div>
+        \\<div style="position:relative;display:flex;justify-content:center;width:100px;height:20px"><div id=k style="position:absolute;width:10px;height:5px"></div></div>
+    , 1000, 300);
+    try h.expect("rect('a')", "0,0,20,5");
+    try h.expect("rect('b')", "0,5,9,5");
+    try h.expect("rect('c')", "0,10,1000,6");
+    try h.expect("rect('d')", "0,16,200,8");
+    try h.expect("rect('e')", "0,24,150,3");
+    try h.expect("rect('f')", "0,27,1,40");
+    try h.expect("rect('g')", "0,67,1,60");
+    try h.expect("rect('h')", "0,143,1000,39.4375");
+    try h.expect("rect('i')", "0,182.4375,1000,24");
+    try h.expect("rect('j')", "0,206.4375,33,1");
+    try h.expect("rect('k')", "45,207.4375,10,5");
+    try h.expect("rect('t')", "1.5,128.5,58.796875,13");
+    try h.expect("rect('u')", "60.296875,128.5,39.203125,13");
+}
+
+test "rounded boxes clip their content and borders meet at an angle" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const page = try h.open("<!doctype html>" ++ rects ++
+        \\<div style="width:20px;height:20px;border-radius:50%;overflow:hidden"><div style="height:20px;background:#000"></div></div>
+        \\<div style="width:0;border:10px solid transparent;border-top-color:#000"></div>
+    , 20, 40);
+    var pixels: [20 * 40]u32 = @splat(0xFFFFFFFF);
+    var canvas: Canvas = .init(&pixels, 20, 40);
+    var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 1 };
+    try painter.document(page.tree);
+    try std.testing.expectEqual(0xFFFFFFFF, pixels[0]);
+    try std.testing.expectEqual(0xFF000000, pixels[10 * 20 + 10]);
+    try std.testing.expectEqual(0xFF000000, pixels[21 * 20 + 10]);
+    try std.testing.expectEqual(0xFFFFFFFF, pixels[28 * 20 + 1]);
+    try std.testing.expectEqual(0xFFFFFFFF, pixels[35 * 20 + 10]);
+}
+
 test "styles and layout follow changes to the document" {
     const h = try Harness.init();
     defer h.deinit();
@@ -538,7 +587,7 @@ test "a video plays what a script appends" {
         \\}, { once: true });</script>
     , 400, 300);
     try h.playUntilEnd();
-    try h.expect("log.filter(x => x !== 'loadedmetadata' && x !== 'playing').join()", "111000,InvalidStateError,1 5,ended 1,ended");
+    try h.expect("log.filter(x => x !== 'loadedmetadata' && x !== 'playing').join()", "111010,InvalidStateError,1 5,ended 1,ended");
     try h.expect("v.getVideoPlaybackQuality().totalVideoFrames >= 9", "true");
 }
 
@@ -586,6 +635,50 @@ test "a video plays from an MP4 file" {
     }
 }
 
+test "H.264 and AAC play, and the controls work" {
+    const encoded = try base64Alloc(gpa, @embedFile("../media/test.mp4"));
+    defer gpa.free(encoded);
+    const html = try std.fmt.allocPrint(gpa,
+        \\<!doctype html>{s}<video id=v controls style="width:400px;height:200px"></video><script>var log = [];
+        \\for (const n of ["canplaythrough", "play", "pause", "ended", "error", "volumechange", "seeked"]) v.addEventListener(n, () => log.push(n));
+        \\v.src = URL.createObjectURL(new Blob([Uint8Array.from(atob('{s}'), c => c.charCodeAt(0))], {{ type: "video/mp4" }}));</script>
+    , .{ rects, encoded });
+    defer gpa.free(html);
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(html, 400, 300);
+    for (0..500) |_| {
+        try h.settle();
+        if (std.mem.eql(u8, try h.eval("log.join()"), "canplaythrough")) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try h.expect("[log.join(), v.videoWidth, v.videoHeight, Math.round(v.duration * 10), v.canPlayType('video/mp4; codecs=\"avc1.64000a, mp4a.40.2\"')].join()", "canplaythrough,96,64,10,probably");
+    const press = struct {
+        fn press(at: *Harness, x: f32, y: f32) !void {
+            _ = try at.eval("log.length = 0");
+            try at.input.move(x, y);
+            try at.input.press(.left);
+            try at.input.release(.left);
+            at.input.last_click.at = -1000;
+            try at.settle();
+        }
+    }.press;
+    try press(h, 24, 153);
+    try h.expect("log[0] + v.paused", "playfalse");
+    try press(h, 200, 60);
+    try h.expect("log.join() + v.paused", "pausetrue");
+    try press(h, 280, 153);
+    try h.expect("log.join() + v.muted", "volumechangetrue");
+    try press(h, 200, 179);
+    try h.expect("Math.round(v.currentTime * 10)", "5");
+    try h.key(keys.left);
+    try h.expect("v.currentTime", "0");
+    try h.key(keys.space);
+    try h.expect("v.paused", "false");
+    try h.playUntilEnd();
+    try h.expect("log.at(-1) + v.error", "endednull");
+}
+
 test "a video plays fragmented MP4 via MediaSource" {
     const Mp4 = @import("../media/Mp4.zig");
     const bytes = try Mp4.buildTestFmp4(gpa);
@@ -619,7 +712,7 @@ test "a video plays fragmented MP4 via MediaSource" {
     defer h.deinit();
     _ = try h.open(html, 400, 300);
     try h.playUntilEnd();
-    try h.expect("log.filter(x => x !== 'cap:11').join()", "11100000,maybe|probably|,ended 20,ended");
+    try h.expect("log.filter(x => x !== 'cap:11').join()", "11101100,maybe|probably|probably,ended 20,ended");
     try h.expect("log.includes('cap:11')", "true");
     try h.expect("[v.videoWidth, v.videoHeight, v.getVideoPlaybackQuality().totalVideoFrames >= 15].join()", "96,64,true");
 }

@@ -155,6 +155,37 @@ pub fn put(c: *Canvas, x: i32, y: i32, pixel: u32, coverage: u8) void {
     p.* = blend(p.*, pixel, coverage);
 }
 
+pub const Kept = struct {
+    area: Rect,
+    pixels: []const u32,
+
+    pub fn restore(k: Kept, c: *Canvas, mask: Mask, inside: bool) void {
+        if (k.pixels.len == 0) return;
+        var i: usize = 0;
+        for (@intCast(k.area.top)..@intCast(k.area.bottom)) |y| {
+            for (c.pixels[y * c.width ..][@intCast(k.area.left)..@intCast(k.area.right)], @intCast(k.area.left)..) |*p, x| {
+                const under = k.pixels[i];
+                i += 1;
+                if (p.* == under) continue;
+                const covered_by = mask.at(@intCast(x), @intCast(y));
+                const share: u32 = if (inside) covered_by else 255 - covered_by;
+                p.* = scale(p.*, share + 1) + scale(under, 256 - (255 * (share + 1) >> 8));
+            }
+        }
+    }
+};
+
+pub fn keep(c: *const Canvas, gpa: std.mem.Allocator, rect: Rect) std.mem.Allocator.Error!Kept {
+    const r = rect.intersect(c.clip);
+    if (r.isEmpty()) return .{ .area = .empty, .pixels = &.{} };
+    const width: usize = @intCast(r.right - r.left);
+    const pixels = try gpa.alloc(u32, width * @as(usize, @intCast(r.bottom - r.top)));
+    for (@intCast(r.top)..@intCast(r.bottom), 0..) |y, row| {
+        @memcpy(pixels[row * width ..][0..width], c.pixels[y * c.width ..][@intCast(r.left)..@intCast(r.right)]);
+    }
+    return .{ .area = r, .pixels = pixels };
+}
+
 fn blend(under: u32, color: u32, coverage: u8) u32 {
     const source = scale(color, @as(u32, coverage) + 1);
     return source + scale(under, 256 - (source >> 24));
@@ -426,6 +457,42 @@ pub fn drawTransformed(c: *Canvas, layer: Bitmap, inverse: Transform, bounds: Re
     }
 }
 
+pub fn roundShadow(c: *Canvas, area: [4]f32, radius: f32, deviation: f32, color: Color) void {
+    const reach = deviation * 3;
+    const r = (Rect{ .left = snap(area[0] - reach), .top = snap(area[1] - reach), .right = snap(area[2] + reach), .bottom = snap(area[3] + reach) }).intersect(c.clip);
+    if (r.isEmpty()) return;
+    const source = pack(color);
+    const near = radius + reach;
+    const step = @max(1, @floor(deviation / 4));
+    const steps: i32 = @intFromFloat(@ceil(reach / step));
+    for (@intCast(r.top)..@intCast(r.bottom)) |py| {
+        const y = @as(f32, @floatFromInt(py)) + 0.5;
+        const is_end = y < area[1] + near or y > area[3] - near;
+        const down = covered(y, area[1], area[3], deviation);
+        for (c.pixels[py * c.width ..][@intCast(r.left)..@intCast(r.right)], @intCast(r.left)..) |*p, px| {
+            const x = @as(f32, @floatFromInt(px)) + 0.5;
+            if (!is_end or (x >= area[0] + near and x <= area[2] - near)) {
+                mixShadow(p, source, down * covered(x, area[0], area[2], deviation));
+                continue;
+            }
+            var sum: f32 = 0;
+            var total: f32 = 0;
+            var k = -steps;
+            while (k <= steps) : (k += 1) {
+                const away = @as(f32, @floatFromInt(k)) * step;
+                const weight = @exp(-away * away / (2 * deviation * deviation));
+                total += weight;
+                const at = y + away;
+                if (at <= area[1] or at >= area[3]) continue;
+                const into = @max(0, @max(area[1] + radius - at, at - area[3] + radius));
+                const cut = radius - @sqrt(@max(0, radius * radius - into * into));
+                sum += weight * covered(x, area[0] + cut, area[2] - cut, deviation);
+            }
+            mixShadow(p, source, sum / total);
+        }
+    }
+}
+
 pub fn fillShadow(c: *Canvas, area: [4]f32, hole: Rect, deviation: f32, color: Color) void {
     const reach = deviation * 3;
     const r = (Rect{ .left = snap(area[0] - reach), .top = snap(area[1] - reach), .right = snap(area[2] + reach), .bottom = snap(area[3] + reach) }).intersect(c.clip);
@@ -451,6 +518,14 @@ pub fn fillShadow(c: *Canvas, area: [4]f32, hole: Rect, deviation: f32, color: C
         }
         left = right;
     }
+}
+
+fn mixShadow(p: *u32, source: u32, amount: f32) void {
+    const from: Precise = @floatFromInt(channels(source));
+    const under: Precise = @floatFromInt(channels(p.*));
+    const left = 1 - from[3] * amount / 255;
+    const sum = from * @as(Precise, @splat(amount)) + under * @as(Precise, @splat(left));
+    p.* = @bitCast(@as(@Vector(4, u8), @trunc(@min(sum + @as(Precise, @splat(0.5)), @as(Precise, @splat(255))))));
 }
 
 fn blendShadow(p: *u32, source: u32, amount: f32) void {

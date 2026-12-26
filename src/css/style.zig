@@ -23,6 +23,10 @@ pub const Property = enum {
     line_height,
     text_align,
     text_decoration_line,
+    text_decoration_color,
+    text_decoration_thickness,
+    text_decoration_skip_ink,
+    text_underline_offset,
     text_transform,
     text_indent,
     white_space,
@@ -121,6 +125,8 @@ pub const Property = enum {
     grid_column,
     inset,
     margin_block,
+    border_inline,
+    border_block,
     margin_inline,
     padding_block,
     padding_inline,
@@ -174,6 +180,10 @@ pub const Property = enum {
     direction,
     user_select,
     translate,
+    table_layout,
+    container,
+    container_type,
+    container_name,
 
     const aliases: std.StaticStringMap(Property) = .initComptime(.{
         .{ "inline_size", .width },                                .{ "block_size", .height },
@@ -209,7 +219,7 @@ pub const Property = enum {
 
     pub fn inherited(p: Property) bool {
         return switch (p) {
-            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_transform, .text_indent, .white_space, .letter_spacing, .visibility, .list_style_type, .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .cursor, .pointer_events, .border_collapse, .border_spacing, .overflow_wrap, .word_break, .text_anchor, .dominant_baseline, .stroke_dasharray, .direction, .user_select => true,
+            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_transform, .text_indent, .white_space, .text_underline_offset, .text_decoration_skip_ink, .letter_spacing, .visibility, .list_style_type, .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .cursor, .pointer_events, .border_collapse, .border_spacing, .overflow_wrap, .word_break, .text_anchor, .dominant_baseline, .stroke_dasharray, .direction, .user_select => true,
             else => false,
         };
     }
@@ -294,8 +304,10 @@ pub const Border = struct {
     width: f32 = 3,
     style: BorderStyle = .none,
     color: ?Color = null,
+    collapsed: bool = false,
 
     pub fn used(b: Border) f32 {
+        if (b.collapsed) return b.width;
         return if (b.style == .none or b.width <= 0) 0 else @max(1, @floor(b.width));
     }
 };
@@ -311,6 +323,11 @@ pub const Style = struct {
     line_height: LineHeight = .normal,
     text_align: TextAlign = .left,
     underline: bool = false,
+    overline: bool = false,
+    line_color: ?Color = null,
+    line_thickness: ?f32 = null,
+    underline_offset: ?f32 = null,
+    skip_ink: bool = true,
     line_through: bool = false,
     text_transform: TextTransform = .none,
     text_indent: Length = .zero,
@@ -382,6 +399,9 @@ pub const Style = struct {
     grid_auto_flow: AutoFlow = .row,
     grid_auto_rows: Track = .auto,
     border_collapse: bool = false,
+    table_fixed: bool = false,
+    is_container: bool = false,
+    container_name: []const u8 = "",
     border_spacing: [2]f32 = .{ 0, 0 },
     break_words: bool = false,
     break_all: bool = false,
@@ -406,6 +426,11 @@ pub const Style = struct {
             .line_height = parent.line_height,
             .text_align = parent.text_align,
             .underline = parent.underline,
+            .overline = parent.overline,
+            .line_color = parent.line_color orelse if (parent.underline or parent.line_through or parent.overline) parent.color else null,
+            .line_thickness = parent.line_thickness,
+            .underline_offset = parent.underline_offset,
+            .skip_ink = parent.skip_ink,
             .line_through = parent.line_through,
             .text_transform = parent.text_transform,
             .text_indent = parent.text_indent,
@@ -540,6 +565,14 @@ pub const Applier = struct {
             .border_right => a.border(.right, value),
             .border_bottom => a.border(.bottom, value),
             .border_left => a.border(.left, value),
+            .border_inline => {
+                a.border(.left, value);
+                a.border(.right, value);
+            },
+            .border_block => {
+                a.border(.top, value);
+                a.border(.bottom, value);
+            },
             .background => try a.background(value),
             .font => try a.font(value),
             .list_style => {
@@ -601,6 +634,11 @@ pub const Applier = struct {
                 }
                 var it = std.mem.splitScalar(u8, value, '/');
                 for ([_]Property{ .grid_row_start, .grid_column_start, .grid_row_end, .grid_column_end }) |p| try a.apply(p, parser.trim(it.next() orelse "auto"));
+            },
+            .container => {
+                const slash = std.mem.findScalar(u8, value, '/');
+                try a.apply(.container_name, parser.trim(value[0 .. slash orelse value.len]));
+                try a.apply(.container_type, if (slash) |at| parser.trim(value[at + 1 ..]) else "normal");
             },
             .text_decoration => try a.apply(.text_decoration_line, value),
             else => {
@@ -728,9 +766,11 @@ pub const Applier = struct {
             var it: parser.ValueIterator = .{ .text = value };
             while (it.next()) |part| {
                 if (std.fmt.parseFloat(f32, part)) |n| {
-                    if (count == 2 or !(n >= 0 and n < 1e6)) return;
-                    numbers[count] = n;
-                    count += 1;
+                    if (!(n >= 0 and n < 1e6)) return;
+                    if (count < 2) {
+                        numbers[count] = n;
+                        count += 1;
+                    } else if (n != 0) return else basis = .zero;
                 } else |_| basis = parseSize(part, a.units) orelse return;
             }
         }
@@ -756,13 +796,22 @@ pub const Applier = struct {
                 if (is_number or std.ascii.startsWithIgnoreCase(part, "bold") or std.ascii.eqlIgnoreCase(part, "lighter")) weight = part;
                 continue;
             }
-            const family = parser.trim(it.text[it.pos..]);
+            var family = parser.trim(it.text[it.pos..]);
+            var line_height: []const u8 = if (slash < part.len) part[slash + 1 ..] else "normal";
+            if (slash == part.len and family.len > 0 and family[0] == '/') {
+                it.pos = std.mem.findScalarPos(u8, it.text, it.pos, '/').? + 1;
+                line_height = it.next() orelse return;
+                family = parser.trim(it.text[it.pos..]);
+            } else if (line_height.len == 0) {
+                line_height = it.next() orelse return;
+                family = parser.trim(it.text[it.pos..]);
+            }
             if (family.len == 0) return;
             if (a.font_pass) {
                 a.style.font_size = size.?;
                 return;
             }
-            try a.apply(.line_height, if (slash < part.len) part[slash + 1 ..] else "normal");
+            try a.apply(.line_height, line_height);
             try a.apply(.font_weight, weight);
             try a.apply(.font_style, slant);
             a.style.font_family = family;
@@ -786,13 +835,23 @@ pub const Applier = struct {
             .text_align => s.text_align = parseTextAlign(value) orelse return,
             .text_decoration_line => {
                 s.underline = false;
+                s.overline = false;
                 s.line_through = false;
+                s.line_color = null;
+                s.line_thickness = null;
                 var it: parser.ValueIterator = .{ .text = value };
                 while (it.next()) |part| {
                     if (std.ascii.eqlIgnoreCase(part, "underline")) s.underline = true;
+                    if (std.ascii.eqlIgnoreCase(part, "overline")) s.overline = true;
                     if (std.ascii.eqlIgnoreCase(part, "line-through")) s.line_through = true;
+                    if (std.ascii.eqlIgnoreCase(part, "currentcolor")) continue;
+                    if (color_mod.parse(part)) |c| s.line_color = c else if (plainPx(part, a.units)) |w| s.line_thickness = w;
                 }
             },
+            .text_decoration_color => s.line_color = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) null else color_mod.parse(value) orelse return,
+            .text_decoration_thickness => s.line_thickness = if (std.ascii.eqlIgnoreCase(value, "auto")) null else plainPx(value, a.units) orelse return,
+            .text_decoration_skip_ink => s.skip_ink = !std.ascii.eqlIgnoreCase(value, "none"),
+            .text_underline_offset => s.underline_offset = if (std.ascii.eqlIgnoreCase(value, "auto")) null else plainPx(value, a.units) orelse return,
             .text_transform => s.text_transform = keyword(TextTransform, value) orelse return,
             .text_indent => s.text_indent = values.parseLength(value, a.units) orelse return,
             .white_space => s.white_space = keyword(WhiteSpace, value) orelse return,
@@ -959,6 +1018,9 @@ pub const Applier = struct {
             .grid_template_areas => s.grid_areas = (try parseAreas(a.arena, value)) orelse return,
             .grid_auto_flow => s.grid_auto_flow = if (std.ascii.startsWithIgnoreCase(value, "column")) .column else .row,
             .grid_auto_rows => s.grid_auto_rows = parseTrack(value, a.units) orelse return,
+            .container_type => s.is_container = std.ascii.eqlIgnoreCase(value, "inline-size") or std.ascii.eqlIgnoreCase(value, "size"),
+            .container_name => s.container_name = if (std.ascii.eqlIgnoreCase(value, "none")) "" else value,
+            .table_layout => s.table_fixed = std.ascii.eqlIgnoreCase(value, "fixed"),
             .border_collapse => s.border_collapse = std.ascii.eqlIgnoreCase(value, "collapse"),
             .border_spacing => {
                 var it: parser.ValueIterator = .{ .text = value };
@@ -1004,8 +1066,15 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .text_align => dst.text_align = src.text_align,
         .text_decoration_line => {
             dst.underline = src.underline;
+            dst.overline = src.overline;
             dst.line_through = src.line_through;
+            dst.line_color = src.line_color;
+            dst.line_thickness = src.line_thickness;
         },
+        .text_decoration_color => dst.line_color = src.line_color,
+        .text_decoration_thickness => dst.line_thickness = src.line_thickness,
+        .text_decoration_skip_ink => dst.skip_ink = src.skip_ink,
+        .text_underline_offset => dst.underline_offset = src.underline_offset,
         .text_transform => dst.text_transform = src.text_transform,
         .text_indent => dst.text_indent = src.text_indent,
         .white_space => dst.white_space = src.white_space,
@@ -1078,6 +1147,9 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .word_break => dst.break_all = src.break_all,
         .appearance => dst.appearance_none = src.appearance_none,
         .translate => dst.transform = src.transform,
+        .table_layout => dst.table_fixed = src.table_fixed,
+        .container_type => dst.is_container = src.is_container,
+        .container_name => dst.container_name = src.container_name,
         inline .opacity, .z_index, .transform, .transform_origin, .cursor, .pointer_events, .order, .outline_offset, .grid_auto_flow, .grid_auto_rows, .border_collapse, .border_spacing, .aspect_ratio, .text_anchor, .dominant_baseline, .stroke_dasharray => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
         else => {},
     }
@@ -1152,6 +1224,7 @@ fn parseContent(arena: Allocator, value: []const u8) Allocator.Error!?[]const u8
     var it: parser.ValueIterator = .{ .text = value };
     var any = false;
     while (it.next()) |part| {
+        if (part[0] == '/') break;
         if (part.len < 2 or (part[0] != '"' and part[0] != '\'')) continue;
         any = true;
         const text = part[1 .. part.len - 1];
@@ -1270,10 +1343,13 @@ fn parseDisplay(value: []const u8) ?Display {
 fn parseTransform(arena: Allocator, value: []const u8, units: values.Units) Allocator.Error!?[]const TransformOp {
     if (std.ascii.eqlIgnoreCase(value, "none")) return &.{};
     var out: std.ArrayList(TransformOp) = .empty;
-    var it: parser.ValueIterator = .{ .text = value };
-    while (it.next()) |part| {
-        const open = std.mem.findScalar(u8, part, '(') orelse return null;
-        if (part[part.len - 1] != ')') return null;
+    var rest = parser.trim(value);
+    while (rest.len > 0) {
+        const open = std.mem.findScalar(u8, rest, '(') orelse return null;
+        const end_of = parser.scanTo(rest, open + 1, ")");
+        if (end_of >= rest.len) return null;
+        const part = rest[0 .. end_of + 1];
+        rest = parser.trim(rest[end_of + 1 ..]);
         const Kind = enum { translate, translatex, translatey, translate3d, translatez, scale, scalex, scaley, scale3d, rotate, rotatez, skewx, skewy, skew, matrix };
         const kind = keyword(Kind, part[0..open]) orelse return null;
         const inside = part[open + 1 .. part.len - 1];
@@ -1419,8 +1495,13 @@ fn plainPx(value: []const u8, units: values.Units) ?f32 {
 }
 
 fn parseSize(value: []const u8, units: values.Units) ?Length {
-    const Keyword = enum { auto, none, fit_content, min_content, max_content };
-    if (keyword(Keyword, value) != null) return .auto;
+    const Keyword = enum { auto, none, content, fit_content, min_content, max_content, fill_available };
+    if (keyword(Keyword, if (std.ascii.startsWithIgnoreCase(value, "-webkit-")) value["-webkit-".len..] else value)) |k| return switch (k) {
+        .auto, .none, .content, .fill_available => .auto,
+        .min_content => .{ .intrinsic = .min_content },
+        .max_content => .{ .intrinsic = .max_content },
+        .fit_content => .{ .intrinsic = .fit_content },
+    };
     const v = values.parseLength(value, units) orelse return null;
     return if (v.value.px < 0 and v.value.percent == 0) null else v;
 }

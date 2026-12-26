@@ -326,7 +326,7 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
         const edges = l.edgesOf(item, area);
         const margins = usedMargins(item, area);
         const fits = !justifyStretches(s, item) or item.width != .auto or item.margin[1] == .auto or item.margin[3] == .auto or c.box.replaced != null or c.box.table != null;
-        content.* = if (fits) try l.fitWidth(c.box, area) else sizes.constrainWidth(item, area - margins[1] - margins[3] - edges.horizontal(), area, edges);
+        content.* = if (fits) try l.fitWidth(c.box, area) else try l.withinLimits(c.box, area - margins[1] - margins[3] - edges.horizontal(), area, edges);
         const need = try l.naturalHeight(c.box, area, content.*) + margins[0] + margins[2];
         if (c.rows == 1) natural[c.row] = @max(natural[c.row], need) else {
             const missing = need - sum(natural[c.row..][0..c.rows]) - gapsBetween(row_gap, c.rows);

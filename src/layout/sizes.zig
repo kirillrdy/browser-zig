@@ -75,7 +75,7 @@ pub fn constrainWidth(s: *const Style, width: f32, container_width: f32, edges: 
 }
 
 pub fn contentHeight(s: *const Style, value: css.Length, edges: Edges) ?f32 {
-    if (value == .auto or (value.value.percent != 0 and edges.base == null)) return null;
+    if (value != .value or (value.value.percent != 0 and edges.base == null)) return null;
     const h = @max(0, snap(value.resolve(edges.base orelse 0)));
     return if (s.border_box) @max(0, h - edges.top - edges.bottom) else h;
 }

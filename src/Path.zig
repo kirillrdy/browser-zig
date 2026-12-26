@@ -311,24 +311,50 @@ pub fn arcTo(p: *Path, radii: Point, rotation: f32, large: bool, sweep: bool, to
 }
 
 pub fn roundedRect(p: *Path, left: f32, top: f32, right: f32, bottom: f32, radii: [4]f32) Allocator.Error!void {
+    var both: [4]Point = undefined;
+    for (&both, radii) |*to, r| to.* = .{ r, r };
+    return p.ellipticRect(left, top, right, bottom, both);
+}
+
+pub fn ellipticRect(p: *Path, left: f32, top: f32, right: f32, bottom: f32, radii: [4]Point) Allocator.Error!void {
     p.known_convex = p.verbs.items.len == 0;
     var shrink: f32 = 1;
     for ([_]struct { f32, f32 }{
-        .{ radii[0] + radii[1], right - left }, .{ radii[2] + radii[3], right - left },
-        .{ radii[0] + radii[3], bottom - top }, .{ radii[1] + radii[2], bottom - top },
+        .{ radii[0][0] + radii[1][0], right - left }, .{ radii[2][0] + radii[3][0], right - left },
+        .{ radii[0][1] + radii[3][1], bottom - top }, .{ radii[1][1] + radii[2][1], bottom - top },
     }) |side| if (side[0] > side[1]) {
         shrink = @min(shrink, @max(0, side[1]) / side[0]);
     };
     const corners: [4]Point = .{ .{ left, top }, .{ right, top }, .{ right, bottom }, .{ left, bottom } };
     const directions: [4]Point = .{ .{ 1, 0 }, .{ 0, 1 }, .{ -1, 0 }, .{ 0, -1 } };
     for (corners, directions, 0..) |corner, after, i| {
-        const r = radii[i] * shrink;
+        const x = radii[i][0] * shrink;
+        const y = radii[i][1] * shrink;
+        const round = x > 0 and y > 0;
         const before = directions[(i + 3) % 4];
-        const from: Point = .{ corner[0] - before[0] * r, corner[1] - before[1] * r };
+        const from: Point = if (round) .{ corner[0] - before[0] * x, corner[1] - before[1] * y } else corner;
         if (i == 0) try p.moveTo(from) else try p.lineTo(from);
-        if (r > 0) try p.quarter(corner, .{ corner[0] + after[0] * r, corner[1] + after[1] * r });
+        if (round) try p.quarter(corner, .{ corner[0] + after[0] * x, corner[1] + after[1] * y });
     }
     try p.close();
+}
+
+pub fn spanBetween(p: *const Path, top: f32, bottom: f32) Allocator.Error!?[2]f32 {
+    var arena_state: std.heap.ArenaAllocator = .init(p.gpa);
+    defer arena_state.deinit();
+    var span: [2]f32 = .{ std.math.inf(f32), -std.math.inf(f32) };
+    for (try p.flatten(arena_state.allocator())) |loop| for (loop.points, 0..) |a, i| {
+        const b = loop.points[(i + 1) % loop.points.len];
+        const low = @max(top, @min(a[1], b[1]));
+        const high = @min(bottom, @max(a[1], b[1]));
+        if (low > high or @max(a[1], b[1]) <= top or @min(a[1], b[1]) >= bottom) continue;
+        for ([_]f32{ low, high }) |y| {
+            const x = if (a[1] == b[1]) a[0] else a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            span = .{ @min(span[0], x), @max(span[1], x) };
+        }
+        if (a[1] == b[1]) span = .{ @min(span[0], b[0]), @max(span[1], b[0]) };
+    };
+    return if (span[0] <= span[1]) span else null;
 }
 
 const Loop = struct { points: []const Point };
@@ -413,6 +439,15 @@ fn fillTile(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, origi
     const mask = try Rasterizer.render(p.gpa, &placed, rule, canvas.clip.moved(-x, -y), if (limits) |l| l.moved(-x, -y) else null);
     defer mask.deinit(p.gpa);
     canvas.drawMask(mask, x, y, color, null);
+}
+
+pub fn maskIn(p: *const Path, rule: FillRule, area: Canvas.Rect) Allocator.Error!Rasterizer.Mask {
+    const placed = try p.place(.{ area.left, area.top });
+    defer p.gpa.free(placed.points.allocatedSlice());
+    var mask = try Rasterizer.render(p.gpa, &placed, rule, area.moved(-area.left, -area.top), null);
+    mask.left += area.left;
+    mask.top += area.top;
+    return mask;
 }
 
 fn place(p: *const Path, origin: [2]i32) Allocator.Error!Path {

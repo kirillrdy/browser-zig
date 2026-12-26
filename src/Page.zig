@@ -464,6 +464,36 @@ pub fn ensureLayout(page: *Page) Allocator.Error!void {
     };
     try page.ensureStyle();
     if (!page.needs_layout) return;
+    try page.layOut();
+    if (!page.cascade.has_containers) return;
+    for (0..3) |_| {
+        const root = page.tree.root orelse return;
+        if (!updateContainers(root)) return;
+        try page.cascade.restyle(page.document.root);
+        if (!page.cascade.changed) return;
+        try page.layOut();
+    }
+}
+
+fn updateContainers(box: *layout.Box) bool {
+    var changed = false;
+    if (box.style.is_container and !box.is_pseudo) if (box.node) |n| {
+        const width = box.width - layout.edgesOf(box).horizontal();
+        if (n.container_width != width) {
+            n.container_width = width;
+            n.dirty.subtree = true;
+            Cascade.markAncestors(n);
+            changed = true;
+        }
+    };
+    for (box.children) |c| changed = updateContainers(c) or changed;
+    for (box.fragments) |f| if (f.content == .box) {
+        changed = updateContainers(f.content.box) or changed;
+    };
+    return changed;
+}
+
+fn layOut(page: *Page) Allocator.Error!void {
     page.needs_layout = false;
     if (page.engine.full_layout or page.rebuild or page.layout_arena.queryCapacity() > 3 * page.layout_size + (8 << 20)) {
         page.rebuild = false;
@@ -629,6 +659,7 @@ pub fn isFocusable(node: *const Node) bool {
         .input => forms.inputType(node) != .hidden,
         .select, .textarea, .button, .iframe, .summary => true,
         .a, .area => node.attr("href") != null,
+        .video => node.attr("controls") != null,
         else => false,
     };
 }

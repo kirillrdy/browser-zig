@@ -7,8 +7,10 @@ const PulseAudio = @import("PulseAudio.zig");
 const Track = @import("Track.zig");
 const OpusDecoder = @import("opus/Decoder.zig");
 const Stretch = @import("stretch.zig").Stretch;
-const VideoDecoder = @import("vp9/Decoder.zig");
-pub const Frame = VideoDecoder.Frame;
+const AacDecoder = @import("aac/Decoder.zig");
+const H264Decoder = @import("h264/Decoder.zig");
+const Vp9Decoder = @import("vp9/Decoder.zig");
+pub const Frame = @import("Frame.zig");
 
 const Player = @This();
 
@@ -289,25 +291,57 @@ const VideoState = struct {
         s.visible = @max(s.visible, list[i].time + 1);
         return list[p.video.keyOf(i)];
     }
+
+    fn isOver(s: *const VideoState, p: *Player) bool {
+        return p.is_complete and p.queued < queue_length and s.jump == p.jumps and s.group != null and p.video.after(s.time) == p.video.packets.items.len;
+    }
+
+    fn offer(s: *const VideoState, p: *Player, frame: *Frame, at: i64, end: i64) void {
+        if (s.jump != p.jumps or p.stopping or end <= s.visible) return frame.release();
+        p.total += 1;
+        p.queue[p.queued] = .{ .frame = frame, .time = at };
+        p.queued += 1;
+        if (p.queued == 1) p.announce();
+    }
 };
 
 fn playVideo(p: *Player) void {
-    var decoder: VideoDecoder = .init(p.gpa, p.io);
-    defer decoder.deinit();
+    var vp9: Vp9Decoder = .init(p.gpa, p.io);
+    defer vp9.deinit();
+    var h264: H264Decoder = .init(p.gpa, p.io);
+    defer h264.deinit();
+    var is_flushed = true;
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(p.gpa);
     var s: VideoState = .{};
     p.mutex.lockUncancelable(p.io);
     defer p.mutex.unlock(p.io);
     while (!p.stopping) {
-        const packet = s.next(p) orelse {
+        if (s.jump == p.jumps and p.queued < queue_length) if (h264.next()) |o| {
+            s.offer(p, o.frame, o.time, o.end);
+            continue;
+        };
+        const jump = s.jump;
+        const next = s.next(p);
+        if (s.jump != jump) h264.reset();
+        const packet = next orelse {
+            if (!is_flushed and s.isOver(p)) {
+                is_flushed = true;
+                h264.flush() catch {};
+                continue;
+            }
             p.changed.waitUncancelable(p.io, &p.mutex);
             continue;
         };
         data.clearRetainingCapacity();
         const kept = data.appendSlice(p.gpa, packet.data);
         p.mutex.unlock(p.io);
-        const result = if (kept) |_| decoder.decode(data.items) else |err| err;
+        const end = packet.time + packet.shift + (packet.end - packet.time);
+        const result: anyerror!?*Frame = if (kept) |_| switch (packet.codec) {
+            .h264 => if (h264.decode(data.items[0..packet.config_size], data.items[packet.config_size..], packet.time + packet.shift, end)) |_| null else |err| err,
+            else => vp9.decode(data.items),
+        } else |err| err;
+        is_flushed = packet.codec != .h264;
         p.mutex.lockUncancelable(p.io);
         const frame = result catch {
             p.failed = true;
@@ -317,22 +351,15 @@ fn playVideo(p: *Player) void {
         s.group = packet.group;
         s.time = packet.time;
         s.end = packet.end;
-        const f = frame orelse continue;
-        if (s.jump != p.jumps or p.stopping or packet.end <= s.visible) {
-            f.release();
-            continue;
-        }
-        p.total += 1;
-        p.queue[p.queued] = .{ .frame = f, .time = packet.time };
-        p.queued += 1;
-        if (p.queued == 1) p.announce();
+        s.offer(p, frame orelse continue, packet.time, packet.end);
     }
 }
 
 const AudioReader = struct {
-    decoder: OpusDecoder = .{},
+    opus: OpusDecoder = .{},
+    aac: AacDecoder = .{},
     data: std.ArrayList(u8) = .empty,
-    samples: [OpusDecoder.max_samples][2]f32 = undefined,
+    samples: [@max(OpusDecoder.max_samples, AacDecoder.max_samples)][2]f32 = undefined,
     rest: []const [2]f32 = &.{},
     rest_at: i64 = 0,
     at: i64 = 0,
@@ -340,7 +367,8 @@ const AudioReader = struct {
     last: ?Track.Packet = null,
 
     fn jump(r: *AudioReader, to: i64) void {
-        r.decoder = .{};
+        r.opus = .{};
+        r.aac.restart();
         r.rest = &.{};
         r.at = toSamples(to);
         r.target = to;
@@ -401,7 +429,10 @@ const AudioReader = struct {
             const start = toSamples(packet.time - late);
             r.rest_at = if (r.last != null and @abs(start - continued) <= PulseAudio.rate / 100) continued else start;
             r.last = packet;
-            r.rest = r.decoder.decode(r.data.items, &r.samples) catch &.{};
+            r.rest = switch (packet.codec) {
+                .aac => r.aac.decode(r.data.items[0..packet.config_size], r.data.items[packet.config_size..], r.samples[0..AacDecoder.max_samples]) catch &.{},
+                else => r.opus.decode(r.data.items, r.samples[0..OpusDecoder.max_samples]) catch &.{},
+            };
         }
         return done;
     }
@@ -530,4 +561,36 @@ fn follow(p: *Player, turn: u32, heard: i64) void {
     const difference = heard - t;
     p.base = if (@abs(difference) > 200 * ns_per_ms) heard else t + @divTrunc(difference, 8);
     p.since = at;
+}
+
+test "AAC is read at the right time" {
+    const Mp4 = @import("Mp4.zig");
+    const gpa = std.testing.allocator;
+    const p = try Player.create(gpa, std.testing.io, null, null);
+    defer p.destroy();
+    var m: Mp4 = .{ .complete = true };
+    defer m.deinit(gpa);
+    try m.push(gpa, @embedFile("test.mp4"));
+    var track: Mp4.Track = .{};
+    while (try m.next(gpa)) |event| switch (event) {
+        .info => |info| for (info.all()) |t| if (t.is_audio) {
+            track = t;
+        },
+        .packet => |x| if (x.track == track.number) try p.audio.append(gpa, x.time, @intCast(x.duration.?), true, .{ .codec = .aac, .config = track.config }, x.data),
+    };
+    p.audio_delay = @intCast(track.delay);
+    p.is_complete = true;
+    const r = try gpa.create(AudioReader);
+    defer gpa.destroy(r);
+    r.* = .{};
+    defer r.data.deinit(gpa);
+    for ([_]i64{ 0, 500 }) |start| {
+        r.jump(start * ns_per_ms);
+        const out = try gpa.alloc([2]f32, 19200);
+        defer gpa.free(out);
+        try std.testing.expectEqual(out.len, try r.read(p, out));
+        var tone: f64 = 0;
+        for (out, 0..) |s, i| tone += s[0] * @sin(2 * std.math.pi * 440.0 * (@as(f64, @floatFromInt(i)) / PulseAudio.rate + @as(f64, @floatFromInt(start)) / 1000));
+        try std.testing.expectApproxEqAbs(0.125, 2 * tone / @as(f64, @floatFromInt(out.len)), 0.015);
+    }
 }

@@ -4,6 +4,7 @@ const Viewport = @import("style.zig").Viewport;
 
 pub const Length = union(enum) {
     auto,
+    intrinsic: enum { min_content, max_content, fit_content },
     value: struct { px: f32 = 0, percent: f32 = 0 },
 
     pub const zero: Length = .{ .value = .{} };
@@ -18,7 +19,7 @@ pub const Length = union(enum) {
 
     pub fn resolveOrNull(l: Length, base: f32) ?f32 {
         return switch (l) {
-            .auto => null,
+            .auto, .intrinsic => null,
             .value => |v| if (v.percent == 0) v.px else v.px + v.percent / 100 * base,
         };
     }

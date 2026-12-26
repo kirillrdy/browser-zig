@@ -100,7 +100,7 @@ fn absolutesOf(b: *Builder, items: []const Inline) Allocator.Error![]const *Box 
 }
 
 pub fn block(b: *Builder, node: *Node, style: *const Style) Allocator.Error!*Box {
-    if (!node.dirty.layout) if (boxOf(node, b.generation)) |old| if (old.style == style) return old;
+    if (!node.dirty.layout) if (boxOf(node, b.generation)) |old| if ((old.own_style orelse old.style) == style) return old;
     node.dirty.layout = false;
     const box = try b.newBox(node, style);
     b.setBox(node, box);
@@ -119,65 +119,93 @@ pub fn block(b: *Builder, node: *Node, style: *const Style) Allocator.Error!*Box
 fn children(b: *Builder, out: *Contents, node: *Node, style: *const Style) Allocator.Error!void {
     const computed = computedOf(node) orelse return;
     if (computed.before) |s| try b.pseudoElement(out, node, s);
+    var parts: ?TableBuilder = null;
     var ordinal: i32 = if (node.attr("start")) |s| std.fmt.parseInt(i32, s, 10) catch 1 else 1;
     var it = node.flatChildren();
-    while (it.next()) |c| switch (c.data) {
-        .text => |text| {
-            c.dirty.layout = false;
-            if (text.items.len > 0) try out.run.append(b.arena, .{ .text = .{
-                .text = text.items,
-                .origin = .{ .node = c, .style = style },
-            } });
-        },
-        .element => |e| {
-            const s = (computedOf(c) orelse continue).style;
-            if (s.display == .none) continue;
-            if (s.display == .contents) {
+    while (it.next()) |c| {
+        if (isTablePart(c)) {
+            if (parts == null) {
+                const table_style = try b.arena.create(Style);
+                table_style.* = .inherit(style);
+                table_style.display = .table;
+                parts = .{ .b = b, .style = table_style };
+            }
+            try parts.?.part(c, null);
+            continue;
+        }
+        if (parts != null) {
+            const is_space = c.data == .text and std.mem.findNone(u8, c.data.text.items, " \t\r\n\x0c") == null;
+            if (is_space or c.data == .comment) continue;
+            try b.endParts(out, &parts);
+        }
+        switch (c.data) {
+            .text => |text| {
                 c.dirty.layout = false;
-                b.setBox(c, null);
-                try b.children(out, c, s);
-                continue;
-            }
-            if (e.tag == .br) {
-                c.dirty.layout = false;
-                b.setBox(c, null);
-                try out.run.append(b.arena, .{ .line_break = .{ .node = c, .style = s } });
-                continue;
-            }
-            if (s.position == .absolute or s.position == .fixed) {
-                const box = try b.block(c, s);
-                if (layout.isFlexible(out.style)) try out.blocks.append(b.arena, box) else try out.run.append(b.arena, .{ .absolute = box });
-                continue;
-            }
-            if (s.float != .none) {
-                try out.run.append(b.arena, .{ .float = try b.block(c, s) });
-                continue;
-            }
-            switch (s.display) {
-                .none, .contents => unreachable,
-                .@"inline" => if (try b.replaced(c, s) != null) {
-                    try out.run.append(b.arena, .{ .box = try b.block(c, s) });
-                } else {
+                if (text.items.len > 0) try out.run.append(b.arena, .{ .text = .{
+                    .text = text.items,
+                    .origin = .{ .node = c, .style = style },
+                } });
+            },
+            .element => |e| {
+                const s = (computedOf(c) orelse continue).style;
+                if (s.display == .none) continue;
+                if (s.display == .contents) {
                     c.dirty.layout = false;
                     b.setBox(c, null);
-                    try b.inlineElement(out, c, s);
-                },
-                .inline_block, .inline_flex, .inline_grid, .inline_table => try out.run.append(b.arena, .{ .box = try b.block(c, s) }),
-                else => {
-                    try b.flushRun(out);
+                    try b.children(out, c, s);
+                    continue;
+                }
+                if (e.tag == .br) {
+                    c.dirty.layout = false;
+                    b.setBox(c, null);
+                    try out.run.append(b.arena, .{ .line_break = .{ .node = c, .style = s } });
+                    continue;
+                }
+                if (s.position == .absolute or s.position == .fixed) {
                     const box = try b.block(c, s);
-                    if (s.display == .list_item) {
-                        if (c.attr("value")) |v| ordinal = std.fmt.parseInt(i32, v, 10) catch ordinal;
-                        box.marker = try listMarker(b.arena, s.list_style, ordinal);
-                        ordinal +|= 1;
-                    }
-                    try out.blocks.append(b.arena, box);
-                },
-            }
-        },
-        else => {},
-    };
+                    if (layout.isFlexible(out.style)) try out.blocks.append(b.arena, box) else try out.run.append(b.arena, .{ .absolute = box });
+                    continue;
+                }
+                if (s.float != .none) {
+                    try out.run.append(b.arena, .{ .float = try b.block(c, s) });
+                    continue;
+                }
+                switch (s.display) {
+                    .none, .contents => unreachable,
+                    .@"inline" => if (try b.replaced(c, s) != null) {
+                        try out.run.append(b.arena, .{ .box = try b.block(c, s) });
+                    } else {
+                        c.dirty.layout = false;
+                        b.setBox(c, null);
+                        try b.inlineElement(out, c, s);
+                    },
+                    .inline_block, .inline_flex, .inline_grid, .inline_table => try out.run.append(b.arena, .{ .box = try b.block(c, s) }),
+                    else => {
+                        try b.flushRun(out);
+                        const box = try b.block(c, s);
+                        if (s.display == .list_item) {
+                            if (c.attr("value")) |v| ordinal = std.fmt.parseInt(i32, v, 10) catch ordinal;
+                            box.marker = try listMarker(b.arena, s.list_style, ordinal);
+                            ordinal +|= 1;
+                        }
+                        try out.blocks.append(b.arena, box);
+                    },
+                }
+            },
+            else => {},
+        }
+    }
+    try b.endParts(out, &parts);
     if (computed.after) |s| try b.pseudoElement(out, node, s);
+}
+
+fn endParts(b: *Builder, out: *Contents, parts: *?TableBuilder) Allocator.Error!void {
+    const t = if (parts.*) |*t| t else return;
+    try b.flushRun(out);
+    const box = try b.newBox(null, t.style);
+    try t.finish(box);
+    try out.blocks.append(b.arena, box);
+    parts.* = null;
 }
 
 fn pseudoElement(b: *Builder, out: *Contents, node: *Node, style: *const Style) Allocator.Error!void {
@@ -447,57 +475,61 @@ const TableBuilder = struct {
 
     fn section(t: *TableBuilder, node: *Node, group: ?*Box) Allocator.Error!void {
         var it = node.flatChildren();
-        while (it.next()) |c| {
-            c.dirty.layout = false;
-            if (c.data != .element) continue;
-            const s = (computedOf(c) orelse continue).style;
-            switch (s.display) {
-                .none => c.dirty.layout = true,
-                .contents => try t.section(c, group),
-                .table_caption => {
-                    c.dirty.layout = true;
-                    try t.captions.append(t.b.arena, try t.b.block(c, s));
-                },
-                .table_column, .table_column_group => try t.column(c, s),
-                .table_row_group, .table_header_group, .table_footer_group => {
-                    t.endLoose();
-                    const box = try t.b.newBox(c, s);
-                    t.b.setBox(c, box);
-                    const first = t.rows.items.len;
-                    try t.section(c, box);
-                    t.endLoose();
-                    var list: std.ArrayList(*Box) = .empty;
-                    for (t.rows.items[first..]) |r| if (r.group == box) try list.append(t.b.arena, r.box);
-                    box.children = list.items;
-                    for (box.children) |r| adopt(box, r);
-                    try t.groups.append(t.b.arena, .{ .box = box, .first = first, .end = t.rows.items.len });
-                },
-                .table_row => {
-                    t.endLoose();
-                    const box = try t.b.newBox(c, s);
-                    t.b.setBox(c, box);
+        while (it.next()) |c| try t.part(c, group);
+    }
+
+    fn part(t: *TableBuilder, c: *Node, group: ?*Box) Allocator.Error!void {
+        c.dirty.layout = false;
+        if (c.data != .element) return;
+        const s = (computedOf(c) orelse return).style;
+        switch (s.display) {
+            .none => c.dirty.layout = true,
+            .contents => try t.section(c, group),
+            .table_caption => {
+                c.dirty.layout = true;
+                try t.captions.append(t.b.arena, try t.b.block(c, s));
+            },
+            .table_column, .table_column_group => try t.column(c, s),
+            .table_row_group, .table_header_group, .table_footer_group => {
+                t.endLoose();
+                const box = try t.b.newBox(c, s);
+                t.b.setBox(c, box);
+                const first = t.rows.items.len;
+                try t.section(c, box);
+                t.endLoose();
+                var list: std.ArrayList(*Box) = .empty;
+                for (t.rows.items[first..]) |r| if (r.group == box) try list.append(t.b.arena, r.box);
+                box.children = list.items;
+                for (box.children) |r| adopt(box, r);
+                try t.groups.append(t.b.arena, .{ .box = box, .first = first, .end = t.rows.items.len });
+            },
+            .table_row => {
+                t.endLoose();
+                const box = try t.b.newBox(c, s);
+                t.b.setBox(c, box);
+                try t.rows.append(t.b.arena, .{ .box = box, .group = group });
+                var list: std.ArrayList(*Box) = .empty;
+                try t.row(c, &list);
+                box.children = list.items;
+                for (box.children) |x| adopt(box, x);
+            },
+            else => {
+                c.dirty.layout = true;
+                if (t.loose == null) {
+                    const style = try t.b.arena.create(Style);
+                    style.* = .inherit(t.style);
+                    style.display = .table_row;
+                    const box = try t.b.newBox(null, style);
                     try t.rows.append(t.b.arena, .{ .box = box, .group = group });
-                    var list: std.ArrayList(*Box) = .empty;
-                    try t.row(c, &list);
-                    box.children = list.items;
-                    for (box.children) |x| adopt(box, x);
-                },
-                else => {
-                    c.dirty.layout = true;
-                    if (t.loose == null) {
-                        const style = try t.b.arena.create(Style);
-                        style.* = .inherit(t.style);
-                        style.display = .table_row;
-                        const box = try t.b.newBox(null, style);
-                        try t.rows.append(t.b.arena, .{ .box = box, .group = group });
-                        t.loose = box;
-                        t.loose_cells = .empty;
-                    }
-                    try t.cell(c, s, &t.loose_cells);
-                },
-            }
+                    t.loose = box;
+                    t.loose_cells = .empty;
+                }
+                try t.cell(c, s, &t.loose_cells);
+            },
         }
     }
+
+    const finish = finishTable;
 
     fn endLoose(t: *TableBuilder) void {
         const box = t.loose orelse return;
@@ -553,6 +585,31 @@ fn spanOf(node: *const Node, name: []const u8) usize {
 fn table(b: *Builder, box: *Box, node: *Node, style: *const Style) Allocator.Error!void {
     var t: TableBuilder = .{ .b = b, .style = style };
     try t.section(node, null);
+    try t.finish(box);
+}
+
+fn isTablePart(node: *const Node) bool {
+    if (node.data != .element) return false;
+    const s = (computedOf(node) orelse return false).style;
+    if (s.float != .none or s.position == .absolute or s.position == .fixed) return false;
+    return switch (s.display) {
+        .table_row, .table_cell, .table_row_group, .table_header_group, .table_footer_group, .table_caption, .table_column, .table_column_group => true,
+        else => false,
+    };
+}
+
+fn dropBorders(arena: Allocator, box: *Box) Allocator.Error!void {
+    for (box.borders()) |w| {
+        if (w > 0) break;
+    } else return;
+    const style = try arena.create(Style);
+    style.* = box.style.*;
+    style.border = @splat(.{});
+    box.style = style;
+}
+
+fn finishTable(t: *TableBuilder, box: *Box) Allocator.Error!void {
+    const b = t.b;
     t.endLoose();
     var list: std.ArrayList(*Box) = .empty;
     try list.appendSlice(b.arena, t.captions.items);
@@ -568,6 +625,9 @@ fn table(b: *Builder, box: *Box, node: *Node, style: *const Style) Allocator.Err
         .columns = t.columns,
         .widths = t.widths.items,
     };
+    if (t.style.border_collapse) try tables.collapse(b.arena, box, result);
+    for (t.groups.items) |g| try dropBorders(b.arena, g.box);
+    for (t.rows.items) |r| try dropBorders(b.arena, r.box);
     box.table = result;
     box.children = list.items;
     for (box.children) |c| adopt(box, c);

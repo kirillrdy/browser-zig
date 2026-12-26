@@ -41,8 +41,12 @@ const Candidate = struct {
     declarations: []const parser.Declaration,
     origin: Origin,
     order: u32,
+    layer: *const u16 = &unlayered,
+    container: ?*const parser.Container = null,
     ancestors: Filter,
 };
+
+const unlayered: u16 = std.math.maxInt(u16);
 
 const Filter = @Vector(4, u64);
 const everything: Filter = @splat(std.math.maxInt(u64));
@@ -106,6 +110,7 @@ pub const RuleSet = struct {
     host: std.ArrayList(Candidate) = .empty,
     slotted: std.ArrayList(Candidate) = .empty,
     order: u32 = 0,
+    layers: std.StringArrayHashMapUnmanaged(*u16) = .empty,
     classes: std.StringHashMapUnmanaged(Invalidation) = .empty,
     ids: std.StringHashMapUnmanaged(Invalidation) = .empty,
     attributes: std.StringHashMapUnmanaged(Invalidation) = .empty,
@@ -150,6 +155,7 @@ applied: std.ArrayList(Applied) = .empty,
 memo: std.AutoHashMapUnmanaged(u64, Memo) = .empty,
 generation: u32 = 1,
 changed: bool = false,
+has_containers: bool = false,
 computed_count: usize = 0,
 initial_style: ?*const Style = null,
 initial_generation: u32 = 0,
@@ -174,6 +180,7 @@ pub fn compile(c: *Cascade, sheets: []const *const parser.Stylesheet) Allocator.
     const rules = try c.rules_arena.create(RuleSet);
     rules.* = .{};
     for (sheets) |s| try c.addSheet(rules, s, .author);
+    rankLayers(rules);
     entry.value_ptr.* = rules;
     return rules;
 }
@@ -194,8 +201,35 @@ pub fn forgetStyles(c: *Cascade) void {
     c.generation += 1;
 }
 
+fn layerRank(c: *Cascade, rules: *RuleSet, name: []const u8) Allocator.Error!*u16 {
+    if (std.mem.findScalarLast(u8, name, '.')) |dot| _ = try c.layerRank(rules, name[0..dot]);
+    const entry = try rules.layers.getOrPut(c.rules_arena, name);
+    if (!entry.found_existing) {
+        entry.value_ptr.* = try c.rules_arena.create(u16);
+        entry.value_ptr.*.* = 0;
+    }
+    return entry.value_ptr.*;
+}
+
+fn rankLayers(rules: *RuleSet) void {
+    var next: u16 = 0;
+    rankInside(rules, "", &next);
+}
+
+fn rankInside(rules: *RuleSet, parent: []const u8, next: *u16) void {
+    for (rules.layers.keys(), rules.layers.values()) |name, rank| {
+        const outer = if (std.mem.findScalarLast(u8, name, '.')) |dot| name[0..dot] else "";
+        if (!std.mem.eql(u8, outer, parent)) continue;
+        rankInside(rules, name, next);
+        rank.* = next.*;
+        next.* = @min(next.* + 1, unlayered - 1);
+    }
+}
+
 fn addSheet(c: *Cascade, rules: *RuleSet, sheet: *const parser.Stylesheet, origin: Origin) Allocator.Error!void {
     const a = c.rules_arena;
+    const layers = try a.alloc(*const u16, sheet.layers.len);
+    for (sheet.layers, layers) |name, *rank| rank.* = try c.layerRank(rules, name);
     const active = try a.alloc(bool, sheet.media.len);
     for (sheet.media, active) |m, *on| {
         on.* = (if (m.parent) |p| active[p] else true) and media.matches(m.query, c.viewport);
@@ -209,7 +243,14 @@ fn addSheet(c: *Cascade, rules: *RuleSet, sheet: *const parser.Stylesheet, origi
                 else => {},
             }
             try recordFeatures(a, rules, s);
-            const candidate: Candidate = .{ .selector = s, .declarations = rule.declarations, .origin = origin, .order = rules.order, .ancestors = ancestorsOf(s) };
+            if (readsAttribute(rule.declarations)) for (rule.declarations) |d| {
+                if (d.property != .content) continue;
+                const at = (std.mem.find(u8, d.value, "attr(") orelse continue) + "attr(".len;
+                const name = parser.trim(d.value[at..parser.scanTo(d.value, at, ")")]);
+                (try rules.attributes.getOrPutValue(a, name, .{})).value_ptr.merge(.{ .self = true });
+            };
+            const candidate: Candidate = .{ .selector = s, .declarations = rule.declarations, .origin = origin, .order = rules.order, .layer = if (rule.layer) |l| layers[l] else &unlayered, .container = rule.container, .ancestors = ancestorsOf(s) };
+            if (rule.container != null) c.has_containers = true;
             if (s.pseudo_element == .slotted) {
                 try rules.slotted.append(a, candidate);
                 continue;
@@ -633,7 +674,10 @@ fn compute(c: *Cascade, node: *Node, pseudo: selector.PseudoElement, parent: *co
     if (pseudo != .none and matched.len == 0) return null;
     const hints = if (pseudo == .none) try css.presentationalHints(c.arena, node) else &.{};
     const own = if (pseudo == .none) node.attr("style") else null;
-    const sharable = hints.len == 0 and own == null and !is_root;
+    const reads_attributes = pseudo != .none and for (matched) |m| {
+        if (readsAttribute(m.candidate.declarations)) break true;
+    } else false;
+    const sharable = hints.len == 0 and own == null and !is_root and !reads_attributes;
     var hash: u64 = 0;
     if (sharable) {
         hash = @intFromPtr(parent) +% @backingInt(pseudo);
@@ -644,15 +688,15 @@ fn compute(c: *Cascade, node: *Node, pseudo: selector.PseudoElement, parent: *co
         if (c.memo.get(hash)) |memo| if (memo.parent == parent and memo.pseudo == pseudo and sameMatches(memo.matched, matched)) return memo.style;
     }
     c.applied.clearRetainingCapacity();
-    for (matched) |m| try c.addDeclarations(m.candidate.declarations, m.candidate.origin, m.inner, m.candidate.selector.specificity, m.candidate.order);
-    if (hints.len > 0) try c.addDeclarations(hints, .hint, false, .{}, 0);
-    if (own) |text| try c.addDeclarations(try parser.parseDeclarations(c.arena, text), .inline_style, false, .{}, 0);
+    for (matched) |m| try c.addDeclarations(m.candidate.declarations, m.candidate.origin, m.inner, m.candidate.layer.*, m.candidate.selector.specificity, m.candidate.order);
+    if (hints.len > 0) try c.addDeclarations(hints, .hint, false, unlayered, .{}, 0);
+    if (own) |text| try c.addDeclarations(try parser.parseDeclarations(c.arena, text), .inline_style, false, unlayered, .{}, 0);
     std.sort.block(Applied, c.applied.items, {}, struct {
         fn lessThan(_: void, a: Applied, b: Applied) bool {
             return a.key < b.key;
         }
     }.lessThan);
-    const style = try c.apply(parent, is_root);
+    const style = try c.apply(node, parent, is_root);
     if (pseudo == .none) {
         finish(node, style, is_root);
         if (c.previousStyle(node)) |old| shareValues(style, old.style);
@@ -701,24 +745,61 @@ fn collectScope(c: *Cascade, scope: Scope, node: *Node) Allocator.Error!void {
 fn consider(c: *Cascade, candidate: *const Candidate, node: *const Node, context: selector.Context, inner: bool) Allocator.Error!void {
     if (@reduce(.Or, candidate.ancestors & ~c.filter) != 0) return;
     if (!selector.matchesIn(candidate.selector, node, context)) return;
+    if (candidate.container) |q| if (!c.containerMatches(q, if (candidate.selector.pseudo_element == .none) node.flatParent() else node)) return;
     try c.matched.getPtr(candidate.selector.pseudo_element).append(c.arena, .{ .candidate = candidate, .inner = inner });
 }
 
-fn addDeclarations(c: *Cascade, declarations: []const parser.Declaration, origin: Origin, inner: bool, specificity: selector.Specificity, order: u32) Allocator.Error!void {
+fn containerMatches(c: *const Cascade, query: *const parser.Container, start: ?*const Node) bool {
+    if (query.parent) |outer| if (!c.containerMatches(outer, start)) return false;
+    var it = start;
+    while (it) |n| : (it = n.flatParent()) {
+        const computed: *const Computed = @ptrCast(@alignCast(n.computed orelse continue));
+        if (!computed.style.is_container) continue;
+        if (query.name.len > 0 and !selector.hasWord(computed.style.container_name, query.name)) continue;
+        return n.container_width >= 0 and media.matches(query.query, .{ .width = n.container_width, .height = c.viewport.height });
+    }
+    return false;
+}
+
+fn addDeclarations(c: *Cascade, declarations: []const parser.Declaration, origin: Origin, inner: bool, layer: u16, specificity: selector.Specificity, order: u32) Allocator.Error!void {
     for (declarations) |*d| {
         const level: u128 = if (d.important) @as(u8, 7) - @backingInt(origin) else @backingInt(origin);
         const important_inline: u128 = if (d.important and origin == .inline_style) 1 else 0;
         const spec: u32 = @bitCast(specificity);
         const adjusted = if (important_inline == 1) @as(u128, 7) - @backingInt(Origin.author) else level;
         const outer: u128 = if (inner == d.important) 1 else 0;
+        const layered: u128 = if (d.important) unlayered - layer else layer;
         try c.applied.append(c.arena, .{
             .declaration = d,
-            .key = adjusted << 66 | important_inline << 65 | outer << 64 | @as(u128, spec) << 32 | order,
+            .key = adjusted << 82 | important_inline << 81 | outer << 80 | layered << 64 | @as(u128, spec) << 32 | order,
         });
     }
 }
 
-fn apply(c: *Cascade, parent: *const Style, is_root: bool) Allocator.Error!*Style {
+fn readsAttribute(declarations: []const parser.Declaration) bool {
+    for (declarations) |d| if (d.property == .content and std.mem.find(u8, d.value, "attr(") != null) return true;
+    return false;
+}
+
+fn attributeText(arena: Allocator, value: []const u8, node: *const Node) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, value, pos, "attr(")) |at| {
+        const end = parser.scanTo(value, at + "attr(".len, ")");
+        try out.appendSlice(arena, value[pos..at]);
+        try out.append(arena, '"');
+        for (node.attr(parser.trim(value[at + "attr(".len .. end])) orelse "") |x| {
+            if (x == '"' or x == '\\') try out.append(arena, '\\');
+            if (x == '\n') try out.appendSlice(arena, "\\a ") else try out.append(arena, x);
+        }
+        try out.append(arena, '"');
+        pos = @min(end + 1, value.len);
+    }
+    try out.appendSlice(arena, value[pos..]);
+    return out.items;
+}
+
+fn apply(c: *Cascade, node: *const Node, parent: *const Style, is_root: bool) Allocator.Error!*Style {
     const style = try c.arena.create(Style);
     style.* = .inherit(parent);
     var own: ?*CustomProperties = null;
@@ -752,10 +833,11 @@ fn apply(c: *Cascade, parent: *const Style, is_root: bool) Allocator.Error!*Styl
             const is_font = d.property == .font_size or d.property == .font;
             if (font_pass and !is_font) continue;
             ctx.font_pass = font_pass;
-            const value = if (std.mem.find(u8, d.value, "var(") != null)
+            var value = if (std.mem.find(u8, d.value, "var(") != null)
                 (try css.substitute(c.arena, d.value, style.custom, 0)) orelse "unset"
             else
                 d.value;
+            if (d.property == .content and std.mem.find(u8, value, "attr(") != null) value = try attributeText(c.arena, value, node);
             try ctx.apply(d.property, parser.trim(value));
         }
         ctx.units.em = style.font_size;

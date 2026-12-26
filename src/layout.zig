@@ -19,7 +19,6 @@ const Distribution = sizes.Distribution;
 const usedMargins = sizes.usedMargins;
 const contentWidth = sizes.contentWidth;
 const contentHeight = sizes.contentHeight;
-const constrainWidth = sizes.constrainWidth;
 const constrainHeight = sizes.constrainHeight;
 const replacedSize = sizes.replacedSize;
 const isPercent = sizes.isPercent;
@@ -41,6 +40,7 @@ pub const Box = struct {
     fragments: []Fragment = &.{},
     marker: ?Marker = null,
     table: ?*table.Table = null,
+    own_style: ?*const Style = null,
     background_image: ?*const Image = null,
     clip: bool = false,
     placed: bool = false,
@@ -316,6 +316,10 @@ pub const Floats = struct {
     }
 };
 
+pub fn edgesOf(box: *const Box) Edges {
+    return .init(box.style, if (box.parent) |p| p.width else box.width);
+}
+
 pub const Extent = enum { min_content, max_content };
 
 pub const Layout = struct {
@@ -388,7 +392,7 @@ pub const Layout = struct {
         else if (box.table != null)
             try l.fitWidth(box, container_width)
         else
-            constrainWidth(s, contentWidth(s, s.width, container_width, edges) orelse
+            try l.withinLimits(box, try l.specifiedWidth(box, s.width, container_width, container_width, edges) orelse
                 container_width - margins[3] - margins[1] - edges.horizontal(), container_width, edges);
 
         const left_auto = s.margin[3] == .auto;
@@ -628,10 +632,10 @@ pub const Layout = struct {
         const room = width - (left orelse if (right == null) static[0] else 0) - (right orelse 0);
         const content = if (box.replaced) |r|
             replacedSize(s, r.natural, width, height)[0]
-        else if (contentWidth(s, s.width, width, edges)) |w|
-            constrainWidth(s, w, width, edges)
+        else if (try l.specifiedWidth(box, s.width, width, room, edges)) |w|
+            try l.withinLimits(box, w, width, edges)
         else if (left != null and right != null and box.table == null)
-            constrainWidth(s, room - margins[1] - margins[3] - edges.horizontal(), width, edges)
+            try l.withinLimits(box, room - margins[1] - margins[3] - edges.horizontal(), width, edges)
         else
             try l.fitIn(box, width, room);
         var definite: ?f32 = null;
@@ -650,12 +654,44 @@ pub const Layout = struct {
         const auto_bottom = s.margin[2] == .auto and top != null and bottom != null;
         const add_y = if (auto_top and free_y > 0) (if (auto_bottom) snap(free_y / 2) else free_y) else 0;
 
-        const x = if (left) |v| v + margins[3] + add_x else if (right) |v| width - v - margins[1] - box.width else static[0] + margins[3];
-        const y = if (top) |v| v + margins[0] + add_y else if (bottom) |v| height - v - margins[2] - box.height else static[1] + margins[0];
+        const aligned = staticAlignment(box, margins);
+        const x = if (left) |v| v + margins[3] + add_x else if (right) |v| width - v - margins[1] - box.width else static[0] + aligned[0] + margins[3];
+        const y = if (top) |v| v + margins[0] + add_y else if (bottom) |v| height - v - margins[2] - box.height else static[1] + aligned[1] + margins[0];
         box.x = snap(x) + area[0] - off[0];
         box.y = snap(y) + area[1] - off[1];
         box.flow = null;
         box.static = origin;
+    }
+
+    fn staticAlignment(box: *const Box, margins: [4]f32) [2]f32 {
+        const parent = box.parent orelse return .{ 0, 0 };
+        const p = parent.style;
+        if (!isFlexible(p) or box.area.x != null or box.area.y != null) return .{ 0, 0 };
+        const edges: Edges = .init(p, parent.width);
+        const free: [2]f32 = .{
+            parent.width - edges.horizontal() - box.width - margins[1] - margins[3],
+            parent.height - edges.top - edges.bottom - box.height - margins[0] - margins[2],
+        };
+        const across = itemAlignment(p, box.style);
+        if (p.display == .grid or p.display == .inline_grid) {
+            const along = if (box.style.justify_self == .auto) p.justify_items else box.style.justify_self;
+            return .{ alignedStart(along, free[0]), alignedStart(across, free[1]) };
+        }
+        const row = p.flex_direction.isRow();
+        const reversed = p.flex_direction == .row_reverse or p.flex_direction == .column_reverse;
+        const main_free = free[if (row) 0 else 1];
+        const along = alignedStart(p.justify_content, main_free);
+        const main = if (reversed) main_free - along else along;
+        const cross = alignedStart(across, free[if (row) 1 else 0]);
+        return if (row) .{ main, cross } else .{ cross, main };
+    }
+
+    fn alignedStart(how: css.Align, free: f32) f32 {
+        return switch (how) {
+            .center, .space_around, .space_evenly => snap(free / 2),
+            .end => free,
+            else => 0,
+        };
     }
 
     pub fn contribution(l: *Layout, box: *Box, extent: Extent) Allocator.Error!f32 {
@@ -672,14 +708,43 @@ pub const Layout = struct {
             return outside + (if (isPercent(s.min_width)) 0 else contentWidth(s, s.min_width, 0, edges) orelse 0);
         };
         var content = if (isPercent(s.width)) null else contentWidth(s, s.width, 0, edges);
-        if (content == null) content = try l.intrinsicWidth(box, extent);
+        if (content == null) content = try l.intrinsicWidth(box, extentOfWidth(s.width) orelse extent);
         if (!isPercent(s.max_width)) if (contentWidth(s, s.max_width, 0, edges)) |max| {
             content = @min(content.?, max);
         };
         if (!isPercent(s.min_width)) if (contentWidth(s, s.min_width, 0, edges)) |min| {
             content = @max(content.?, min);
         };
+        if (extentOfWidth(s.max_width)) |e| content = @min(content.?, try l.intrinsicWidth(box, e));
+        if (extentOfWidth(s.min_width)) |e| content = @max(content.?, try l.intrinsicWidth(box, e));
         return content.? + outside;
+    }
+
+    fn extentOfWidth(value: css.Length) ?Extent {
+        if (value != .intrinsic) return null;
+        return switch (value.intrinsic) {
+            .min_content => .min_content,
+            .max_content => .max_content,
+            .fit_content => null,
+        };
+    }
+
+    fn specifiedWidth(l: *Layout, box: *Box, value: css.Length, container_width: f32, room: f32, edges: Edges) Allocator.Error!?f32 {
+        if (value != .intrinsic) return contentWidth(box.style, value, container_width, edges);
+        if (box.replaced) |r| return replacedSize(box.style, r.natural, container_width, l.base)[0];
+        if (extentOfWidth(value)) |e| return try l.intrinsicWidth(box, e);
+        const margins = usedMargins(box.style, container_width);
+        const space = @max(0, room - margins[1] - margins[3] - edges.horizontal());
+        const max = try l.intrinsicWidth(box, .max_content);
+        return if (max <= space) max else @min(max, @max(space, try l.intrinsicWidth(box, .min_content)));
+    }
+
+    pub fn withinLimits(l: *Layout, box: *Box, width: f32, container_width: f32, edges: Edges) Allocator.Error!f32 {
+        const s = box.style;
+        var w = width;
+        if (try l.specifiedWidth(box, s.max_width, container_width, container_width, edges)) |max| w = @min(w, max);
+        if (try l.specifiedWidth(box, s.min_width, container_width, container_width, edges)) |min| w = @max(w, min);
+        return @max(0, w);
     }
 
     pub fn intrinsicWidth(l: *Layout, box: *Box, extent: Extent) Allocator.Error!f32 {
@@ -692,6 +757,7 @@ pub const Layout = struct {
 
     fn measure(l: *Layout, box: *Box, extent: Extent) Allocator.Error!f32 {
         const s = box.style;
+        if (s.is_container) return 0;
         if (box.table != null) return table.intrinsicWidth(l, box, extent);
         if (box.node) |n| if (!box.is_pseudo) switch (n.tag() orelse .unknown) {
             .select => return l.selectWidth(n, s),
@@ -759,13 +825,13 @@ pub const Layout = struct {
         if (box.replaced) |r| return replacedSize(s, r.natural, container_width, l.base)[0];
         const edges = l.edgesOf(s, container_width);
         const margins = usedMargins(s, container_width);
-        const content = contentWidth(s, s.width, container_width, edges) orelse blk: {
+        const content = try l.specifiedWidth(box, s.width, container_width, room, edges) orelse blk: {
             if (s.aspect_ratio) |ratio| if (contentHeight(s, s.height, edges)) |h| break :blk snap(h * ratio);
             const space = @max(0, room - margins[1] - margins[3] - edges.horizontal());
             const max = try l.intrinsicWidth(box, .max_content);
             break :blk if (max <= space) max else @min(max, @max(space, try l.intrinsicWidth(box, .min_content)));
         };
-        const fitted = constrainWidth(s, content, container_width, edges);
+        const fitted = try l.withinLimits(box, content, container_width, edges);
         return if (box.table != null) @max(fitted, try l.intrinsicWidth(box, .min_content)) else fitted;
     }
 
@@ -823,13 +889,13 @@ pub const Layout = struct {
                 .cross_extra = if (row) vertical else horizontal,
             };
             if (row) {
-                item.max = contentWidth(c, c.max_width, width, edges) orelse unbounded;
-                const specified = contentWidth(c, c.width, width, edges);
-                item.base = contentWidth(c, c.flex_basis, width, edges) orelse specified orelse if (child.replaced) |r|
+                item.max = try l.specifiedWidth(child, c.max_width, width, width, edges) orelse unbounded;
+                const specified = try l.specifiedWidth(child, c.width, width, width, edges);
+                item.base = try l.specifiedWidth(child, c.flex_basis, width, width, edges) orelse specified orelse if (child.replaced) |r|
                     replacedSize(c, r.natural, width, edges.base)[0]
                 else
                     try l.intrinsicWidth(child, .max_content);
-                item.min = contentWidth(c, c.min_width, width, edges) orelse if (child.clip) 0 else blk: {
+                item.min = try l.specifiedWidth(child, c.min_width, width, width, edges) orelse if (child.clip) 0 else blk: {
                     var min = if (child.replaced) |r| replacedSize(c, r.natural, width, edges.base)[0] else try l.intrinsicWidth(child, .min_content);
                     if (specified) |w| min = @min(min, w);
                     break :blk @min(min, item.max);
@@ -964,7 +1030,7 @@ pub const Layout = struct {
 
     fn itemWidth(l: *Layout, container: *const Style, item: *const Item, width: f32) Allocator.Error!f32 {
         if (!stretches(container, item, false)) return l.fitWidth(item.box, width);
-        return constrainWidth(item.box.style, width - item.cross_extra, width, item.edges);
+        return l.withinLimits(item.box, width - item.cross_extra, width, item.edges);
     }
 
     pub fn alignItem(container: *const Style, item: *const Item, row: bool, line: f32) f32 {
@@ -1044,8 +1110,8 @@ pub const Layout = struct {
         const descent = @round(font.descent * scale);
         const line_height = snap(switch (s.line_height) {
             .normal => ascent + descent + @round(font.line_gap * scale),
-            .number => |n| n * s.font_size,
-            .px => |v| v,
+            .number => |n| n * @round(s.font_size * 64) / 64,
+            .px => |v| @round(v * 64) / 64,
         });
         const above = ascent + @floor((line_height - ascent - descent) / 2);
         return .{ .ascent = ascent, .descent = descent, .above = above, .below = line_height - above, .text = text };

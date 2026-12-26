@@ -43,10 +43,12 @@ pixels wide, and diff it with one from Chromium:
 - Tabs, a disk cache, the system clipboard, keyboard layouts other than US
 - A JavaScript JIT, most of `Intl`, WebAssembly SIMD and threads
 - WebGL, workers, web sockets, multi-column layout
-- WebP, GIF and AVIF images, and video or audio other than 8-bit VP9 and Opus in WebM or MP4
+- WebP, GIF and AVIF images, fullscreen video, and video or audio other than 8-bit VP9, progressive 8-bit H.264, Opus
+  and AAC-LC in WebM or MP4
 - Complex scripts, right-to-left text and `CFF` fonts
 
 ## Credits
 
 `font/AutoHinter.zig` is a port of FreeType's auto-hinter, and `Rasterizer.zig`, `EdgeClipper.zig` and
-`Stroker.zig` are ports of code in Skia. Their licenses are noted in those files.
+`Stroker.zig` are ports of code in Skia. The tables in `media/h264` come from OpenH264, and those in `media/aac` from
+VisualOn's AAC encoder. Their licenses are noted in those files.

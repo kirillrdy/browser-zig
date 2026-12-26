@@ -15,7 +15,134 @@ pub const Table = struct {
     cells: []const Cell = &.{},
     columns: usize = 0,
     widths: []const css.Length = &.{},
+    edges: ?Edges = null,
 };
+
+pub const Edges = struct {
+    horizontal: []css.Border,
+    vertical: []css.Border,
+    lines: [2][]f32,
+};
+
+fn beats(a: css.Border, b: css.Border) bool {
+    if (b.style == .none) return a.style != .none;
+    if (a.style == .none) return false;
+    if (a.used() != b.used()) return a.used() > b.used();
+    const rank: std.EnumArray(css.BorderStyle, u8) = .init(.{ .none = 0, .outset = 1, .dotted = 2, .dashed = 3, .solid = 4, .double = 5 });
+    return rank.get(a.style) > rank.get(b.style);
+}
+
+fn strongest(borders: []const css.Border, colors: []const css.Color) css.Border {
+    var best: css.Border = .{};
+    for (borders, colors) |b, c| if (beats(b, best)) {
+        best = b;
+        best.color = b.color orelse c;
+    };
+    return best;
+}
+
+pub fn collapse(arena: Allocator, box: *Box, t: *Table) Allocator.Error!void {
+    const rows = t.rows.len;
+    const columns = t.columns;
+    const horizontal = try arena.alloc(css.Border, (rows + 1) * columns);
+    const vertical = try arena.alloc(css.Border, rows * (columns + 1));
+    const owners = try arena.alloc(?usize, rows * columns);
+    @memset(owners, null);
+    for (t.cells, 0..) |c, i| for (c.row..@min(rows, c.row + c.rows)) |y| for (c.column..c.column + c.columns) |x| {
+        owners[y * columns + x] = i;
+    };
+    const Candidates = struct {
+        borders: [8]css.Border = undefined,
+        colors: [8]css.Color = undefined,
+        len: usize = 0,
+
+        fn add(list: *@This(), b: *const Box, side: css.Side) void {
+            const s = (b.own_style orelse b.style);
+            list.borders[list.len] = s.border[@backingInt(side)];
+            list.colors[list.len] = s.color;
+            list.len += 1;
+        }
+    };
+    for (0..rows + 1) |y| for (0..columns) |x| {
+        const above = if (y > 0) owners[(y - 1) * columns + x] else null;
+        const below = if (y < rows) owners[y * columns + x] else null;
+        const out = &horizontal[y * columns + x];
+        out.* = .{};
+        if (above != null and above == below) continue;
+        var list: Candidates = .{};
+        if (above) |i| list.add(t.cells[i].box, .bottom);
+        if (below) |i| list.add(t.cells[i].box, .top);
+        if (y > 0) list.add(t.rows[y - 1].box, .bottom);
+        if (y < rows) list.add(t.rows[y].box, .top);
+        const group_above = if (y > 0) t.rows[y - 1].group else null;
+        const group_below = if (y < rows) t.rows[y].group else null;
+        if (group_above != group_below) {
+            if (group_above) |g| list.add(g, .bottom);
+            if (group_below) |g| list.add(g, .top);
+        }
+        if (y == 0) list.add(box, .top);
+        if (y == rows) list.add(box, .bottom);
+        out.* = strongest(list.borders[0..list.len], list.colors[0..list.len]);
+    };
+    for (0..rows) |y| for (0..columns + 1) |x| {
+        const before = if (x > 0) owners[y * columns + x - 1] else null;
+        const after = if (x < columns) owners[y * columns + x] else null;
+        const out = &vertical[y * (columns + 1) + x];
+        out.* = .{};
+        if (before != null and before == after) continue;
+        var list: Candidates = .{};
+        if (before) |i| list.add(t.cells[i].box, .right);
+        if (after) |i| list.add(t.cells[i].box, .left);
+        if (x == 0 or x == columns) {
+            const side: css.Side = if (x == 0) .left else .right;
+            list.add(t.rows[y].box, side);
+            if (t.rows[y].group) |g| list.add(g, side);
+            list.add(box, side);
+        }
+        out.* = strongest(list.borders[0..list.len], list.colors[0..list.len]);
+    };
+    for (t.cells) |c| {
+        var widths: [4]f32 = @splat(0);
+        const end = @min(rows, c.row + c.rows);
+        for (c.column..c.column + c.columns) |x| {
+            widths[0] = @max(widths[0], horizontal[c.row * columns + x].used());
+            widths[2] = @max(widths[2], horizontal[end * columns + x].used());
+        }
+        for (c.row..end) |y| {
+            widths[3] = @max(widths[3], vertical[y * (columns + 1) + c.column].used());
+            widths[1] = @max(widths[1], vertical[y * (columns + 1) + c.column + c.columns].used());
+        }
+        try halve(arena, c.box, widths);
+    }
+    var widths: [4]f32 = @splat(0);
+    for (0..columns) |x| {
+        widths[0] = @max(widths[0], horizontal[x].used());
+        widths[2] = @max(widths[2], horizontal[rows * columns + x].used());
+    }
+    for (0..rows) |y| {
+        widths[3] = @max(widths[3], vertical[y * (columns + 1)].used());
+        widths[1] = @max(widths[1], vertical[y * (columns + 1) + columns].used());
+    }
+    try halve(arena, box, widths);
+    const plain = @constCast(box.style);
+    plain.padding = @splat(.zero);
+    t.edges = .{ .horizontal = horizontal, .vertical = vertical, .lines = .{ try arena.alloc(f32, columns + 1), try arena.alloc(f32, rows + 1) } };
+}
+
+fn halve(arena: Allocator, box: *Box, widths: [4]f32) Allocator.Error!void {
+    const own = box.own_style orelse box.style;
+    var border = own.border;
+    for (&border, widths) |*b, w| b.* = .{ .width = w / 2, .style = if (w > 0) .solid else .none, .color = b.color, .collapsed = true };
+    if (box.own_style != null and std.meta.eql(box.style.border, border)) return;
+    const style = try arena.create(css.Style);
+    style.* = own.*;
+    style.border = border;
+    box.own_style = own;
+    box.style = style;
+    box.contents = null;
+    box.measured = @splat(null);
+    box.intrinsic = @splat(null);
+}
 
 pub const Group = struct { box: *Box, first: usize, end: usize };
 
@@ -27,11 +154,7 @@ const Needs = struct { min: []f32, max: []f32, percent: []f32, fixed: []bool };
 
 fn spacingOf(box: *const Box) [2]f32 {
     const s = box.style;
-    if (!s.border_collapse) return s.border_spacing;
-    const cells = box.table.?.cells;
-    if (cells.len == 0) return .{ 0, 0 };
-    const b = cells[cells.len - 1].box.borders();
-    return .{ -@min(b[1], b[3]), -@min(b[0], b[2]) };
+    return if (s.border_collapse) .{ 0, 0 } else s.border_spacing;
 }
 
 fn outerSpacing(box: *const Box) [2]f32 {
@@ -92,9 +215,9 @@ fn needsOf(l: *Layout, box: *Box) Allocator.Error!Needs {
 fn cellNeed(l: *Layout, box: *Box, extent: Extent) Allocator.Error!f32 {
     const s = box.style;
     const edges: sizes.Edges = .init(s, 0);
-    const content = @ceil(try l.intrinsicWidth(box, .min_content) + edges.horizontal());
+    const content = try l.intrinsicWidth(box, .min_content) + edges.horizontal();
     if (sizes.contentWidth(s, s.width, 0, edges)) |w| if (!sizes.isPercent(s.width)) return @max(content, w + edges.horizontal());
-    return if (extent == .min_content) content else @max(content, @ceil(try l.contribution(box, .max_content)));
+    return if (extent == .min_content) content else @max(content, try l.contribution(box, .max_content));
 }
 
 fn sum(values: []const f32) f32 {
@@ -105,6 +228,7 @@ fn sum(values: []const f32) f32 {
 
 pub fn intrinsicWidth(l: *Layout, box: *Box, extent: Extent) Allocator.Error!f32 {
     const t = box.table.?;
+    if (isFixed(box) and extent == .min_content) return 0;
     var captions: f32 = 0;
     for (t.captions) |c| captions = @max(captions, try l.contribution(c, .min_content));
     if (t.columns == 0) return captions;
@@ -113,10 +237,46 @@ pub fn intrinsicWidth(l: *Layout, box: *Box, extent: Extent) Allocator.Error!f32
     if (extent == .max_content) for (n.max, n.percent) |max, percent| if (percent > 0 and percent <= 100) {
         width = @max(width, max * 100 / percent);
     };
-    return @max(captions, @ceil(width + gaps(spacingOf(box)[0], outerSpacing(box)[0], t.columns)));
+    return @max(captions, sizes.snapUp(width + gaps(spacingOf(box)[0], outerSpacing(box)[0], t.columns)));
+}
+
+fn isFixed(box: *const Box) bool {
+    return box.style.table_fixed and box.style.width == .value;
+}
+
+fn fixedWidths(l: *Layout, box: *Box, width: f32) Allocator.Error![]f32 {
+    const t = box.table.?;
+    const room = width - gaps(spacingOf(box)[0], outerSpacing(box)[0], t.columns);
+    const out = try l.scratch.alloc(f32, t.columns);
+    @memset(out, -1);
+    for (t.widths, 0..) |w, i| if (i < t.columns and w == .value) {
+        out[i] = snap(w.resolve(room));
+    };
+    for (t.cells) |c| {
+        if (c.row != 0 or c.box.style.width != .value) continue;
+        const s = c.box.style;
+        const edges: sizes.Edges = .init(s, 0);
+        const w = if (sizes.isPercent(s.width)) snap(s.width.resolve(room)) else (sizes.contentWidth(s, s.width, 0, edges) orelse 0) + edges.horizontal();
+        for (out[c.column..][0..c.columns]) |*v| if (v.* < 0) {
+            v.* = w / @as(f32, @floatFromInt(c.columns));
+        };
+    }
+    var used: f32 = 0;
+    var autos: f32 = 0;
+    for (out) |v| if (v < 0) {
+        autos += 1;
+    } else {
+        used += v;
+    };
+    const free = @max(0, room - used);
+    for (out) |*v| {
+        if (v.* < 0) v.* = snap(free / autos) else if (autos == 0 and used > 0) v.* += snap(free * v.* / used);
+    }
+    return out;
 }
 
 fn columnWidths(l: *Layout, box: *Box, width: f32) Allocator.Error![]f32 {
+    if (isFixed(box)) return fixedWidths(l, box, width);
     const t = box.table.?;
     const n = try needsOf(l, box);
     const room = width - gaps(spacingOf(box)[0], outerSpacing(box)[0], t.columns);
@@ -153,13 +313,9 @@ fn columnWidths(l: *Layout, box: *Box, width: f32) Allocator.Error![]f32 {
             break;
         }
     }
-    var at: f32 = 0;
-    var before: f32 = 0;
-    for (out) |*w| {
-        at += w.*;
-        w.* = @round(at) - before;
-        before += w.*;
-    }
+    const total = snap(sum(out) + 1.0 / 128.0);
+    for (out) |*w| w.* = snap(w.* + 1.0 / 1024.0);
+    if (out.len > 0) out[out.len - 1] += total - sum(out);
     return out;
 }
 
@@ -237,6 +393,10 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
             .bottom => @max(0, free),
             else => 0,
         });
+    }
+    if (t.edges) |e| {
+        for (e.lines[0], 0..) |*v, i| v.* = x + sum(widths[0..i]);
+        @memcpy(e.lines[1], row_tops);
     }
     return row_tops[t.rows.len] - spacing[1] + outer[1];
 }

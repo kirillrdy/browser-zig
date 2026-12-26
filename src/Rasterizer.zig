@@ -20,6 +20,13 @@ pub const Mask = struct {
     coverage: []const u8 = "",
     paired: []const bool = &.{},
 
+    pub fn at(m: Mask, x: i32, y: i32) u8 {
+        const column = x - m.left;
+        const row = y - m.top;
+        if (column < 0 or row < 0 or column >= m.width or row >= m.height) return 0;
+        return m.coverage[@as(usize, @intCast(row)) * m.width + @as(usize, @intCast(column))];
+    }
+
     pub fn deinit(m: Mask, gpa: Allocator) void {
         gpa.free(m.coverage);
         gpa.free(m.paired);

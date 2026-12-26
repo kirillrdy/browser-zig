@@ -1,8 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
 const Canvas = @import("../Canvas.zig");
-const Frame = @import("vp9/Decoder.zig").Frame;
-const Plane = @import("vp9/predict.zig").Plane;
+const Frame = @import("Frame.zig");
+const Plane = Frame.Plane;
 
 const lanes = 16;
 const Ints = @Vector(lanes, i32);

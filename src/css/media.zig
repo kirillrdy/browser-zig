@@ -84,7 +84,7 @@ fn operand(text: []const u8, pos: *usize, viewport: Viewport) ?f32 {
     const end = std.mem.findAnyPos(u8, text, pos.*, "<>=") orelse text.len;
     const part = parser.trim(text[pos.*..end]);
     pos.* = end;
-    if (std.ascii.eqlIgnoreCase(part, "width")) return viewport.width;
+    if (std.ascii.eqlIgnoreCase(part, "width") or std.ascii.eqlIgnoreCase(part, "inline-size")) return viewport.width;
     if (std.ascii.eqlIgnoreCase(part, "height")) return viewport.height;
     return length(part, viewport);
 }

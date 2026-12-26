@@ -139,12 +139,7 @@ fn intraSized(comptime n: usize, mode: Mode, e: *const Edges, out: [*]u8, stride
     }
 }
 
-pub const Plane = struct {
-    data: [*]u8,
-    stride: usize,
-    width: u32,
-    height: u32,
-};
+pub const Plane = @import("../Frame.zig").Plane;
 
 pub const Source = struct {
     pixels: [*]const u8,

@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Canvas = @import("Canvas.zig");
 const Image = @import("Image.zig");
+const Hairline = @import("Hairline.zig");
 const Library = @import("font/Library.zig");
 const Path = @import("Path.zig");
 const css = @import("css/style.zig");
@@ -9,6 +10,7 @@ const layout = @import("layout.zig");
 const Box = layout.Box;
 const Page = @import("Page.zig");
 const canvas_element = @import("web/canvas.zig");
+const controls = @import("media/controls.zig");
 const media = @import("web/media.zig");
 const picture = @import("media/picture.zig");
 const dom = @import("dom.zig");
@@ -201,7 +203,7 @@ pub const Painter = struct {
             const pixels = try gpa.alloc(u32, @as(usize, width) * height);
             defer gpa.free(pixels);
             const has_video = try p.offscreen(pixels, width, height, .{ margin, margin }, b, .{ 0, 0 }, how);
-            const place: Path.Transform = .{ .a = scale, .d = scale, .e = x * scale + p.x, .f = y * scale + p.y };
+            const place: Path.Transform = .{ .a = scale, .d = scale, .e = @round(x * scale + p.x), .f = @round(y * scale + p.y) };
             const back: Path.Transform = .{ .a = 1 / scale, .d = 1 / scale, .e = -margin / scale, .f = -margin / scale };
             const full = place.compose(t).compose(back);
             const inverse = canvas_element.invert(full) orelse return;
@@ -244,9 +246,9 @@ pub const Painter = struct {
     fn decorations(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {
         const s = b.style;
         if (!s.visible) return;
-        for (s.shadows) |shadow| if (!shadow.inset) p.dropShadow(s, shadow, x, y, b.width, b.height);
+        for (s.shadows) |shadow| if (!shadow.inset) try p.dropShadow(s, shadow, x, y, b.width, b.height);
         if (how.backdrop != b) try p.background(b, x, y);
-        for (s.shadows) |shadow| if (shadow.inset) p.insetShadow(s, shadow, x, y, b.width, b.height);
+        for (s.shadows) |shadow| if (shadow.inset) try p.insetShadow(s, shadow, x, y, b.width, b.height);
         try p.borders(s, x, y, b.width, b.height, .{ true, true });
         if (b.marker) |m| try p.marker(b, m, x, y);
         if (b.replaced) |r| try p.replaced(b, r, x, y);
@@ -262,6 +264,15 @@ pub const Painter = struct {
         }
     }
 
+    fn hidesEdge(b: *const Box) bool {
+        const s = b.style;
+        if (!s.anyRadius() or s.background.a == 0) return false;
+        for (s.border) |border| {
+            if (border.used() <= 0 or border.style != .solid or border.collapsed or (border.color orelse s.color).a < 255) return false;
+        }
+        return true;
+    }
+
     fn paddingRect(p: *Painter, b: *const Box, x: f32, y: f32) Canvas.Rect {
         const e = b.borders();
         return p.deviceRect(x + e[3], y + e[0], b.width - e[1] - e[3], b.height - e[0] - e[2]);
@@ -270,15 +281,108 @@ pub const Painter = struct {
     fn inside(p: *Painter, b: *const Box, outer_x: f32, outer_y: f32, how: Situation) Allocator.Error!void {
         const outer_clip = p.canvas.clip;
         defer p.canvas.clip = outer_clip;
+        var corners: Corners = .{};
+        defer corners.finish(p);
         if (b.clip) {
-            p.canvas.clip = outer_clip.intersect(p.paddingRect(b, outer_x, outer_y));
+            const area = p.paddingRect(b, outer_x, outer_y);
+            p.canvas.clip = outer_clip.intersect(area);
             if (p.canvas.clip.isEmpty()) return;
+            if (b.style.anyRadius()) try corners.start(p, area, p.innerRadii(b.style, b.width, b.height, borderWidths(b.style)));
         }
         const s = b.scrollOf();
         const x = outer_x - s[0];
         const y = outer_y - s[1];
         for (b.fragments) |*f| try p.fragment(b, f, x, y);
         for (b.children) |c| if (!c.isLayer()) try p.box(c, x + c.x, y + c.y, how);
+        if (b.table) |t| if (t.edges) |e| p.collapsedBorders(t.columns, e, x, y);
+    }
+
+    fn collapsedBorders(p: *Painter, columns: usize, e: @import("layout/table.zig").Edges, x: f32, y: f32) void {
+        const across, const down = e.lines;
+        for (e.vertical, 0..) |b, i| {
+            const w = b.used() / 2;
+            if (w == 0) continue;
+            const row = i / (columns + 1);
+            const at = x + across[i % (columns + 1)];
+            const r = p.deviceRect(at - w, y + down[row], w * 2, down[row + 1] - down[row]);
+            p.borderLine(r, false, r.right - r.left, b.style, p.color(b.color.?));
+        }
+        for (e.horizontal, 0..) |b, i| {
+            const w = b.used() / 2;
+            if (w == 0) continue;
+            const column = i % columns;
+            const row = i / columns;
+            const rows = down.len - 1;
+            const near = @min(row, rows - 1);
+            const before = e.vertical[near * (columns + 1) + column].used() / 2;
+            const after = e.vertical[near * (columns + 1) + column + 1].used() / 2;
+            const left = x + across[column] - before;
+            const r = p.deviceRect(left, y + down[row] - w, across[column + 1] - across[column] + before + after, w * 2);
+            p.borderLine(r, true, r.bottom - r.top, b.style, p.color(b.color.?));
+        }
+    }
+
+    const Corners = struct {
+        path: ?Path = null,
+        kept: [4]Canvas.Kept = @splat(.{ .area = .empty, .pixels = &.{} }),
+
+        fn start(c: *Corners, p: *Painter, r: Canvas.Rect, radii: [4]Path.Point) Allocator.Error!void {
+            const left: f32 = @floatFromInt(r.left);
+            const top: f32 = @floatFromInt(r.top);
+            const right: f32 = @floatFromInt(r.right);
+            const bottom: f32 = @floatFromInt(r.bottom);
+            c.path = .{ .gpa = p.lib.gpa };
+            try c.path.?.ellipticRect(left, top, right, bottom, radii);
+            const middle_x = r.left + @divTrunc(r.right - r.left + 1, 2);
+            const middle_y = r.top + @divTrunc(r.bottom - r.top + 1, 2);
+            for (&c.kept, radii, 0..) |*kept, radius, i| {
+                if (radius[0] <= 0 or radius[1] <= 0) continue;
+                const w: i32 = @intFromFloat(@min(1e6, @ceil(radius[0])));
+                const h: i32 = @intFromFloat(@min(1e6, @ceil(radius[1])));
+                const is_left = i == 0 or i == 3;
+                const is_top = i < 2;
+                kept.* = try p.canvas.keep(p.lib.gpa, .{
+                    .left = if (is_left) r.left else @max(middle_x, r.right - w),
+                    .right = if (is_left) @min(middle_x, r.left + w) else r.right,
+                    .top = if (is_top) r.top else @max(middle_y, r.bottom - h),
+                    .bottom = if (is_top) @min(middle_y, r.top + h) else r.bottom,
+                });
+            }
+        }
+
+        fn finish(c: *Corners, p: *Painter) void {
+            const gpa = p.lib.gpa;
+            if (c.path) |*path| {
+                defer path.deinit();
+                for (c.kept) |kept| {
+                    defer gpa.free(kept.pixels);
+                    if (kept.pixels.len == 0) continue;
+                    const mask = path.maskIn(.nonzero, kept.area) catch continue;
+                    defer mask.deinit(gpa);
+                    kept.restore(p.canvas, mask, true);
+                }
+            }
+        }
+    };
+
+    fn outerRadii(p: *const Painter, s: *const css.Style, w: f32, h: f32) [4]f32 {
+        var radii: [4]f32 = undefined;
+        for (&radii, s.radius) |*radius, l| radius.* = @max(0, l.resolve(w) * p.scale);
+        var shrink: f32 = 1;
+        for ([4][2]f32{ .{ radii[0] + radii[1], w }, .{ radii[2] + radii[3], w }, .{ radii[0] + radii[3], h }, .{ radii[1] + radii[2], h } }) |side| {
+            if (side[0] > side[1] * p.scale) shrink = @min(shrink, side[1] * p.scale / side[0]);
+        }
+        for (&radii) |*radius| radius.* *= shrink;
+        return radii;
+    }
+
+    fn innerRadii(p: *const Painter, s: *const css.Style, w: f32, h: f32, edges: [4]f32) [4]Path.Point {
+        var radii: [4]Path.Point = undefined;
+        for (&radii, p.outerRadii(s, w, h), 0..) |*to, r, i| to.* = .{
+            @max(0, r - edges[if (i == 0 or i == 3) 3 else 1] * p.scale),
+            @max(0, r - edges[if (i < 2) 0 else 2] * p.scale),
+        };
+        return radii;
     }
 
     fn box(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {
@@ -307,8 +411,21 @@ pub const Painter = struct {
         switch (f.content) {
             .box => unreachable,
             .element => |ends| {
-                try p.fillRounded(s, x + f.x, y + f.top, f.width, f.height, s.background);
-                try p.borders(s, x + f.x, y + f.top, f.width, f.height, ends);
+                if (ends[0] and ends[1] or !s.anyRadius()) {
+                    try p.fillRounded(s, x + f.x, y + f.top, f.width, f.height, s.background);
+                    return p.borders(s, x + f.x, y + f.top, f.width, f.height, ends);
+                }
+                var cut = s.*;
+                if (!ends[0]) {
+                    cut.radius[0] = .zero;
+                    cut.radius[3] = .zero;
+                }
+                if (!ends[1]) {
+                    cut.radius[1] = .zero;
+                    cut.radius[2] = .zero;
+                }
+                try p.fillRounded(&cut, x + f.x, y + f.top, f.width, f.height, s.background);
+                try p.borders(&cut, x + f.x, y + f.top, f.width, f.height, ends);
             },
             .text => |string| {
                 const left = x + f.x;
@@ -316,20 +433,59 @@ pub const Painter = struct {
                 if (b.style.ellipsis and b.clip) {
                     const e = b.borders();
                     const right = b.width - e[1] - b.style.padding[1].resolve(b.width);
-                    if (f.x + f.width > right + 0.5) return p.shortened(s, left, baseline, string, right - f.x);
+                    if (f.x + f.width > right + 0.5) return p.shortened(s, b.style, left, baseline, string, right - f.x);
                 }
                 try p.text(s, left, baseline, string);
-                const thickness = @max(1 / p.scale, s.font_size / 16);
-                if (s.underline) p.rect(left, baseline + s.font_size * 0.1, f.width, thickness, s.color);
-                if (s.line_through) p.rect(left, baseline - s.font_size * 0.28, f.width, thickness, s.color);
+                if (s.underline or s.line_through or s.overline) try p.decorate(s, left, baseline, f.width, string);
             },
         }
     }
 
-    fn shortened(p: *Painter, s: *const css.Style, x: f32, baseline: f32, string: []const u8, room: f32) Allocator.Error!void {
+    fn decorate(p: *Painter, s: *const css.Style, x: f32, baseline: f32, width: f32, string: []const u8) Allocator.Error!void {
+        const ink = s.line_color orelse s.color;
+        const thickness = @max(1 / p.scale, s.line_thickness orelse s.font_size / 10);
+        const height: i32 = @max(1, @as(i32, @intFromFloat(@floor(@min(1e6, thickness * p.scale)))));
+        if (s.line_through or s.overline) {
+            const style = try layout.textStyle(p.lib, s);
+            const ascent = @round(style.face.font().ascent * style.face.scale(style.size));
+            if (s.overline) try p.strokeLine(x, x + width, Canvas.snap((baseline - ascent - @floor(thickness)) * p.scale + p.y), height, ink);
+            if (s.line_through) try p.strokeLine(x, x + width, Canvas.snap((baseline - ascent + @round(ascent * 2 / 3 - thickness / 2)) * p.scale + p.y), height, ink);
+        }
+        if (!s.underline) return;
+        const below = if (s.underline_offset) |o| @round(o) else @max(1, @ceil(thickness / 2));
+        const top = Canvas.snap((baseline + below) * p.scale + p.y);
+        var from = x;
+        if (s.skip_ink) {
+            var arena_state: std.heap.ArenaAllocator = .init(p.lib.gpa);
+            defer arena_state.deinit();
+            const style = try layout.textStyle(p.lib, s);
+            var it: Library.GlyphIterator = .{ .lib = p.lib, .style = style, .text = string };
+            while (try it.next()) |glyph| {
+                const mask = try p.lib.mask(glyph.face, glyph.index, style.size, 0);
+                if (mask.width == 0 or @as(f32, @floatFromInt(mask.top + @as(i32, @intCast(mask.height)))) < below) continue;
+                const path = try p.lib.outline(arena_state.allocator(), glyph.face, glyph.index, style.size) orelse continue;
+                if (path.asRect() != null and mask.width > mask.height) continue;
+                const span = try path.spanBetween(below, below + @floor(thickness)) orelse continue;
+                const start = (@round((x + glyph.x + span[0] - thickness) * p.scale + p.x) - p.x) / p.scale;
+                const end = (@round((x + glyph.x + span[1] + thickness) * p.scale + p.x) - p.x) / p.scale;
+                if (start > from) try p.strokeLine(from, @min(start, x + width), top, height, ink);
+                from = @max(from, end);
+            }
+        }
+        if (from < x + width) try p.strokeLine(from, x + width, top, height, ink);
+    }
+
+    fn strokeLine(p: *Painter, from: f32, to: f32, top: i32, height: i32, c: Color) Allocator.Error!void {
+        var path: Path = .{ .gpa = p.lib.gpa };
+        defer path.deinit();
+        try path.roundedRect(from * p.scale + p.x, @floatFromInt(top), to * p.scale + p.x, @floatFromInt(top + height), @splat(0));
+        try path.fill(p.canvas, .nonzero, p.color(c), true);
+    }
+
+    fn shortened(p: *Painter, s: *const css.Style, holder: *const css.Style, x: f32, baseline: f32, string: []const u8, room: f32) Allocator.Error!void {
         const style = try layout.textStyle(p.lib, s);
         const dots = "\u{2026}";
-        const space = room - try p.lib.textWidth(style, dots);
+        const space = room - try p.lib.textWidth(try layout.textStyle(p.lib, holder), dots);
         var end: usize = 0;
         var width: f32 = 0;
         while (end < string.len) {
@@ -342,20 +498,62 @@ pub const Painter = struct {
         }
         if (room <= 0) return;
         try p.text(s, x, baseline, string[0..end]);
-        try p.text(s, x + width, baseline, dots);
+        if ((s.underline or s.line_through or s.overline) and end > 0) try p.decorate(s, x, baseline, width, string[0..end]);
+        try p.text(holder, x + width, baseline, dots);
     }
 
-    fn dropShadow(p: *Painter, s: *const css.Style, shadow: css.Shadow, x: f32, y: f32, w: f32, h: f32) void {
+    fn dropShadow(p: *Painter, s: *const css.Style, shadow: css.Shadow, x: f32, y: f32, w: f32, h: f32) Allocator.Error!void {
         const ink = p.color(shadow.color orelse s.color);
         if (ink.a == 0) return;
-        const hole = if (s.background.a == 255 or s.background.a == 0 and !s.anyRadius()) p.deviceRect(x, y, w, h) else Canvas.Rect{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
-        const left = x + shadow.x - shadow.spread;
-        const top = y + shadow.y - shadow.spread;
-        const area: [4]f32 = .{ left * p.scale + p.x, top * p.scale + p.y, (left + w + 2 * shadow.spread) * p.scale + p.x, (top + h + 2 * shadow.spread) * p.scale + p.y };
-        p.canvas.fillShadow(area, hole, @max(0.01, shadow.blur * p.scale / 2), ink);
+        const hole = p.deviceRect(x, y, w, h);
+        const left = @as(f32, @floatFromInt(hole.left)) + (shadow.x - shadow.spread) * p.scale;
+        const top = @as(f32, @floatFromInt(hole.top)) + (shadow.y - shadow.spread) * p.scale;
+        const area: [4]f32 = .{
+            left,
+            top,
+            left + @as(f32, @floatFromInt(hole.right - hole.left)) + 2 * shadow.spread * p.scale,
+            top + @as(f32, @floatFromInt(hole.bottom - hole.top)) + 2 * shadow.spread * p.scale,
+        };
+        const deviation = shadow.blur * p.scale / 2;
+        if (!s.anyRadius()) return p.canvas.fillShadow(area, hole, @max(0.01, deviation), ink);
+        if (area[2] <= area[0] or area[3] <= area[1]) return;
+        const reach = deviation * 3 + 1;
+        const touched: Canvas.Rect = .{ .left = Canvas.snap(area[0] - reach), .top = Canvas.snap(area[1] - reach), .right = Canvas.snap(area[2] + reach), .bottom = Canvas.snap(area[3] + reach) };
+        if (touched.intersect(p.canvas.clip).isEmpty()) return;
+        const gpa = p.lib.gpa;
+        const kept = try p.canvas.keep(gpa, hole);
+        defer gpa.free(kept.pixels);
+        var radii = p.outerRadii(s, w, h);
+        var outline: Path = .{ .gpa = gpa };
+        defer outline.deinit();
+        const inset: f32 = if (s.background.a == 255) 1 else 0;
+        var inner: [4]f32 = undefined;
+        for (&inner, radii) |*to, r| to.* = @max(0, r - inset);
+        try outline.roundedRect(
+            @as(f32, @floatFromInt(hole.left)) + inset,
+            @as(f32, @floatFromInt(hole.top)) + inset,
+            @as(f32, @floatFromInt(hole.right)) - inset,
+            @as(f32, @floatFromInt(hole.bottom)) - inset,
+            inner,
+        );
+        const spread = shadow.spread * p.scale;
+        for (&radii) |*r| if (r.* > 0) {
+            const share = if (spread > 0 and r.* < spread) 1 - std.math.pow(f32, 1 - r.* / spread, 3) else 1;
+            r.* = @max(0, r.* + spread * share);
+        };
+        if (deviation == 0) {
+            var shape: Path = .{ .gpa = gpa };
+            defer shape.deinit();
+            try shape.roundedRect(area[0], area[1], area[2], area[3], radii);
+            try shape.fill(p.canvas, .nonzero, ink, true);
+        } else p.canvas.roundShadow(area, @min(@max(radii[0], radii[1], radii[2], radii[3]), @min(area[2] - area[0], area[3] - area[1]) / 2), deviation, ink);
+        if (kept.pixels.len == 0) return;
+        const mask = try outline.maskIn(.nonzero, kept.area);
+        defer mask.deinit(gpa);
+        kept.restore(p.canvas, mask, false);
     }
 
-    fn insetShadow(p: *Painter, s: *const css.Style, shadow: css.Shadow, x: f32, y: f32, w: f32, h: f32) void {
+    fn insetShadow(p: *Painter, s: *const css.Style, shadow: css.Shadow, x: f32, y: f32, w: f32, h: f32) Allocator.Error!void {
         const ink = p.color(shadow.color orelse s.color);
         if (ink.a == 0) return;
         const e = borderWidths(s);
@@ -364,6 +562,29 @@ pub const Painter = struct {
         const area = p.deviceRect(x + e[3], y + e[0], w - e[1] - e[3], h - e[0] - e[2]);
         p.canvas.clip = outer.intersect(area);
         if (p.canvas.clip.isEmpty()) return;
+        var corners: Corners = .{};
+        defer corners.finish(p);
+        if (s.anyRadius()) {
+            const radii = p.innerRadii(s, w, h, e);
+            try corners.start(p, area, radii);
+            if (shadow.blur == 0) {
+                var path: Path = .{ .gpa = p.lib.gpa };
+                defer path.deinit();
+                const left: f32 = @floatFromInt(area.left);
+                const top: f32 = @floatFromInt(area.top);
+                const right: f32 = @floatFromInt(area.right);
+                const bottom: f32 = @floatFromInt(area.bottom);
+                const margin = 2 + (@abs(shadow.x) + @abs(shadow.y) + @abs(shadow.spread)) * p.scale;
+                try path.roundedRect(left - margin, top - margin, right + margin, bottom + margin, @splat(0));
+                const grow = shadow.spread * p.scale;
+                var inner = radii;
+                for (&inner) |*r| r.* = .{ @max(0, r[0] - grow), @max(0, r[1] - grow) };
+                const across = shadow.x * p.scale;
+                const down = shadow.y * p.scale;
+                try path.ellipticRect(left + grow + across, top + grow + down, right - grow + across, bottom - grow + down, inner);
+                return path.fill(p.canvas, .evenodd, ink, true);
+            }
+        }
         const deviation = @max(0.01, shadow.blur * p.scale / 2);
         const far = 1000 + shadow.blur * p.scale * 2;
         const hole: [4]f32 = .{
@@ -379,11 +600,11 @@ pub const Painter = struct {
         p.canvas.fillShadow(.{ hole[2], hole[1], hole[2] + far, hole[3] }, none, deviation, ink);
     }
 
-    fn color(p: *const Painter, c: Color) Color {
+    pub fn color(p: *const Painter, c: Color) Color {
         return if (p.invert) c.inverted() else c;
     }
 
-    fn text(p: *Painter, s: *const css.Style, x: f32, baseline: f32, string: []const u8) Allocator.Error!void {
+    pub fn text(p: *Painter, s: *const css.Style, x: f32, baseline: f32, string: []const u8) Allocator.Error!void {
         var style = try layout.textStyle(p.lib, s);
         style.size *= p.scale;
         style.letter_spacing *= p.scale;
@@ -449,8 +670,19 @@ pub const Painter = struct {
         };
         const outer = p.canvas.clip;
         defer p.canvas.clip = outer;
-        p.canvas.clip = outer.intersect(p.deviceRect(box_x + left, box_y + top, b.width - left, b.height - top));
+        const content = p.deviceRect(box_x + left, box_y + top, b.width - left - e[1] - s.padding[1].resolve(b.width), b.height - top - e[2] - s.padding[2].resolve(b.width));
+        p.canvas.clip = outer.intersect(content);
         if (p.canvas.clip.isEmpty()) return;
+        var corners: Corners = .{};
+        defer corners.finish(p);
+        switch (r.content) {
+            .image, .svg, .canvas, .video, .frame => if (s.anyRadius()) {
+                var edges = e;
+                for (&edges, s.padding) |*to, padding| to.* += padding.resolve(b.width);
+                try corners.start(p, content, p.innerRadii(s, b.width, b.height, edges));
+            },
+            else => {},
+        }
         switch (r.content) {
             .image => |i| try p.image(i, x, y, width, height),
             .svg => |v| try svg.draw(p.lib, p.canvas, v.root, .{ width, height }, @round(x * p.scale + p.x), @round(y * p.scale + p.y), width * p.scale, height * p.scale, p.invert),
@@ -459,10 +691,18 @@ pub const Painter = struct {
                 const at = p.deviceRect(x, y, width, height);
                 p.canvas.drawLayer(.{ .width = c.width, .height = c.height, .pixels = c.pixels }, .{ @floatFromInt(at.left), @floatFromInt(at.top), @floatFromInt(at.right - at.left), @floatFromInt(at.bottom - at.top) }, 1);
             },
-            .video => |n| if (media.frameOf(n)) |frame| {
-                const at = p.deviceRect(x, y, width, height);
-                if (p.video_area) |total| total.* = total.unite(at.intersect(p.canvas.clip));
-                picture.draw(p.lib.io, p.canvas, frame, at, p.invert);
+            .video => |n| {
+                if (media.frameOf(n)) |frame| {
+                    const at = p.layerRect(x, y, width, height);
+                    if (p.video_area) |total| total.* = total.unite(at.intersect(p.canvas.clip));
+                    picture.draw(p.lib.io, p.canvas, frame, at, p.invert);
+                }
+                if (media.of(n)) |m| {
+                    if (p.video_area) |total| if (m.player.shown != null) {
+                        total.* = total.unite(p.canvas.clip);
+                    };
+                    try controls.draw(p, m, p.layerRect(box_x + left, box_y + top, b.width - left - e[1] - s.padding[1].resolve(b.width), b.height - top - e[2] - s.padding[2].resolve(b.width)));
+                }
             },
             .frame => |n| if (Page.childOf(n)) |page| {
                 const at = p.deviceRect(x, y, width, height);
@@ -519,8 +759,25 @@ pub const Painter = struct {
     }
 
     fn background(p: *Painter, b: *const Box, left: f32, top: f32) Allocator.Error!void {
-        try p.fillRounded(b.style, left, top, b.width, b.height, b.style.background);
+        if (hidesEdge(b)) try p.shrunkBackground(b, left, top) else try p.fillRounded(b.style, left, top, b.width, b.height, b.style.background);
         try p.backgroundImage(b, left, top);
+    }
+
+    fn shrunkBackground(p: *Painter, b: *const Box, x: f32, y: f32) Allocator.Error!void {
+        const r = p.deviceRect(x, y, b.width, b.height);
+        if (r.intersect(p.canvas.clip).isEmpty()) return;
+        var insets = borderWidths(b.style);
+        for (&insets) |*inset| inset.* /= 2;
+        var path: Path = .{ .gpa = p.lib.gpa };
+        defer path.deinit();
+        try path.ellipticRect(
+            @as(f32, @floatFromInt(r.left)) + insets[3] * p.scale,
+            @as(f32, @floatFromInt(r.top)) + insets[0] * p.scale,
+            @as(f32, @floatFromInt(r.right)) - insets[1] * p.scale,
+            @as(f32, @floatFromInt(r.bottom)) - insets[2] * p.scale,
+            p.innerRadii(b.style, b.width, b.height, insets),
+        );
+        try path.fill(p.canvas, .nonzero, p.color(b.style.background), true);
     }
 
     fn backgroundImage(p: *Painter, b: *const Box, box_x: f32, box_y: f32) Allocator.Error!void {
@@ -557,9 +814,13 @@ pub const Painter = struct {
         if (!(w > 0 and h > 0)) return;
         const outer = p.canvas.clip;
         defer p.canvas.clip = outer;
-        p.canvas.clip = outer.intersect(p.deviceRect(box_x, box_y, b.width, b.height));
+        const whole = p.deviceRect(box_x, box_y, b.width, b.height);
+        p.canvas.clip = outer.intersect(whole);
         const clip = p.canvas.clip;
         if (clip.isEmpty()) return;
+        var corners: Corners = .{};
+        defer corners.finish(p);
+        if (s.anyRadius()) try corners.start(p, whole, p.innerRadii(s, b.width, b.height, @splat(0)));
         var x = box_x + e[3] + s.background_position[0].resolve(area_w - w);
         var y = box_y + e[0] + s.background_position[1].resolve(area_h - h);
         const left = (@as(f32, @floatFromInt(clip.left)) - p.x) / p.scale;
@@ -589,6 +850,11 @@ pub const Painter = struct {
             .right = Canvas.snap((x + w) * p.scale + p.x),
             .bottom = Canvas.snap((y + h) * p.scale + p.y),
         };
+    }
+
+    fn layerRect(p: *Painter, x: f32, y: f32, w: f32, h: f32) Canvas.Rect {
+        const at = p.deviceRect(x, y, w, h);
+        return .{ .left = at.left, .top = at.top, .right = at.left + Canvas.snap(w * p.scale), .bottom = at.top + Canvas.snap(h * p.scale) };
     }
 
     fn rect(p: *Painter, x: f32, y: f32, w: f32, h: f32, c: Color) void {
@@ -630,7 +896,7 @@ pub const Painter = struct {
 
     fn borders(p: *Painter, s: *const css.Style, x: f32, y: f32, w: f32, h: f32, ends: [2]bool) Allocator.Error!void {
         const widths = borderWidths(s);
-        if (widths[0] + widths[1] + widths[2] + widths[3] == 0) return;
+        if (widths[0] + widths[1] + widths[2] + widths[3] == 0 or s.border[0].collapsed) return;
         const outer = p.deviceRect(x, y, w, h);
         if (outer.intersect(p.canvas.clip).isEmpty()) return;
         if (s.border[0].style == .outset and std.mem.allEqual(f32, &widths, widths[0])) {
@@ -644,28 +910,98 @@ pub const Painter = struct {
             try p.addRounded(&path, &rounded, outer, w, @max(1, @round(p.scale)));
             return path.fill(p.canvas, .evenodd, p.color(c), true);
         }
-        if (s.anyRadius() and s.border[0].style == .solid and std.mem.allEqual(f32, &widths, widths[0])) {
-            var path: Path = .{ .gpa = p.lib.gpa };
-            defer path.deinit();
-            try p.addRounded(&path, s, outer, w, 0);
-            try p.addRounded(&path, s, outer, w, widths[0] * p.scale);
-            return path.fill(p.canvas, .evenodd, p.color(s.border[0].color orelse s.color), true);
+        var thick: [4]i32 = undefined;
+        var is_solid = true;
+        for (&thick, widths, s.border, 0..) |*t, width, border, i| {
+            const is_cut = (i == 3 and !ends[0]) or (i == 1 and !ends[1]);
+            t.* = if (width <= 0 or is_cut) 0 else @max(1, Canvas.snap(width * p.scale));
+            if (t.* > 0 and border.style != .solid and border.style != .outset) is_solid = false;
+        }
+        var is_mitred = false;
+        var ink: ?Color = null;
+        var is_plain = true;
+        for (thick, s.border, 0..) |t, border, i| {
+            if (t == 0) continue;
+            const c = border.color orelse s.color;
+            if (ink) |other| {
+                if (!std.meta.eql(other, c)) is_plain = false;
+            } else ink = c;
+            const next = (i + 1) % 4;
+            if (thick[next] > 0 and !std.meta.eql(s.border[next].color orelse s.color, c)) is_mitred = true;
+        }
+        if (is_solid and ink != null and (s.anyRadius() or is_mitred)) {
+            var ring: Path = .{ .gpa = p.lib.gpa };
+            defer ring.deinit();
+            const left: f32 = @floatFromInt(outer.left);
+            const top: f32 = @floatFromInt(outer.top);
+            const right: f32 = @floatFromInt(outer.right);
+            const bottom: f32 = @floatFromInt(outer.bottom);
+            if (is_plain and std.mem.allEqual(i32, &thick, 1) and right - left > 2 and bottom - top > 2) {
+                var radii = p.outerRadii(s, w, h);
+                for (&radii) |*r| r.* = @max(0, r.* - 0.5);
+                try ring.roundedRect(left + 0.5, top + 0.5, right - 0.5, bottom - 0.5, radii);
+                return Hairline.draw(p.canvas, &ring, Canvas.pack(p.color(ink.?)));
+            }
+            var e: [4]f32 = undefined;
+            for (&e, thick) |*to, t| to.* = @floatFromInt(t);
+            try ring.roundedRect(left, top, right, bottom, p.outerRadii(s, w, h));
+            var unscaled = e;
+            for (&unscaled) |*to| to.* /= p.scale;
+            if (left + e[3] < right - e[1] and top + e[0] < bottom - e[2]) {
+                try ring.ellipticRect(left + e[3], top + e[0], right - e[1], bottom - e[2], p.innerRadii(s, w, h, unscaled));
+            }
+            if (is_plain) return ring.fill(p.canvas, .evenodd, p.color(ink.?), true);
+            const corners: [4]Path.Point = .{ .{ left, top }, .{ right, top }, .{ right, bottom }, .{ left, bottom } };
+            const inward: [4]Path.Point = .{ .{ e[3], e[0] }, .{ -e[1], e[0] }, .{ -e[1], -e[2] }, .{ e[3], -e[2] } };
+            const reach: f32 = if (s.anyRadius()) @max(right - left, bottom - top) else 1;
+            for (s.border, thick, 0..) |border, t, i| {
+                const c = p.color(border.color orelse s.color);
+                if (t == 0 or c.a == 0) continue;
+                const a = i;
+                const z = (i + 1) % 4;
+                const axis = i % 2;
+                const closing = @abs(inward[a][axis]) + @abs(inward[z][axis]);
+                const length = if (axis == 0) right - left else bottom - top;
+                const far = @max(1, @min(reach, if (closing > 0) length / closing else reach));
+                var side: Path = .{ .gpa = p.lib.gpa };
+                defer side.deinit();
+                try side.moveTo(corners[a]);
+                try side.lineTo(corners[z]);
+                try side.lineTo(.{ corners[z][0] + inward[z][0] * far, corners[z][1] + inward[z][1] * far });
+                try side.lineTo(.{ corners[a][0] + inward[a][0] * far, corners[a][1] + inward[a][1] * far });
+                try side.close();
+                const area = outer.intersect(p.canvas.clip).intersect(side.bounds());
+                if (area.isEmpty()) continue;
+                const whole = try ring.maskIn(.evenodd, area);
+                defer whole.deinit(p.lib.gpa);
+                const part = try side.maskIn(.nonzero, area);
+                defer part.deinit(p.lib.gpa);
+                const source = Canvas.pack(c);
+                var py = area.top;
+                while (py < area.bottom) : (py += 1) {
+                    var px = area.left;
+                    while (px < area.right) : (px += 1) {
+                        const share = @as(u32, whole.at(px, py)) * part.at(px, py);
+                        if (share > 0) p.canvas.put(px, py, source, @intCast((share + 127) / 255));
+                    }
+                }
+            }
+            return;
         }
         for (s.border, 0..) |border, i| {
             const width = border.used();
             if (width <= 0) continue;
             const side: css.Side = @fromBackingInt(@as(u2, @intCast(i)));
             if ((side == .left and !ends[0]) or (side == .right and !ends[1])) continue;
-            const thick: i32 = @max(1, Canvas.snap(width * p.scale));
             var r = outer;
             switch (side) {
-                .top => r.bottom = r.top + thick,
-                .bottom => r.top = r.bottom - thick,
-                .left => r.right = r.left + thick,
-                .right => r.left = r.right - thick,
+                .top => r.bottom = r.top + thick[i],
+                .bottom => r.top = r.bottom - thick[i],
+                .left => r.right = r.left + thick[i],
+                .right => r.left = r.right - thick[i],
             }
             const horizontal = side == .top or side == .bottom;
-            p.borderLine(r, horizontal, thick, border.style, p.color(border.color orelse s.color));
+            p.borderLine(r, horizontal, thick[i], border.style, p.color(border.color orelse s.color));
         }
     }
 

@@ -37,12 +37,17 @@ break_at: ?usize = null,
 has_content: bool = false,
 delayed: std.ArrayList(*Box) = .empty,
 below: std.ArrayList(*Box) = .empty,
-open: std.ArrayList(Origin) = .empty,
+open: std.ArrayList(Open) = .empty,
+nested: std.ArrayList(Nested) = .empty,
 done: std.ArrayList(Fragment) = .empty,
 finished: u32 = 0,
 clamped: ?f32 = null,
 widest: f32 = 0,
 float_width: f32 = 0,
+
+const Open = struct { origin: Origin, shift: f32, lean: f32 };
+
+const Nested = struct { shift: f32, metrics: Layout.FontMetrics };
 
 const Piece = struct {
     content: union(enum) { text: []const u8, open: bool, close: bool, line_break, box: *Box },
@@ -86,7 +91,8 @@ pub fn add(b: *LineBreaker, item: *Inline) Allocator.Error!void {
             if (!e.before) if (b.break_at) |at| if (at == b.line.items.len) {
                 b.break_at = at + 1;
             };
-            const shift = b.shiftOf(e.origin.style);
+            const shift = if (e.before) b.currentShift() + b.shiftOf(e.origin.style, .{ m.above, m.below }) else b.currentShift();
+            if (e.before) try b.nested.append(arena, .{ .shift = shift, .metrics = m }) else _ = b.nested.pop();
             try b.line.append(arena, .{
                 .content = if (e.before) .{ .open = e.cut } else .{ .close = e.cut },
                 .origin = e.origin,
@@ -108,12 +114,15 @@ pub fn add(b: *LineBreaker, item: *Inline) Allocator.Error!void {
                 break :blk margins[3] + box.width + margins[1];
             };
             const may_break = b.wrapsAround(box);
-            if (b.line.items.len > 0 and may_break) b.break_at = b.line.items.len;
+            if (b.line.items.len > 0 and may_break) {
+                var at = b.line.items.len;
+                while (at > 0 and b.line.items[at - 1].content == .open) at -= 1;
+                if (at > 0) b.break_at = at;
+            }
             try b.wrapFor(total);
             const above = margins[0] + ((if (box.clip) null else boxBaseline(box)) orelse box.height + if (box.replaced != null and box.replaced.?.content == .check) 0 else margins[2]);
             const height = margins[0] + box.height + margins[2];
-            const middle = @round(height / 2 + b.strut.text.face.font().x_height * b.strut.text.face.scale(b.block.font_size) / 2);
-            const shift = if (s.vertical_align == .middle) above - middle else b.shiftOf(s);
+            const shift = b.currentShift() + b.shiftOf(s, .{ above, height - above });
             try b.line.append(arena, .{
                 .content = .{ .box = box },
                 .origin = .{ .node = box.node.?, .style = s },
@@ -221,17 +230,26 @@ fn placeFloat(b: *LineBreaker, box: *Box) Allocator.Error!void {
     b.startLine();
 }
 
-fn shiftOf(b: *LineBreaker, s: *const Style) f32 {
+fn currentShift(b: *const LineBreaker) f32 {
+    return if (b.nested.getLastOrNull()) |n| n.shift else 0;
+}
+
+fn shiftOf(b: *LineBreaker, s: *const Style, extent: [2]f32) f32 {
+    const parent = if (b.nested.getLastOrNull()) |n| n.metrics else b.strut;
+    if (s.raise) |r| return -snap(r.resolve(extent[0] + extent[1]));
     return switch (s.vertical_align) {
-        .sub => @round(b.block.font_size * 0.2),
-        .super => @round(b.block.font_size * -0.34),
+        .sub => @round(parent.text.size * 0.2),
+        .super => @round(parent.text.size * -0.34),
+        .middle => (extent[0] - extent[1]) / 2 - @round(parent.text.face.font().x_height * parent.text.face.scale(parent.text.size) / 2 * 64) / 64,
+        .text_top => extent[0] - parent.ascent,
+        .text_bottom => parent.descent - extent[1],
         else => 0,
     };
 }
 
 fn breakPiece(b: *LineBreaker, origin: Origin) Allocator.Error!void {
     const m = try b.l.fontMetrics(origin.style);
-    const shift = b.shiftOf(origin.style);
+    const shift = b.currentShift();
     try b.line.append(b.l.scratch, .{ .content = .line_break, .origin = origin, .width = 0, .ascent = m.ascent, .descent = m.descent, .shift = shift, .extent = .{ m.above - shift, m.below + shift } });
     b.has_content = true;
 }
@@ -275,7 +293,7 @@ fn wordsOf(b: *LineBreaker, t: *Inline.Text, m: Layout.FontMetrics) Allocator.Er
 fn text(b: *LineBreaker, t: *Inline.Text) Allocator.Error!void {
     const ws = t.origin.style.white_space;
     const m = try b.l.fontMetrics(t.origin.style);
-    const shift = b.shiftOf(t.origin.style);
+    const shift = b.currentShift();
     var start: usize = 0;
     for (try b.wordsOf(t, m)) |word| {
         const pos: usize = word.end;
@@ -293,7 +311,7 @@ fn text(b: *LineBreaker, t: *Inline.Text) Allocator.Error!void {
         if (collapsible and !b.has_content) continue;
         const width = word.width;
         if ((!is_space and ws.wraps()) or ws == .break_spaces) try b.wrapFor(width);
-        if (width > b.line_width and b.isMeasuring() == null and !is_space and (t.origin.style.break_words or t.origin.style.break_all)) {
+        if (width > b.line_width and b.isMeasuring() == null and !is_space and ws.wraps() and (t.origin.style.break_words or t.origin.style.break_all)) {
             try b.splitWord(t.*, start, pos, m, shift);
             continue;
         }
@@ -455,9 +473,9 @@ pub fn finishLine(b: *LineBreaker, count: usize, last: bool) Allocator.Error!voi
 fn emit(b: *LineBreaker, pieces: []const Piece, left: f32, right: f32, baseline: f32, line: [2]f32) Allocator.Error!void {
     const arena = b.l.scratch;
     var pending: std.ArrayList(?usize) = .empty;
-    for (b.open.items) |origin| {
-        const m = try b.l.fontMetrics(origin.style);
-        try pending.append(arena, try b.elementFragment(origin, left, baseline + b.shiftOf(origin.style), m.ascent, m.descent, false));
+    for (b.open.items) |o| {
+        const m = try b.l.fontMetrics(o.origin.style);
+        try pending.append(arena, try b.elementFragment(o.origin, left, baseline + o.shift, m.ascent, m.descent, false));
     }
     for (pieces) |p| {
         if (p.skip) continue;
@@ -474,7 +492,8 @@ fn emit(b: *LineBreaker, pieces: []const Piece, left: f32, right: f32, baseline:
                 .origin = p.origin,
             }),
             .open => |cut| {
-                try b.open.append(arena, p.origin);
+                const edge = Edges.init(p.origin.style, 0).top;
+                try b.open.append(arena, .{ .origin = p.origin, .shift = p.shift, .lean = @round(edge) - edge });
                 try pending.append(arena, try b.elementFragment(p.origin, x, at, p.ascent, p.descent, !cut));
             },
             .close => |cut| {
@@ -487,7 +506,7 @@ fn emit(b: *LineBreaker, pieces: []const Piece, left: f32, right: f32, baseline:
             },
             .text => |string| if (string.len > 0) try b.done.append(arena, .{
                 .x = x,
-                .baseline = at,
+                .baseline = if (b.open.getLastOrNull()) |o| at + o.lean else at,
                 .width = p.width,
                 .top = at - p.ascent,
                 .height = p.ascent + p.descent,
@@ -538,13 +557,24 @@ fn elementFragment(b: *LineBreaker, origin: Origin, x: f32, baseline: f32, ascen
     return b.done.items.len - 1;
 }
 
+fn breaksBetween(earlier: u8, before: u8, after: u8) bool {
+    const closes = "!),./:;?]}";
+    if (after <= ' ' or after >= 0x7F) return false;
+    return switch (before) {
+        '-' => if (std.ascii.isDigit(after)) std.ascii.isAlphanumeric(earlier) else after != '$' and std.mem.findScalar(u8, closes, after) == null,
+        '?' => after != '"' and after != '\'' and std.mem.findScalar(u8, closes, after) == null,
+        '!', '"', '#', '%', '&', ')', '*', '+', ',', '.', ':', ';', '=', '>', '\\', ']', '|', '}', '~' => std.mem.findScalar(u8, "(<[{", after) != null,
+        else => false,
+    };
+}
+
 fn wordEnd(string: []const u8, start: usize, can_break_after: *bool) usize {
     var pos = start;
     while (pos < string.len and string[pos] != ' ' and string[pos] != '\n') {
         const before = pos;
         const cp = Library.decode(string, &pos);
         const at_end = pos >= string.len or string[pos] == ' ' or string[pos] == '\n';
-        if (cp == '-' and before > start and !at_end and std.ascii.isAlphabetic(string[pos])) {
+        if (cp < 0x80 and !at_end and breaksBetween(if (before > start) string[before - 1] else 0, @intCast(cp), string[pos])) {
             can_break_after.* = true;
             return pos;
         }
@@ -567,8 +597,16 @@ fn boxBaseline(box: *const Box) ?f32 {
     };
 }
 
+fn isBaseline(f: *const Fragment) bool {
+    return switch (f.content) {
+        .text => true,
+        .box => |box| !box.isOut() and box.style.float == .none,
+        .element => false,
+    };
+}
+
 fn firstBaseline(box: *const Box) ?f32 {
-    for (box.fragments) |f| if (f.content == .text or f.content == .box) return f.baseline;
+    for (box.fragments) |f| if (isBaseline(&f)) return f.baseline;
     var top: ?*const Box = null;
     for (box.children) |c| {
         if (c.isOut()) continue;
@@ -580,6 +618,11 @@ fn firstBaseline(box: *const Box) ?f32 {
 }
 
 fn lastBaseline(box: *const Box) ?f32 {
+    var n = box.fragments.len;
+    while (n > 0) {
+        n -= 1;
+        if (isBaseline(&box.fragments[n])) return box.fragments[n].baseline;
+    }
     if (box.fragments.len > 0) return box.fragments[box.fragments.len - 1].baseline;
     var i = box.children.len;
     while (i > 0) {

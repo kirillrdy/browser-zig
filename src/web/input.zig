@@ -3,6 +3,8 @@ const Page = @import("../Page.zig");
 const css = @import("../css/style.zig");
 const keys = @import("../keys.zig");
 const layout = @import("../layout.zig");
+const controls = @import("../media/controls.zig");
+const media = @import("media.zig");
 const activation = @import("activation.zig");
 const b = @import("bind.zig");
 const editing = @import("editing.zig");
@@ -157,6 +159,7 @@ pub fn move(i: *Input, x: f32, y: f32) Error!void {
     const spot = (try locate(top, x, y)) orelse return i.leave();
     if (i.over) |old| if (old != spot.page) try i.hover(old, null, spot);
     i.over = spot.page;
+    if (media.of(spot.node)) |m| m.touched = i.engine.now();
     try i.hover(spot.page, spot.node, spot);
     if (!spot.node.isConnected()) return;
     _ = try i.mouse(spot, "pointermove", 0, 0, null, true);
@@ -274,6 +277,13 @@ fn pressDefault(i: *Input, spot: Spot, button: Button) Error!void {
     while (target) |n| : (target = n.flatParent()) if (Page.isFocusable(n)) break;
     try page.setFocus(target);
     if (button != .left or !spot.node.isConnected()) return;
+    if (hasControls(spot.node)) {
+        if (try partOf(page, spot.node, spot.x, spot.y) == .track) {
+            i.sliding = spot.node;
+            try slide(page, spot.node, spot.x);
+        }
+        return;
+    }
     if (target) |n| {
         if (n.isTag(.select) and !forms.isDisabled(n)) {
             i.menu = n;
@@ -359,7 +369,26 @@ fn extend(i: *Input, page: *Page, at: [2]f32) Error!void {
     }
 }
 
+fn hasControls(n: *const Node) bool {
+    return n.isTag(.video) and n.attr("controls") != null and media.of(n) != null;
+}
+
+fn partOf(page: *Page, n: *Node, x: f32, y: f32) Error!controls.Part {
+    const origin = (try frameOrigin(page, n)) orelse return .picture;
+    const box = (try geometry.boxOf(page, n)) orelse return .picture;
+    const e = box.borders();
+    const p = &box.style.padding;
+    return controls.partAt(box.width - e[1] - e[3] - p[1].resolve(box.width) - p[3].resolve(box.width), box.height - e[0] - e[2] - p[0].resolve(box.width) - p[2].resolve(box.width), x - origin[0], y - origin[1]);
+}
+
 fn slide(page: *Page, n: *Node, x: f32) Error!void {
+    if (n.isTag(.video)) {
+        const origin = (try frameOrigin(page, n)) orelse return;
+        const box = (try geometry.boxOf(page, n)) orelse return;
+        const e = box.borders();
+        const p = &box.style.padding;
+        return media.control(page, n, "seek", controls.shareAt(box.width - e[1] - e[3] - p[1].resolve(box.width) - p[3].resolve(box.width), x - origin[0]));
+    }
     const r = (try geometry.rectOf(page, n)) orelse return;
     const share = std.math.clamp((x - r.x - 8) / @max(1, r.width - 16), 0, 1);
     const least = number(n, "min") orelse 0;
@@ -404,7 +433,7 @@ pub fn release(i: *Input, button: Button) Error!void {
     const code = @backingInt(button);
     _ = try i.mouse(spot, "pointerup", code, 0, null, true);
     if (spot.node.isConnected() and i.isLive(spot.page)) _ = try i.mouse(spot, "mouseup", code, i.clicks, null, true);
-    if (slid) |n| if (n.isConnected()) {
+    if (slid) |n| if (n.isConnected() and !n.isTag(.video)) {
         _ = try events.fire(b.pageOfNode(n), try b.wrap(n), "Event", "change", .{ .bubbles = true });
     };
     const from = down orelse return i.engine.checkpoint();
@@ -415,7 +444,12 @@ pub fn release(i: *Input, button: Button) Error!void {
     const at: Spot = .{ .page = spot.page, .node = n, .x = spot.x, .y = spot.y };
     if (button == .left) {
         if (!isDisabledControl(n)) {
-            _ = try i.mouse(at, "click", 0, i.clicks, null, true);
+            const allowed = try i.mouse(at, "click", 0, i.clicks, null, true);
+            if (allowed and slid == null and n == from and n.isConnected() and i.isLive(spot.page) and hasControls(n)) switch (try partOf(spot.page, n, spot.x, spot.y)) {
+                .picture, .play => try media.control(spot.page, n, "toggle", 0),
+                .mute => try media.control(spot.page, n, "mute", 0),
+                else => {},
+            };
             if (i.clicks == 2 and n.isConnected() and i.isLive(spot.page)) _ = try i.mouse(at, "dblclick", 0, 2, null, true);
         }
     } else _ = try i.mouse(at, "auxclick", code, 1, null, true);
@@ -565,6 +599,17 @@ fn keyDefault(i: *Input, page: *Page, code: u32, info: keys.Info) Error!bool {
     const in_field = if (focused) |n| forms.isTextField(n) else false;
     const in_editor = !in_field and host != null and focused != null;
     const editable = in_field or in_editor;
+    if (focused) |n| if (hasControls(n) and !m.ctrl and !m.alt) switch (code) {
+        keys.space => {
+            try media.control(page, n, "toggle", 0);
+            return true;
+        },
+        keys.left, keys.right => {
+            try media.control(page, n, "move", if (code == keys.left) -5 else 5);
+            return true;
+        },
+        else => {},
+    };
     if (m.ctrl) switch (keys.character(code, false) orelse 0) {
         'a' => {
             try editing.selectAll(page);

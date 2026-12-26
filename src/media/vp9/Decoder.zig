@@ -10,6 +10,7 @@ const filter = @import("filter.zig");
 const predict = @import("predict.zig");
 const tables = @import("tables.zig");
 const transform = @import("transform.zig");
+const Frame = @import("../Frame.zig");
 const Mode = predict.Mode;
 
 const Decoder = @This();
@@ -18,63 +19,11 @@ pub const Error = error{ InvalidVp9, UnsupportedVp9, OutOfMemory };
 
 const max_size = 8192;
 
-pub const Frame = struct {
-    refs: std.atomic.Value(u32) = .init(1),
-    gpa: Allocator,
-    width: u32,
-    height: u32,
-    data: []align(64) u8,
-    planes: [3]predict.Plane,
-    motion: []Motion,
-    colors: Colors = .{},
+const Motion = struct { refs: [2]i8 = .{ 0, -1 }, mv: [2]Mv = @splat(.{}) };
 
-    pub const Colors = struct {
-        matrix: enum { unknown, bt601, bt709, bt2020 } = .unknown,
-        full_range: bool = false,
-    };
-
-    const Motion = struct { refs: [2]i8 = .{ 0, -1 }, mv: [2]Mv = @splat(.{}) };
-
-    fn create(gpa: Allocator, width: u32, height: u32) Allocator.Error!*Frame {
-        const f = try gpa.create(Frame);
-        errdefer gpa.destroy(f);
-        const w = std.mem.alignForward(usize, width, 64);
-        const h = std.mem.alignForward(usize, height, 64);
-        const data = try gpa.alignedAlloc(u8, .@"64", w * h * 3 / 2);
-        errdefer gpa.free(data);
-        const motion = try gpa.alloc(Motion, @as(usize, (width + 7) / 8) * ((height + 7) / 8));
-        @memset(motion, .{});
-        const chroma = data[w * h ..];
-        const half_width = (width + 1) / 2;
-        const half_height = (height + 1) / 2;
-        f.* = .{
-            .gpa = gpa,
-            .width = width,
-            .height = height,
-            .data = data,
-            .motion = motion,
-            .planes = .{
-                .{ .data = data.ptr, .stride = w, .width = width, .height = height },
-                .{ .data = chroma.ptr, .stride = w / 2, .width = half_width, .height = half_height },
-                .{ .data = chroma.ptr + w * h / 4, .stride = w / 2, .width = half_width, .height = half_height },
-            },
-        };
-        return f;
-    }
-
-    pub fn retain(f: *Frame) *Frame {
-        _ = f.refs.fetchAdd(1, .monotonic);
-        return f;
-    }
-
-    pub fn release(f: *Frame) void {
-        if (f.refs.fetchSub(1, .acq_rel) != 1) return;
-        const gpa = f.gpa;
-        gpa.free(f.data);
-        gpa.free(f.motion);
-        gpa.destroy(f);
-    }
-};
+fn motionOf(f: *const Frame) []Motion {
+    return @ptrCast(f.motion);
+}
 
 const Mv = struct {
     row: i16 = 0,
@@ -411,7 +360,8 @@ fn decodeFrame(d: *Decoder, data: []const u8) Error!?*Frame {
     d.p = d.contexts[h.context];
     try d.readProbabilities(data[start..][0..header_len]);
 
-    const frame = try Frame.create(d.gpa, width, height);
+    const frame = try Frame.create(d.gpa, width, height, @as(usize, (width + 7) / 8) * ((height + 7) / 8) * @sizeOf(Motion));
+    @memset(motionOf(frame), .{});
     defer frame.release();
     d.frame = frame;
     defer d.frame = null;
@@ -847,7 +797,7 @@ const Tile = struct {
             try t.readInter();
         } else t.readIntra();
         if (d.h.isIntra()) return;
-        const motion = d.frame.?.motion;
+        const motion = motionOf(d.frame.?);
         for (0..high) |y| @memset(motion[at + y * d.columns ..][0..wide], .{ .refs = b.refs, .mv = b.mv });
     }
 
@@ -1182,7 +1132,7 @@ const Tile = struct {
                 break;
             };
         }
-        const old: ?*const Frame.Motion = if (d.use_previous_motion) &d.previous.?.motion[@as(usize, t.row) * d.columns + t.col] else null;
+        const old: ?*const Motion = if (d.use_previous_motion) &motionOf(d.previous.?)[@as(usize, t.row) * d.columns + t.col] else null;
         if (old) |o| for (o.refs, o.mv) |r, mv| if (r == ref) {
             if (list.add(mv)) return;
             break;

@@ -258,12 +258,15 @@ const arial_fonts = [_][]const u8{ "liberation sans", "arial", "arimo" } ++ sans
 const courier_fonts = [_][]const u8{ "liberation mono", "courier new", "cousine" } ++ mono_fonts;
 
 const aliases: std.StaticStringMap([]const []const u8) = .initComptime(.{
-    .{ "serif", &serif_fonts },         .{ "ui-serif", &serif_fonts },
-    .{ "times", &serif_fonts },         .{ "times new roman", &serif_fonts },
-    .{ "sans-serif", &arial_fonts },    .{ "ui-sans-serif", &sans_fonts },
-    .{ "system-ui", &sans_fonts },      .{ "arial", &arial_fonts },
-    .{ "helvetica", &arial_fonts },     .{ "monospace", &mono_fonts },
-    .{ "ui-monospace", &mono_fonts },   .{ "courier", &courier_fonts },
+    .{ "serif", &serif_fonts },
+    .{ "times", &serif_fonts },
+    .{ "times new roman", &serif_fonts },
+    .{ "sans-serif", &arial_fonts },
+    .{ "system-ui", &sans_fonts },
+    .{ "arial", &arial_fonts },
+    .{ "helvetica", &arial_fonts },
+    .{ "monospace", &mono_fonts },
+    .{ "courier", &courier_fonts },
     .{ "courier new", &courier_fonts },
 });
 
@@ -432,22 +435,26 @@ pub fn mask(lib: *Library, face: *Face, glyph: u16, size: f32, subpixel: u8) All
         errdefer lib.masks.removeByPtr(entry.key_ptr);
         var scratch: std.heap.ArenaAllocator = .init(lib.gpa);
         defer scratch.deinit();
-        const font = face.font();
-        var path: Path = .{ .gpa = scratch.allocator() };
-        const shift = @as(f32, @floatFromInt(subpixel)) / subpixel_steps;
-        if (font.cff2) |*cff| {
-            try cff.addTo(&path, glyph, size, font.units_per_em, shift);
-        } else {
-            const shape = try font.load(scratch.allocator(), glyph);
-            if (face.hinter == null) face.hinter = try .init(lib.arena.allocator(), font);
-            const size_26_6: i32 = @intFromFloat(@min(size, 4096) * 64);
-            try face.hinter.?.apply(scratch.allocator(), glyph, shape, font.units_per_em, size_26_6);
-            try shape.addTo(&path, shift);
-        }
+        const path = try lib.hintedOutline(scratch.allocator(), face, glyph, size, @as(f32, @floatFromInt(subpixel)) / subpixel_steps);
         const all = std.math.maxInt(i32);
         entry.value_ptr.* = try Rasterizer.render(lib.arena.allocator(), &path, .nonzero, .{ .left = -all, .top = -all, .right = all, .bottom = all }, null);
     }
     return entry.value_ptr.*;
+}
+
+pub fn hintedOutline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, size: f32, shift: f32) Allocator.Error!Path {
+    const font = face.font();
+    var path: Path = .{ .gpa = arena };
+    if (font.cff2) |*cff| {
+        try cff.addTo(&path, glyph, size, font.units_per_em, shift);
+        return path;
+    }
+    const shape = try font.load(arena, glyph);
+    if (face.hinter == null) face.hinter = try .init(lib.arena.allocator(), font);
+    const size_26_6: i32 = @intFromFloat(@min(size, 4096) * 64);
+    try face.hinter.?.apply(arena, glyph, shape, font.units_per_em, size_26_6);
+    try shape.addTo(&path, shift);
+    return path;
 }
 
 pub fn outline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, size: f32) Allocator.Error!?Path {

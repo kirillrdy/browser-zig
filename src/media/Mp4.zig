@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Aac = @import("aac/Decoder.zig");
 const WebM = @import("WebM.zig");
 
 const Mp4 = @This();
@@ -50,6 +51,11 @@ const Kind = enum(u32) {
     vpcC = tag("vpcC"),
     Opus = tag("Opus"),
     dOps = tag("dOps"),
+    avc1 = tag("avc1"),
+    avc3 = tag("avc3"),
+    avcC = tag("avcC"),
+    mp4a = tag("mp4a"),
+    esds = tag("esds"),
     stts = tag("stts"),
     ctts = tag("ctts"),
     stsc = tag("stsc"),
@@ -94,6 +100,7 @@ const SampleRef = struct {
     offset: u64,
     size: u32,
     time: i64,
+    shift: i64 = 0,
     duration: ?u64,
     is_key: bool,
     order: u32,
@@ -111,12 +118,14 @@ has_info: bool = false,
 samples_monotonic: bool = true,
 tracks: [Info.max_tracks]TrackState = undefined,
 track_count: usize = 0,
+configs: [Info.max_tracks][]const u8 = @splat(&.{}),
 pending: std.ArrayList(SampleRef) = .empty,
 pending_index: usize = 0,
 
 pub fn deinit(m: *Mp4, gpa: Allocator) void {
     m.buffer.deinit(gpa);
     m.pending.deinit(gpa);
+    for (m.configs) |c| gpa.free(c);
 }
 
 pub fn sniff(data: []const u8) bool {
@@ -359,6 +368,7 @@ fn nextPendingSample(m: *Mp4) Error!?Packet {
     return .{
         .track = s.track,
         .time = s.time,
+        .shift = s.shift,
         .duration = s.duration,
         .is_key = s.is_key,
         .data = m.buffer.items[rel..][0..s.size],
@@ -418,7 +428,11 @@ fn parseMoov(m: *Mp4, gpa: Allocator, data: []const u8) Error!Info {
         if (c.kind != .trak) continue;
         const parsed = try m.parseTrak(gpa, c.data, movie.timescale, trex.items) orelse continue;
         if (info.count == Info.max_tracks) return error.UnsupportedMp4;
+        const config = try gpa.dupe(u8, parsed.track.config);
+        gpa.free(m.configs[info.count]);
+        m.configs[info.count] = config;
         info.tracks[info.count] = parsed.track;
+        info.tracks[info.count].config = config;
         m.tracks[info.count] = parsed.state;
         info.count += 1;
         m.track_count = info.count;
@@ -575,9 +589,65 @@ fn parseStsd(data: []const u8, track: *Track) Error!void {
             track.channels = channels;
             track.delay = @as(u64, std.mem.readInt(u16, c.data[2..4], .big)) * std.time.ns_per_s / 48000;
         };
+    } else if (!track.is_audio and (entry.kind == .avc1 or entry.kind == .avc3)) {
+        if (entry.data.len < 78) return error.InvalidMp4;
+        track.width = std.mem.readInt(u16, entry.data[24..26], .big);
+        track.height = std.mem.readInt(u16, entry.data[26..28], .big);
+        var children: Children = .{ .rest = entry.data[78..] };
+        while (try children.next()) |c| if (c.kind == .avcC) {
+            track.codec = .h264;
+            track.config = c.data;
+        };
+    } else if (track.is_audio and entry.kind == .mp4a) {
+        if (entry.data.len < 28) return error.InvalidMp4;
+        const header_len: usize = switch (std.mem.readInt(u16, entry.data[8..10], .big)) {
+            0 => 28,
+            1 => 44,
+            else => return,
+        };
+        if (entry.data.len < header_len) return error.InvalidMp4;
+        var children: Children = .{ .rest = entry.data[header_len..] };
+        while (try children.next()) |c| if (c.kind == .esds) {
+            const config = readEsds(c.data) orelse continue;
+            if (!Aac.isSupported(config)) continue;
+            track.codec = .aac;
+            track.config = config;
+        };
     } else {
         track.codec = .other;
+        if (!track.is_audio and entry.data.len >= 28) {
+            track.width = std.mem.readInt(u16, entry.data[24..26], .big);
+            track.height = std.mem.readInt(u16, entry.data[26..28], .big);
+        }
     }
+}
+
+fn readEsds(data: []const u8) ?[]const u8 {
+    var r: Reader = Reader.init(data) catch return null;
+    while (r.rest.len > 0) {
+        const kind = r.int(u8) catch return null;
+        var size: usize = 0;
+        for (0..4) |_| {
+            const byte = r.int(u8) catch return null;
+            size = size << 7 | (byte & 127);
+            if (byte < 128) break;
+        }
+        switch (kind) {
+            3 => {
+                const head = r.slice(3) catch return null;
+                if (head[2] & 0x80 != 0) r.skip(2) catch return null;
+                if (head[2] & 0x40 != 0) r.skip(r.int(u8) catch return null) catch return null;
+                if (head[2] & 0x20 != 0) r.skip(2) catch return null;
+            },
+            4 => {
+                const head = r.slice(13) catch return null;
+                if (head[0] != 0x40) return null;
+            },
+            5 => return r.slice(size) catch null,
+            else => return null,
+        }
+    }
+    return null;
 }
 
 fn isSupportedVpcc(data: []const u8) Error!bool {
@@ -715,7 +785,10 @@ fn addTableSamples(m: *Mp4, gpa: Allocator, track: *const TrackState, tables: *c
         if (chunk + 1 < spans.at(span, 0)) continue;
         var offset: u64 = if (long_chunks) |x| x.at(chunk, 0) else chunks.at(chunk, 0);
         for (0..spans.at(span, 1)) |_| {
-            if (sample == sizes.count) return true;
+            if (sample == sizes.count) {
+                try m.reorder(gpa, first, track);
+                return true;
+            }
             const shift = shifts.next();
             const duration = durations.next();
             const is_key = if (keys) |k| blk: {
@@ -733,6 +806,7 @@ fn addTableSamples(m: *Mp4, gpa: Allocator, track: *const TrackState, tables: *c
             sample += 1;
         }
     }
+    try m.reorder(gpa, first, track);
     return sample > 0;
 }
 
@@ -757,6 +831,19 @@ fn addSample(m: *Mp4, first: usize, track: *const TrackState, s: struct {
     });
     s.offset.* = std.math.add(u64, s.offset.*, s.size) catch return error.InvalidMp4;
     s.time.* +|= s.duration;
+}
+
+fn reorder(m: *Mp4, gpa: Allocator, first: usize, track: *const TrackState) Allocator.Error!void {
+    if (track.codec != .h264) return;
+    const samples = m.pending.items[first..];
+    const times = try gpa.alloc(i64, samples.len);
+    defer gpa.free(times);
+    for (times, samples) |*t, s| t.* = s.time;
+    std.mem.sort(i64, times, {}, std.sort.asc(i64));
+    for (times, samples) |t, *s| {
+        s.shift = s.time - t;
+        s.time = t;
+    }
 }
 
 fn parseMoof(m: *Mp4, gpa: Allocator, data: []const u8, moof_start: u64) Error!void {
@@ -828,6 +915,7 @@ fn parseTraf(m: *Mp4, gpa: Allocator, data: []const u8, moof_start: u64, previou
             });
         }
     }
+    try m.reorder(gpa, first_sample, t);
     return offset;
 }
 

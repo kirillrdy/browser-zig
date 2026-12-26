@@ -5,7 +5,7 @@ const WebM = @This();
 
 pub const Error = error{ InvalidWebM, UnsupportedWebM, OutOfMemory };
 
-pub const Codec = enum { vp9, opus, other };
+pub const Codec = enum { vp9, h264, opus, aac, other };
 
 pub const Track = struct {
     number: u64 = 0,
@@ -16,6 +16,7 @@ pub const Track = struct {
     channels: u8 = 1,
     duration: u64 = 0,
     delay: u64 = 0,
+    config: []const u8 = &.{},
 };
 
 pub const Info = struct {
@@ -33,6 +34,7 @@ pub const Info = struct {
 pub const Packet = struct {
     track: u64,
     time: i64,
+    shift: i64 = 0,
     duration: ?u64 = null,
     is_key: bool,
     data: []const u8,

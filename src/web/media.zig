@@ -50,9 +50,12 @@ const Demuxer = union(enum) {
     }
 };
 
+const patience = 3000;
+
 const Buffer = struct {
     demuxer: Demuxer = .{ .webm = .{} },
     info: ?WebM.Info = null,
+    numbers: [2]?u64 = .{ null, null },
     has_video: bool = false,
     has_audio: bool = false,
     is_removed: bool = false,
@@ -67,6 +70,9 @@ pub const Media = struct {
     due: ?f64 = null,
     limit: ?i64 = null,
     size: [2]u32 = .{ 0, 0 },
+    known_duration: u64 = 0,
+    touched: f64 = -std.math.inf(f64),
+    has_controls: bool = false,
     loaded: Value = .undefined,
 
     pub fn deinit(m: *Media) void {
@@ -89,8 +95,19 @@ pub const Media = struct {
         m.page.needs_paint = true;
     }
 
+    pub fn showsControls(m: *const Media) bool {
+        return m.node.attr("controls") != null and (!m.player.running or m.page.engine.now() - m.touched < patience);
+    }
+
     fn tracks(m: *Media, x: *const Buffer) [2]?*Track {
         return .{ if (x.has_video) &m.player.video else null, if (x.has_audio) &m.player.audio else null };
+    }
+
+    fn describe(m: *Media, size: [2]u32) void {
+        m.size = size;
+        if (!m.node.isConnected()) return;
+        Cascade.markLayout(m.node);
+        m.page.needs_layout = true;
     }
 
     fn append(m: *Media, x: *Buffer, data: []const u8, offset: i64, start: i64, end: i64) Demuxer.DemuxError!bool {
@@ -109,14 +126,18 @@ pub const Media = struct {
         while (try x.demuxer.next(gpa)) |event| switch (event) {
             .info => |info| {
                 if (info.count == 0) return error.UnsupportedWebM;
-                for (info.all()) |t| switch (t.codec) {
-                    .vp9 => x.has_video = true,
-                    .opus => {
-                        x.has_audio = true;
-                        p.audio_delay = @intCast(@min(t.delay, std.time.ns_per_s));
-                    },
-                    .other => return error.UnsupportedWebM,
-                };
+                if (info.duration) |d| m.known_duration = d;
+                x.numbers = .{ null, null };
+                for (info.all()) |t| {
+                    const number = &x.numbers[@intFromBool(t.is_audio)];
+                    if (!t.is_audio and number.* == null and t.width > 0 and t.height > 0) m.describe(.{ t.width, t.height });
+                    if (t.codec == .other or number.* != null) continue;
+                    number.* = t.number;
+                    if (t.is_audio) p.audio_delay = @intCast(@min(t.delay, std.time.ns_per_s));
+                }
+                if (x.numbers[0] == null and x.numbers[1] == null) return error.UnsupportedWebM;
+                x.has_video = x.numbers[0] != null;
+                x.has_audio = x.numbers[1] != null;
                 for (m.tracks(x)) |track| if (track) |t| t.interrupt();
                 x.info = info;
                 described = true;
@@ -126,6 +147,7 @@ pub const Media = struct {
                 const t = for (info.all()) |*t| {
                     if (t.number == packet.track) break t;
                 } else continue;
+                if (x.numbers[@intFromBool(t.is_audio)] != t.number) continue;
                 const track = if (t.is_audio) &p.audio else &p.video;
                 const time = packet.time +| offset;
                 if (time < start or time >= end) {
@@ -133,7 +155,7 @@ pub const Media = struct {
                     continue;
                 }
                 const duration: ?i64 = if (packet.duration) |d| @intCast(@min(d, 60 * std.time.ns_per_s)) else if (t.duration > 0) @intCast(@min(t.duration, 60 * std.time.ns_per_s)) else null;
-                try track.append(gpa, time, duration, packet.is_key, packet.data);
+                try track.append(gpa, time, duration, packet.is_key, .{ .codec = t.codec, .config = t.config, .shift = packet.shift }, packet.data);
             },
         };
         return described;
@@ -171,6 +193,12 @@ pub fn startLoading(page: *Page, node: *Node, restart: bool) Error!void {
     _ = try page.engine.callback(try vm.getNamed(page.prelude, "loadMedia"), .undefined, &.{ try b.wrap(node), .boolean(restart) });
 }
 
+pub fn control(page: *Page, node: *Node, action: []const u8, amount: f64) Error!void {
+    const vm = page.engine.vm;
+    if (of(node)) |m| m.touched = page.engine.now();
+    _ = try page.engine.callback(try vm.getNamed(page.prelude, "controlMedia"), .undefined, &.{ try b.wrap(node), try vm.newString(action), .number(amount) });
+}
+
 pub fn update(e: *Engine) Error!void {
     var i: usize = 0;
     while (i < e.pages.items.len) : (i += 1) {
@@ -193,6 +221,13 @@ pub fn update(e: *Engine) Error!void {
                 while (top.parent) |parent| top = parent;
                 top.has_new_frame = true;
             }
+            const shows_controls = m.showsControls();
+            if (shows_controls != m.has_controls) {
+                m.has_controls = shows_controls;
+                var top = page;
+                while (top.parent) |parent| top = parent;
+                top.needs_paint = true;
+            }
             const has_news = p.news.swap(false, .acquire);
             const is_over = if (m.limit) |limit| p.time() >= limit else false;
             const is_due = if (m.due) |due| e.now() >= due else false;
@@ -210,6 +245,7 @@ pub fn nextUpdate(e: *const Engine) ?f64 {
     for (e.pages.items) |page| for (page.players.items) |m| {
         if (page.detached) continue;
         if (m.due) |due| at = @min(at orelse due, due);
+        if (m.has_controls and m.player.running) at = @min(at orelse m.touched + patience, m.touched + patience);
         if (m.player.delay()) |ns| {
             const t = e.now() + @as(f64, @floatFromInt(ns)) / 1e6;
             at = @min(at orelse t, t);
@@ -271,6 +307,7 @@ fn reset(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     m.stop();
     m.size = .{ 0, 0 };
+    m.known_duration = 0;
     if (m.node.isConnected()) {
         Cascade.markLayout(m.node);
         m.page.needs_layout = true;
@@ -342,7 +379,7 @@ fn getInfo(vm: *Vm, c: *const Call) Error!Value {
     const x = try bufferOf(vm, c) orelse return .null;
     const info = x.info orelse return .null;
     var size: [2]u32 = .{ 0, 0 };
-    for (info.all()) |t| if (t.codec == .vp9) {
+    for (info.all()) |t| if (!t.is_audio and x.numbers[0] == t.number) {
         size = .{ t.width, t.height };
     };
     const duration: f64 = if (info.duration) |d| @as(f64, @floatFromInt(d)) / 1e9 else std.math.nan(f64);

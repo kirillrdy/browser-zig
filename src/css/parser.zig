@@ -14,6 +14,14 @@ pub const Rule = struct {
     selectors: []const selector.Selector,
     declarations: []const Declaration,
     media: ?u32,
+    layer: ?u32 = null,
+    container: ?*const Container = null,
+};
+
+pub const Container = struct {
+    name: []const u8,
+    query: []const u8,
+    parent: ?*const Container,
 };
 
 pub const Media = struct {
@@ -24,6 +32,7 @@ pub const Media = struct {
 pub const Stylesheet = struct {
     rules: []const Rule,
     media: []const Media,
+    layers: []const []const u8 = &.{},
     imports: []const Import = &.{},
 };
 
@@ -38,8 +47,8 @@ pub fn parseStylesheet(arena: Allocator, source: []const u8) Allocator.Error!Sty
 pub fn parseWithMedia(arena: Allocator, source: []const u8, query: []const u8) Allocator.Error!Stylesheet {
     var p: Parser = .{ .arena = arena };
     if (query.len > 0) try p.media.append(arena, .{ .query = query, .parent = null });
-    try p.ruleList(try stripComments(arena, source), if (query.len > 0) 0 else null, 0);
-    return .{ .rules = p.rules.items, .media = p.media.items, .imports = p.imports.items };
+    try p.ruleList(try stripComments(arena, source), if (query.len > 0) 0 else null, null, 0);
+    return .{ .rules = p.rules.items, .media = p.media.items, .layers = p.layers.items, .imports = p.imports.items };
 }
 
 fn parseImport(text: []const u8) ?Import {
@@ -60,9 +69,18 @@ const Parser = struct {
     arena: Allocator,
     rules: std.ArrayList(Rule) = .empty,
     media: std.ArrayList(Media) = .empty,
+    layers: std.ArrayList([]const u8) = .empty,
     imports: std.ArrayList(Import) = .empty,
+    container: ?*const Container = null,
 
-    fn ruleList(p: *Parser, text: []const u8, media: ?u32, depth: usize) Allocator.Error!void {
+    fn layerNamed(p: *Parser, name: []const u8, parent: ?u32) Allocator.Error!u32 {
+        const full = if (parent) |outer| try std.mem.concat(p.arena, u8, &.{ p.layers.items[outer], ".", name }) else name;
+        for (p.layers.items, 0..) |l, i| if (std.mem.eql(u8, l, full)) return @intCast(i);
+        try p.layers.append(p.arena, full);
+        return @intCast(p.layers.items.len - 1);
+    }
+
+    fn ruleList(p: *Parser, text: []const u8, media: ?u32, layer: ?u32, depth: usize) Allocator.Error!void {
         if (depth > max_nesting) return;
         var pos: usize = 0;
         while (true) {
@@ -76,6 +94,10 @@ const Parser = struct {
                 if (depth == 0 and p.rules.items.len == 0 and std.ascii.startsWithIgnoreCase(prelude, "@import")) {
                     if (parseImport(prelude["@import".len..])) |i| try p.imports.append(p.arena, i);
                 }
+                if (std.ascii.startsWithIgnoreCase(prelude, "@layer ")) {
+                    var names = std.mem.splitScalar(u8, prelude["@layer ".len..], ',');
+                    while (names.next()) |name| _ = try p.layerNamed(trim(name), layer);
+                }
                 continue;
             }
             const body_end = scanTo(text, prelude_end + 1, "}");
@@ -83,27 +105,38 @@ const Parser = struct {
             pos = @min(body_end + 1, text.len);
 
             if (prelude.len > 0 and prelude[0] == '@') {
-                try p.atRule(prelude, body, media, depth);
+                try p.atRule(prelude, body, media, layer, depth);
                 continue;
             }
             const selectors = try selector.parseList(p.arena, prelude) orelse continue;
             const declarations = try parseDeclarations(p.arena, body);
             if (declarations.len == 0) continue;
-            try p.rules.append(p.arena, .{ .selectors = selectors, .declarations = declarations, .media = media });
+            try p.rules.append(p.arena, .{ .selectors = selectors, .declarations = declarations, .media = media, .layer = layer, .container = p.container });
         }
     }
 
-    fn atRule(p: *Parser, prelude: []const u8, body: []const u8, media: ?u32, depth: usize) Allocator.Error!void {
+    fn atRule(p: *Parser, prelude: []const u8, body: []const u8, media: ?u32, layer: ?u32, depth: usize) Allocator.Error!void {
         const name_end = std.mem.findAny(u8, prelude, " \t\r\n\x0c(") orelse prelude.len;
         const name = prelude[1..name_end];
         const condition = trim(prelude[name_end..]);
         if (std.ascii.eqlIgnoreCase(name, "media")) {
             try p.media.append(p.arena, .{ .query = condition, .parent = media });
-            try p.ruleList(body, @intCast(p.media.items.len - 1), depth + 1);
+            try p.ruleList(body, @intCast(p.media.items.len - 1), layer, depth + 1);
+        } else if (std.ascii.eqlIgnoreCase(name, "container")) {
+            const outer = p.container;
+            defer p.container = outer;
+            const open = std.mem.findScalar(u8, condition, '(') orelse return;
+            const word_end = std.mem.findAny(u8, condition, " \t\r\n(").?;
+            const is_named = open > 0 and condition[word_end] != '(' and !std.ascii.eqlIgnoreCase(condition[0..word_end], "not");
+            const inner = try p.arena.create(Container);
+            inner.* = .{ .name = if (is_named) condition[0..word_end] else "", .query = if (is_named) trim(condition[word_end..]) else condition, .parent = outer };
+            p.container = inner;
+            try p.ruleList(body, media, layer, depth + 1);
         } else if (std.ascii.eqlIgnoreCase(name, "layer")) {
-            try p.ruleList(body, media, depth + 1);
+            const layer_name = if (condition.len > 0) condition else try std.fmt.allocPrint(p.arena, "#{x}", .{@intFromPtr(body.ptr)});
+            try p.ruleList(body, media, try p.layerNamed(layer_name, layer), depth + 1);
         } else if (std.ascii.eqlIgnoreCase(name, "supports")) {
-            if (supports(condition)) try p.ruleList(body, media, depth + 1);
+            if (supports(condition)) try p.ruleList(body, media, layer, depth + 1);
         }
     }
 };

@@ -953,7 +953,8 @@
       }
     }
     if (!codecs) return "maybe";
-    const known = (c) => /^opus$/i.test(c) || (/^vp9(\.0)?$|^vp09\.00\.\d\d\.08(\.|$)/.test(c) && /^video/i.test(mime));
+    const isVideo = /^video/i.test(mime), isMp4 = /mp4$/i.test(mime);
+    const known = (c) => /^opus$/i.test(c) || (isMp4 && /^mp4a\.40\.0?2$/i.test(c)) || (isVideo && (/^vp9(\.0)?$|^vp09\.00\.\d\d\.08(\.|$)/.test(c) || (isMp4 && /^avc[13]\.(42|4d|64)[0-9a-f]{4}$/i.test(c))));
     return codecs.every(known) ? "probably" : "";
   };
   const mseSupport = (type) => {
@@ -1187,6 +1188,13 @@
     set srcObject(v) { mediaOf(this).srcObject = v ?? null; loadMedia(this); },
     get preload() { return this.getAttribute("preload") ?? "metadata"; }, set preload(v) { this.setAttribute("preload", v); },
   });
+  const { play: playMedia } = HTMLMediaElement.prototype;
+  const controlMedia = (e, action, amount) => {
+    const m = mediaOf(e);
+    if (action === "toggle") { if (m.paused) playMedia.call(e).catch(() => {}); else pauseMedia(e); }
+    else if (action === "mute") { m.muted = !m.muted; setVolume(e); fire(e, "volumechange"); }
+    else if (m.info && m.duration > 0) seekMedia(e, action === "seek" ? amount * m.duration : m.player.time() + amount);
+  };
   for (const k of ["error", "networkState", "currentSrc"]) Object.defineProperty(HTMLMediaElement.prototype, k, { configurable: true, enumerable: true, get() { return mediaOf(this)[k]; } });
   Object.defineProperty(HTMLMediaElement.prototype, "defaultPlaybackRate", { configurable: true, enumerable: true, get() { return mediaOf(this).defaultPlaybackRate; }, set(v) { mediaOf(this).defaultPlaybackRate = Number(v); } });
   Object.defineProperty(HTMLMediaElement.prototype, "preservesPitch", { configurable: true, enumerable: true, get() { return mediaOf(this).preservesPitch; }, set(v) { mediaOf(this).preservesPitch = !!v; } });
@@ -1414,7 +1422,7 @@
   });
 
   return {
-    clone, history, loadMedia, updateMedia,
+    clone, history, loadMedia, updateMedia, controlMedia,
     receive([data, origin, source, ports]) { window.dispatchEvent(new MessageEvent("message", { data, origin, source, ports: ports ? [...ports] : [] })); },
     animation(frames, options) {
       const duration = typeof options === "number" ? options : Number(options?.duration) || 0;

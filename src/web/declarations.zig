@@ -134,18 +134,18 @@ const Declarations = struct {
 };
 
 const other_names = [_][]const u8{
-    "transition",            "transition-property",   "transition-duration", "transition-delay",      "transition-timing-function", "animation",           "animation-name",
-    "animation-duration",    "animation-delay",       "animation-fill-mode", "will-change",           "background-attachment",      "background-clip",     "background-origin",
-    "clip",                  "clip-path",             "contain",             "container-type",        "content-visibility",         "direction",           "font-variant",
-    "font-feature-settings", "font-stretch",          "hyphens",             "isolation",             "line-break",                 "mask",                "mix-blend-mode",
-    "overflow-anchor",       "page-break-after",      "page-break-inside",   "perspective",           "quotes",                     "resize",              "scroll-behavior",
-    "scroll-snap-type",      "stroke-linecap",        "stroke-linejoin",     "stroke-miterlimit",     "stroke-dashoffset",          "tab-size",            "table-layout",
-    "text-shadow",           "text-rendering",        "touch-action",        "unicode-bidi",          "word-spacing",               "writing-mode",        "zoom",
-    "backface-visibility",   "backdrop-filter",       "caret-color",         "color-scheme",          "columns",                    "column-count",        "column-width",
-    "rotate",                "scale",                 "offset",              "paint-order",           "stop-color",                 "stop-opacity",        "vector-effect",
-    "grid",                  "grid-template",         "grid-auto-columns",   "justify-items",         "justify-self",               "list-style-position", "list-style-image",
-    "text-decoration-color", "text-decoration-style", "text-align-last",     "background-position-x", "background-position-y",      "object-position",     "overscroll-behavior",
-    "font-kerning",          "font-variant-numeric",  "text-size-adjust",    "tap-highlight-color",   "font-smoothing",             "scrollbar-width",
+    "transition",            "transition-property", "transition-duration",   "transition-delay",      "transition-timing-function", "animation",           "animation-name",
+    "animation-duration",    "animation-delay",     "animation-fill-mode",   "will-change",           "background-attachment",      "background-clip",     "background-origin",
+    "clip",                  "clip-path",           "contain",               "container-type",        "content-visibility",         "direction",           "font-variant",
+    "font-feature-settings", "font-stretch",        "hyphens",               "isolation",             "line-break",                 "mask",                "mix-blend-mode",
+    "overflow-anchor",       "page-break-after",    "page-break-inside",     "perspective",           "quotes",                     "resize",              "scroll-behavior",
+    "scroll-snap-type",      "stroke-linecap",      "stroke-linejoin",       "stroke-miterlimit",     "stroke-dashoffset",          "tab-size",            "table-layout",
+    "text-shadow",           "text-rendering",      "touch-action",          "unicode-bidi",          "word-spacing",               "writing-mode",        "zoom",
+    "backface-visibility",   "backdrop-filter",     "caret-color",           "color-scheme",          "columns",                    "column-count",        "column-width",
+    "rotate",                "scale",               "offset",                "paint-order",           "stop-color",                 "stop-opacity",        "vector-effect",
+    "grid",                  "grid-template",       "grid-auto-columns",     "justify-items",         "justify-self",               "list-style-position", "list-style-image",
+    "text-decoration-style", "text-align-last",     "background-position-x", "background-position-y", "object-position",            "overscroll-behavior", "font-kerning",
+    "font-variant-numeric",  "text-size-adjust",    "tap-highlight-color",   "font-smoothing",        "scrollbar-width",
 };
 
 fn isOther(name: []const u8) bool {
@@ -312,6 +312,11 @@ fn px(a: Allocator, v: f32) Allocator.Error![]const u8 {
 
 fn lengthText(a: Allocator, l: css.Length, auto: []const u8) Allocator.Error![]const u8 {
     return switch (l) {
+        .intrinsic => |k| switch (k) {
+            .min_content => "min-content",
+            .max_content => "max-content",
+            .fit_content => "fit-content",
+        },
         .auto => auto,
         .value => |v| if (v.percent == 0) px(a, v.px) else if (v.px == 0) std.fmt.allocPrint(a, "{d}%", .{v.percent}) else std.fmt.allocPrint(a, "calc({d}% + {d}px)", .{ v.percent, v.px }),
     };
@@ -357,10 +362,14 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
             .px => |v| px(a, v),
         },
         .text_align => if (s.text_align == .left) "start" else @tagName(s.text_align),
-        .text_decoration, .text_decoration_line => if (s.underline) "underline" else if (s.line_through) "line-through" else "none",
+        .text_decoration, .text_decoration_line => if (s.underline) "underline" else if (s.line_through) "line-through" else if (s.overline) "overline" else "none",
         .text_transform => @tagName(s.text_transform),
         .text_indent => lengthText(a, s.text_indent, "0px"),
         .white_space => keyword(a, @tagName(s.white_space)),
+        .text_decoration_color => colorText(a, s.line_color orelse s.color),
+        .text_decoration_thickness => if (s.line_thickness) |w| px(a, w) else "auto",
+        .text_decoration_skip_ink => if (s.skip_ink) "auto" else "none",
+        .text_underline_offset => if (s.underline_offset) |w| px(a, w) else "auto",
         .letter_spacing => if (s.letter_spacing == 0) "normal" else px(a, s.letter_spacing),
         .vertical_align => keyword(a, @tagName(s.vertical_align)),
         .visibility => if (s.visible) "visible" else "hidden",
