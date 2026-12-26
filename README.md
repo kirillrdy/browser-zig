@@ -40,7 +40,7 @@ pixels wide, and diff it with one from Chromium:
 
 ## Not there yet
 
-- Tabs, a disk cache, the system clipboard, keyboard layouts other than US
+- Tabs, a disk cache, keyboard layouts other than US
 - A JavaScript JIT, most of `Intl`, WebAssembly SIMD and threads
 - WebGL, workers, web sockets, multi-column layout
 - WebP, GIF and AVIF images, fullscreen video, and video or audio other than 8-bit VP9, progressive 8-bit H.264, Opus

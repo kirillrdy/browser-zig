@@ -38,10 +38,16 @@ focused: ?*Page = null,
 clicks: u32 = 0,
 last_click: struct { at: f64 = -1000, x: f32 = 0, y: f32 = 0 } = .{},
 clipboard: std.ArrayList(u8) = .empty,
+copied: bool = false,
 menu: ?*Node = null,
 
 pub fn deinit(i: *Input) void {
     i.clipboard.deinit(i.engine.gpa);
+}
+
+pub fn setClipboard(i: *Input, text: []const u8) !void {
+    i.clipboard.clearRetainingCapacity();
+    try i.clipboard.appendSlice(i.engine.gpa, text);
 }
 
 fn isLive(i: *const Input, page: *const Page) bool {
@@ -619,8 +625,8 @@ fn keyDefault(i: *Input, page: *Page, code: u32, info: keys.Info) Error!bool {
         'c', 'x' => |c| {
             const text = try selectedText(page);
             if (text.len == 0) return true;
-            i.clipboard.clearRetainingCapacity();
-            try i.clipboard.appendSlice(page.engine.gpa, text);
+            try i.setClipboard(text);
+            i.copied = true;
             if (c == 'x' and editable) _ = try editing.delete(page, false);
             return true;
         },

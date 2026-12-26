@@ -58,6 +58,7 @@ pub const Window = struct {
     seat_version: u32 = 0,
     decoration_manager: u32 = 0,
     cursor_manager: u32 = 0,
+    data_manager: u32 = 0,
     surface: u32 = 0,
     xdg_surface: u32 = 0,
     toplevel: u32 = 0,
@@ -66,6 +67,7 @@ pub const Window = struct {
     keyboard: u32 = 0,
     cursor_device: u32 = 0,
     frame_callback: u32 = 0,
+    data_device: u32 = 0,
 
     buffers: std.ArrayList(*Buffer) = .empty,
     width: u32,
@@ -75,9 +77,20 @@ pub const Window = struct {
     scale: u32 = 1,
     configured: bool = false,
     pointer_serial: u32 = 0,
+    key_serial: u32 = 0,
     cursor: ?Cursor = null,
     axis: f32 = 0,
     axis_wheel: f32 = 0,
+
+    clipboard: std.ArrayList(u8) = .empty,
+    sources: std.ArrayList(u32) = .empty,
+    new_offer: Offer = .{},
+    selection: Offer = .{},
+
+    const Offer = struct { id: u32 = 0, text_type: ?usize = null };
+    const text_types = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain" };
+    const max_clipboard = 64 * 1024 * 1024;
+    const clipboard_timeout_ms = 1000;
 
     const display = 1;
 
@@ -99,6 +112,10 @@ pub const Window = struct {
         try w.roundtrip();
         if (w.compositor == 0 or w.shm == 0 or w.wm_base == 0) return error.UnsupportedCompositor;
 
+        if (w.data_manager != 0 and w.seat != 0) {
+            w.data_device = try w.newId();
+            try w.request(w.data_manager, 1, .{ w.data_device, w.seat });
+        }
         w.surface = try w.newId();
         try w.request(w.compositor, 0, .{w.surface});
         w.xdg_surface = try w.newId();
@@ -131,6 +148,8 @@ pub const Window = struct {
         w.in_fds.deinit(w.gpa);
         w.events.deinit(w.gpa);
         w.free_ids.deinit(w.gpa);
+        w.clipboard.deinit(w.gpa);
+        w.sources.deinit(w.gpa);
         w.gpa.destroy(w);
     }
 
@@ -150,6 +169,71 @@ pub const Window = struct {
         if (w.cursor == cursor or w.cursor_device == 0) return;
         w.cursor = cursor;
         try w.request(w.cursor_device, 1, .{ w.pointer_serial, @as(u32, @backingInt(cursor)) });
+    }
+
+    pub fn copy(w: *Window, text: []const u8) !void {
+        try w.clipboard.ensureTotalCapacity(w.gpa, text.len);
+        w.clipboard.clearRetainingCapacity();
+        w.clipboard.appendSliceAssumeCapacity(text);
+        if (w.data_device == 0) return;
+        const source = try w.newId();
+        try w.sources.append(w.gpa, source);
+        try w.request(w.data_manager, 0, .{source});
+        for (text_types) |t| try w.request(source, 0, .{t});
+        try w.request(w.data_device, 1, .{ source, w.key_serial });
+    }
+
+    pub fn paste(w: *Window) ![]const u8 {
+        if (w.data_device == 0 or w.sources.items.len > 0) return w.clipboard.items;
+        w.clipboard.clearRetainingCapacity();
+        const text_type = w.selection.text_type orelse return "";
+        var pipe: [2]posix.fd_t = undefined;
+        if (linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SystemResources;
+        defer _ = linux.close(pipe[0]);
+        {
+            errdefer _ = linux.close(pipe[1]);
+            try w.out_fds.ensureUnusedCapacity(w.gpa, 1);
+            try w.request(w.selection.id, 1, .{text_types[text_type]});
+        }
+        w.out_fds.appendAssumeCapacity(pipe[1]);
+        try w.flush();
+        if (!try w.readClipboard(pipe[0]) or !std.unicode.utf8ValidateSlice(w.clipboard.items)) w.clipboard.clearRetainingCapacity();
+        return w.clipboard.items;
+    }
+
+    fn readClipboard(w: *Window, fd: posix.fd_t) !bool {
+        const deadline = Io.Clock.awake.now(w.io).toMilliseconds() + clipboard_timeout_ms;
+        while (w.clipboard.items.len < max_clipboard) {
+            const left = deadline - Io.Clock.awake.now(w.io).toMilliseconds();
+            var poll = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN }};
+            if (left <= 0 or try posix.poll(&poll, @intCast(left)) == 0) return false;
+            try w.clipboard.ensureUnusedCapacity(w.gpa, 16 * 1024);
+            const space = w.clipboard.unusedCapacitySlice();
+            const rc = linux.read(fd, space.ptr, space.len);
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc == 0) return true,
+                .INTR => continue,
+                else => return false,
+            }
+            w.clipboard.items.len += rc;
+        }
+        return false;
+    }
+
+    fn writeClipboard(w: *Window, fd: posix.fd_t) !void {
+        const deadline = Io.Clock.awake.now(w.io).toMilliseconds() + clipboard_timeout_ms;
+        var rest: []const u8 = w.clipboard.items;
+        while (rest.len > 0) {
+            const left = deadline - Io.Clock.awake.now(w.io).toMilliseconds();
+            var poll = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT }};
+            if (left <= 0 or try posix.poll(&poll, @intCast(left)) == 0) return;
+            const rc = linux.write(fd, rest.ptr, @min(rest.len, 4096));
+            switch (linux.errno(rc)) {
+                .SUCCESS => rest = rest[rc..],
+                .INTR => {},
+                else => return,
+            }
+        }
     }
 
     pub fn acquire(w: *Window) !?*Buffer {
@@ -421,9 +505,52 @@ pub const Window = struct {
             try w.pointerEvent(opcode, args);
         } else if (object == w.keyboard) {
             try w.keyboardEvent(opcode, args);
+        } else if (object == w.data_device) {
+            try w.dataDeviceEvent(opcode, args);
+        } else if (object == w.new_offer.id) {
+            if (opcode == 0) {
+                const name = try args.string();
+                for (text_types[0 .. w.new_offer.text_type orelse text_types.len], 0..) |t, i| {
+                    if (std.mem.eql(u8, name, t)) w.new_offer.text_type = i;
+                }
+            }
+        } else if (std.mem.findScalar(u32, w.sources.items, object)) |i| switch (opcode) {
+            1 => {
+                if (w.in_fds.items.len == 0) return error.WaylandProtocol;
+                const fd = w.in_fds.orderedRemove(0);
+                defer _ = linux.close(fd);
+                try w.writeClipboard(fd);
+            },
+            2 => {
+                try w.request(object, 1, .{});
+                _ = w.sources.swapRemove(i);
+            },
+            else => {},
         } else for (w.buffers.items) |b| {
             if (b.id == object) b.busy = false;
         }
+    }
+
+    fn dataDeviceEvent(w: *Window, opcode: u16, args: *Args) !void {
+        switch (opcode) {
+            0 => {
+                try w.dropOffer(&w.new_offer);
+                w.new_offer = .{ .id = try args.uint() };
+            },
+            1 => try w.dropOffer(&w.new_offer),
+            5 => {
+                try w.dropOffer(&w.selection);
+                if (try args.uint() == 0) return;
+                w.selection = w.new_offer;
+                w.new_offer = .{};
+            },
+            else => {},
+        }
+    }
+
+    fn dropOffer(w: *Window, offer: *Offer) !void {
+        if (offer.id != 0) try w.request(offer.id, 2, .{});
+        offer.* = .{};
     }
 
     fn global(w: *Window, args: *Args) !void {
@@ -438,6 +565,7 @@ pub const Window = struct {
             .{ "wl_seat", &w.seat, 8 },
             .{ "zxdg_decoration_manager_v1", &w.decoration_manager, 1 },
             .{ "wp_cursor_shape_manager_v1", &w.cursor_manager, 1 },
+            .{ "wl_data_device_manager", &w.data_manager, 1 },
         }) |known| {
             const wanted, const id, const max_version = known;
             if (!std.mem.eql(u8, interface, wanted) or id.* != 0) continue;
@@ -528,7 +656,7 @@ pub const Window = struct {
             },
             2 => try w.emit(.keyboard_leave),
             3 => {
-                _ = try args.uint();
+                w.key_serial = try args.uint();
                 _ = try args.uint();
                 const code = try args.uint();
                 const state = try args.uint();

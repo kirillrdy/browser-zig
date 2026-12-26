@@ -483,7 +483,12 @@ fn keyPressed(b: *Browser, code: u32, repeat: bool) !void {
     if (code == keys.f5) return b.reload();
     if (b.address_focused) return b.addressKey(code);
     if (code == keys.esc and b.next != null) b.stopLoading();
+    if (m.ctrl and keys.character(code, false) == 'v') try b.input.setClipboard(try b.window.paste());
     _ = try b.input.key(code, true, repeat);
+    if (b.input.copied) {
+        b.input.copied = false;
+        try b.window.copy(b.input.clipboard.items);
+    }
 }
 
 fn setZoom(b: *Browser, zoom: f32) !void {
@@ -526,8 +531,38 @@ fn addressKey(b: *Browser, code: u32) !void {
         keys.right => b.address.move(.forward),
         keys.home => b.address.moveTo(0),
         keys.end => b.address.moveTo(b.address.text.items.len),
-        else => if (!b.modifiers.ctrl) if (keys.character(code, b.modifiers.shift)) |c| try b.address.insert(b.gpa, c),
+        else => {
+            const c = keys.character(code, b.modifiers.shift and !b.modifiers.ctrl) orelse return;
+            if (!b.modifiers.ctrl) return b.address.insert(b.gpa, &.{c});
+            switch (c) {
+                'a' => b.address.all_selected = b.address.text.items.len > 0,
+                'c', 'x' => if (b.address.all_selected and b.address.text.items.len > 0) {
+                    try b.window.copy(b.address.text.items);
+                    if (c == 'x') b.address.clear();
+                },
+                'v' => {
+                    const line = try singleLine(b.gpa, try b.window.paste());
+                    defer b.gpa.free(line);
+                    if (line.len > 0) try b.address.insert(b.gpa, line);
+                },
+                else => {},
+            }
+        },
     }
+}
+
+fn singleLine(gpa: Allocator, text: []const u8) ![]u8 {
+    var line: std.ArrayList(u8) = .empty;
+    errdefer line.deinit(gpa);
+    var rest = std.mem.trim(u8, text, &std.ascii.whitespace);
+    while (rest.len > 0) {
+        const end = std.mem.findAny(u8, rest, &std.ascii.whitespace) orelse rest.len;
+        for (rest[0..end]) |c| if (!std.ascii.isControl(c)) try line.append(gpa, c);
+        const next = std.mem.findNonePos(u8, rest, end, &std.ascii.whitespace) orelse rest.len;
+        if (next > end and std.mem.findAny(u8, rest[end..next], "\r\n") == null) try line.append(gpa, ' ');
+        rest = rest[next..];
+    }
+    return line.toOwnedSlice(gpa);
 }
 
 const TextField = struct {
@@ -544,10 +579,10 @@ const TextField = struct {
         f.cursor = text.len;
     }
 
-    fn insert(f: *TextField, gpa: Allocator, c: u8) !void {
+    fn insert(f: *TextField, gpa: Allocator, text: []const u8) !void {
         if (f.all_selected) f.clear();
-        try f.text.insert(gpa, f.cursor, c);
-        f.cursor += 1;
+        try f.text.insertSlice(gpa, f.cursor, text);
+        f.cursor += text.len;
     }
 
     fn clear(f: *TextField) void {
@@ -716,12 +751,27 @@ test TextField {
     f.move(.backward);
     f.erase(.backward);
     try std.testing.expectEqualStrings("ab", f.text.items);
-    try f.insert(gpa, 'x');
+    try f.insert(gpa, "x");
     f.moveTo(0);
     f.erase(.forward);
     f.erase(.backward);
     try std.testing.expectEqualStrings("xb", f.text.items);
     f.all_selected = true;
-    try f.insert(gpa, 'z');
-    try std.testing.expectEqualStrings("z", f.text.items);
+    try f.insert(gpa, "z\u{e9}");
+    try f.insert(gpa, "y");
+    try std.testing.expectEqualStrings("z\u{e9}y", f.text.items);
+}
+
+test singleLine {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ " https://ziglang.org/\n", "https://ziglang.org/" },
+        .{ "https://ziglang.org/\r\n  learn/", "https://ziglang.org/learn/" },
+        .{ "two \t words\x00", "two words" },
+        .{ " \n", "" },
+    }) |case| {
+        const line = try singleLine(gpa, case[0]);
+        defer gpa.free(line);
+        try std.testing.expectEqualStrings(case[1], line);
+    }
 }
