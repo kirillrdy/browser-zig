@@ -69,7 +69,7 @@ const Navigation = union(enum) {
 
 const Target = enum { address, scrollbar, content, menu };
 
-pub fn run(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, cookies_path: ?[]const u8, url: []const u8) !void {
+pub fn run(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, cookies_path: ?[]const u8, url: []const u8) !void {
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
     const wake: posix.fd_t = @intCast(rc);

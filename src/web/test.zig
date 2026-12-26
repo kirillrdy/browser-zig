@@ -5,6 +5,7 @@ const Page = @import("../Page.zig");
 const geometry = @import("geometry.zig");
 const Painter = @import("../paint.zig").Painter;
 const keys = @import("../keys.zig");
+const net = @import("../net.zig");
 const Engine = @import("Engine.zig");
 const Input = @import("input.zig");
 
@@ -13,7 +14,7 @@ const io = std.testing.io;
 
 const Harness = struct {
     environ: std.process.Environ.Map,
-    client: std.http.Client,
+    client: net.Pool,
     lib: *Library,
     engine: *Engine,
     input: Input,
@@ -23,7 +24,7 @@ const Harness = struct {
         errdefer gpa.destroy(h);
         h.environ = .init(gpa);
         errdefer h.environ.deinit();
-        h.client = .{ .allocator = gpa, .io = io };
+        h.client = .init(gpa, io);
         h.lib = Library.init(gpa, io, &h.environ) catch return error.SkipZigTest;
         errdefer h.lib.deinit();
         h.engine = try .create(gpa, io, &h.client, h.lib, null);

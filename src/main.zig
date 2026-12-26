@@ -35,14 +35,14 @@ pub fn main(init: std.process.Init) !void {
     const url = try net.fromUserInput(gpa, io, input);
     defer gpa.free(url);
 
-    var client: std.http.Client = .{ .allocator = gpa, .io = io, .read_buffer_size = 64 * 1024 };
+    var client: net.Pool = .init(gpa, io);
     defer client.deinit();
-    defer for ([_]?*std.http.Client.Proxy{ client.http_proxy, client.https_proxy }) |proxy| if (proxy) |p| {
+    defer for ([_]?*std.http.Client.Proxy{ client.http.http_proxy, client.http.https_proxy }) |proxy| if (proxy) |p| {
         if (p.authorization) |a| gpa.free(a);
         gpa.free(p.host.bytes);
         gpa.destroy(p);
     };
-    try client.initDefaultProxies(gpa, init.environ_map);
+    try client.http.initDefaultProxies(gpa, init.environ_map);
 
     const lib = try Library.init(gpa, io, init.environ_map);
     defer lib.deinit();
@@ -65,7 +65,7 @@ fn cookiesPath(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) 
     return try std.fs.path.join(gpa, &.{ environ.get("HOME") orelse return null, ".local/share/browser-zig/cookies" });
 }
 
-fn screenshot(gpa: std.mem.Allocator, io: Io, client: *std.http.Client, lib: *Library, url: []const u8, path: []const u8) !void {
+fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, url: []const u8, path: []const u8) !void {
     const viewport: css.Viewport = .{ .width = width, .height = height };
     const engine = try Engine.create(gpa, io, client, lib, null);
     defer engine.destroy();
@@ -103,6 +103,9 @@ fn screenshot(gpa: std.mem.Allocator, io: Io, client: *std.http.Client, lib: *Li
 
 test {
     _ = @import("base64.zig");
+    _ = @import("net/Http2.zig");
+    _ = @import("net/Tls.zig");
+    _ = @import("net/hpack.zig");
     _ = @import("dom.zig");
     _ = @import("html/entities.zig");
     _ = @import("html/Tokenizer.zig");

@@ -27,7 +27,7 @@ const Engine = @This();
 
 gpa: Allocator,
 io: Io,
-client: *std.http.Client,
+client: *net.Pool,
 lib: *Library,
 vm: *Vm,
 wake: ?std.posix.fd_t,
@@ -202,7 +202,7 @@ const ScriptRequest = struct {
 const ua_css = @embedFile("../css/ua.css");
 const quirks_css = "table { text-align: left; font-weight: normal; font-style: normal; white-space: normal; line-height: normal }";
 
-pub fn create(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, wake: ?std.posix.fd_t) !*Engine {
+pub fn create(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?std.posix.fd_t) !*Engine {
     const e = try gpa.create(Engine);
     const vm = try Vm.create(gpa);
     e.* = .{

@@ -3,6 +3,7 @@ const base64 = @import("base64.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Cookies = @import("Cookies.zig");
+pub const Pool = @import("net/Pool.zig");
 const url_parser = @import("web/url.zig");
 const Url = url_parser.Url;
 
@@ -31,6 +32,7 @@ pub const Credentials = enum { include, same_origin, omit };
 pub const Post = struct { body: []const u8, content_type: []const u8 };
 
 const max_body = 32 << 20;
+const user_agent = "Mozilla/5.0 (X11; Linux x86_64) BrowserZig/1.0 Chrome/153.0.0.0 AppleWebKit/537.36 Safari/537.36";
 const max_redirects = 20;
 
 const content_types = [_][2][]const u8{
@@ -55,7 +57,7 @@ fn decodeData(arena: Allocator, url: []const u8) !Response {
     return .{ .url = url, .body = body, .content_type = kind[0 .. kind.len - ";base64".len] };
 }
 
-pub fn send(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, options: Request) !Response {
+pub fn send(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Request) !Response {
     if (std.ascii.startsWithIgnoreCase(options.url, "data:")) return decodeData(arena, options.url);
     if (std.ascii.startsWithIgnoreCase(options.url, "file:")) {
         const uri = std.Uri.parse(options.url) catch return error.InvalidUrl;
@@ -95,7 +97,7 @@ pub fn send(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, opti
 
 const Answer = union(enum) { response: Response, redirect: struct { status: u16, to: []const u8 } };
 
-fn exchange(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, options: Request, url: Url, own: ?*const Url) !Answer {
+fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Request, url: Url, own: ?*const Url) !Answer {
     var plain = url;
     plain.fragment = "";
     const address = try plain.format(arena);
@@ -145,47 +147,26 @@ fn exchange(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, opti
         if (text.len > 0) try headers.append(arena, .{ .name = "cookie", .value = text });
     }
 
-    var request = try client.request(method, uri, .{
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .user_agent = .{ .override = "Mozilla/5.0 (X11; Linux x86_64) BrowserZig/1.0 Chrome/153.0.0.0 AppleWebKit/537.36 Safari/537.36" },
-            .accept_encoding = .{ .override = "gzip, deflate" },
-        },
-        .extra_headers = headers.items,
-    });
-    defer request.deinit();
     const none: ?[]const u8 = if (method.requestHasBody()) "" else null;
-    if (options.body orelse none) |body| try request.sendBodyComplete(try arena.dupe(u8, body)) else try request.sendBodiless();
-    var response = try request.receiveHead(&.{});
+    const reply = try client.send(arena, .{ .method = method, .uri = uri, .headers = headers.items, .user_agent = user_agent, .body = options.body orelse none });
 
-    const status: u16 = @backingInt(response.head.status);
-    const content_type = try arena.dupe(u8, response.head.content_type orelse "");
+    var content_type: []const u8 = "";
+    var location: ?[]const u8 = null;
     var lines: std.ArrayList(u8) = .empty;
-    var it = response.head.iterateHeaders();
-    while (it.next()) |h| {
+    for (reply.headers) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "set-cookie")) {
             if (jar) |c| try c.set(&url, h.value, .{ .site = if (is_same_site) .same else if (options.is_navigation) .link else .cross });
-        } else try lines.print(arena, "{s}: {s}\r\n", .{ h.name, h.value });
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(h.name, "content-type")) content_type = h.value;
+        if (std.ascii.eqlIgnoreCase(h.name, "location")) location = h.value;
+        try lines.print(arena, "{s}: {s}\r\n", .{ h.name, h.value });
     }
-    const location: ?[]const u8 = switch (status) {
-        301, 302, 303, 307, 308 => if (response.head.location) |to| try arena.dupe(u8, to) else null,
-        else => null,
+    if (location) |to| switch (reply.status) {
+        301, 302, 303, 307, 308 => return .{ .redirect = .{ .status = reply.status, .to = to } },
+        else => {},
     };
-    const framed = response.head.content_length != null or response.head.transfer_encoding == .chunked;
-    if (location) |to| {
-        if (framed) _ = response.reader(&.{}).discardRemaining() catch {};
-        return .{ .redirect = .{ .status = status, .to = to } };
-    }
-    const window = try arena.alloc(u8, std.compress.flate.max_window_len);
-    var transfer_buffer: [4096]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const reader = response.readerDecompressing(&transfer_buffer, &decompress, window);
-    const body = reader.allocRemaining(arena, .limited(max_body)) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
-        else => |e| return e,
-    };
-    if (framed and request.reader.state != .ready) _ = request.reader.interface.discardRemaining() catch {};
-    return .{ .response = .{ .url = address, .status = status, .content_type = content_type, .headers = lines.items, .body = body } };
+    return .{ .response = .{ .url = address, .status = reply.status, .content_type = content_type, .headers = lines.items, .body = reply.body } };
 }
 
 pub fn resolve(arena: Allocator, base: []const u8, reference: []const u8) ![]const u8 {
