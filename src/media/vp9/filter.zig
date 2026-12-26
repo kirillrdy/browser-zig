@@ -1,4 +1,3 @@
-//! The filter that smooths the edges between blocks.
 const std = @import("std");
 
 pub const Limits = struct {
@@ -29,7 +28,6 @@ inline fn clampSigned(a: V) V {
     return std.math.clamp(a, all(-128), all(127));
 }
 
-/// Smooths across the middle of `p`, for `taps` 4, 8 or 16. The lines before the edge come first.
 inline fn smooth(comptime taps: usize, p: *[if (taps == 16) 16 else 8]V, limits: Limits) void {
     const m = p.len / 2;
     const p3, const p2, const p1, const p0 = p[m - 4 ..][0..4].*;
@@ -79,7 +77,6 @@ inline fn smooth(comptime taps: usize, p: *[if (taps == 16) 16 else 8]V, limits:
     }
 }
 
-/// Filters 8 pixels along the edge above `at`.
 pub fn horizontal(comptime taps: usize, at: [*]u8, stride: usize, limits: Limits) void {
     const n = if (taps == 16) 16 else 8;
     const first = at - n / 2 * stride;
@@ -90,7 +87,6 @@ pub fn horizontal(comptime taps: usize, at: [*]u8, stride: usize, limits: Limits
     for (p[n / 2 - reach .. n / 2 + reach], n / 2 - reach..) |v, i| first[i * stride ..][0..8].* = @as(@Vector(8, u8), @intCast(v));
 }
 
-/// Filters 8 pixels along the edge to the left of `at`.
 pub fn vertical(comptime taps: usize, at: [*]u8, stride: usize, limits: Limits) void {
     const n = if (taps == 16) 16 else 8;
     const first = at - n / 2;

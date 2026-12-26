@@ -12,7 +12,6 @@ const Module = @This();
 arena: std.heap.ArenaAllocator,
 types: []const u32 = &.{},
 imports: []const Import = &.{},
-/// Indices into the shared types, imports first, as in all of these.
 functions: []const u32 = &.{},
 tables: []const TableType = &.{},
 memories: []const Limits = &.{},
@@ -26,7 +25,6 @@ data: []const Data = &.{},
 data_count: ?u32 = null,
 bodies: []const code.Code = &.{},
 customs: []const Custom = &.{},
-/// Functions that ref.func may name.
 declared: std.DynamicBitSetUnmanaged = .{},
 
 pub const page_size = 1 << 16;
@@ -57,7 +55,6 @@ pub const Constant = union(enum) {
     value: u64,
     global: u32,
     function: u32,
-    /// Operands before operators
     expression: []const Step,
 
     pub const Step = union(enum) { operand: Constant, operator: code.Numeric };
@@ -76,7 +73,6 @@ pub const Data = struct {
 
 pub const Error = Reader.Error;
 
-/// The bits of a null reference: function references are pointers, external ones JavaScript values.
 pub fn nullOf(t: ValType) u64 {
     return if (t == .externref) @backingInt(@import("../js/value.zig").Value.null) else 0;
 }
@@ -196,7 +192,6 @@ const Parser = struct {
         return n;
     }
 
-    /// Makes room for more items after the imported ones.
     fn grow(p: *Parser, T: type, list: *[]const T, more: usize) Allocator.Error![]T {
         const new = try p.a.alloc(T, list.len + more);
         @memcpy(new[0..list.len], list.*);

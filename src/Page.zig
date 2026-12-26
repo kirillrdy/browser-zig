@@ -89,7 +89,6 @@ needs_rules: bool = true,
 needs_style: bool = true,
 needs_layout: bool = true,
 needs_paint: bool = true,
-/// Videos have changed, and nothing else.
 has_new_frame: bool = false,
 rebuild: bool = true,
 title_changed: bool = false,
@@ -268,14 +267,12 @@ pub fn readyState(page: *const Page) []const u8 {
     };
 }
 
-/// The address that decides the origin: a frame without one of its own has that of its parent.
 pub fn ownUrl(page: *const Page) []const u8 {
     var p = page;
     while (std.mem.startsWith(u8, p.url, "about:")) p = p.parent orelse break;
     return p.url;
 }
 
-/// Whether the page is inside one of another site.
 pub fn isThirdParty(page: *const Page) Allocator.Error!bool {
     if (page.parent == null) return false;
     const a = page.engine.scratch.allocator();
@@ -387,7 +384,6 @@ pub fn sheetsChanged(page: *Page) void {
     page.loader.shadow_sheets.clearRetainingCapacity();
 }
 
-/// Style sheets in a shadow tree only affect that tree and its host.
 pub fn sheetsChangedAt(page: *Page, node: *Node) void {
     const top = node.topmost();
     if (!top.isShadowRoot()) return page.sheetsChanged();
@@ -699,7 +695,6 @@ pub fn followLink(page: *Page, node: *Node) Error!void {
     try page.targetOf(node).navigateFrom(page, try url.format(page.engine.scratch.allocator()), null, false);
 }
 
-/// The page that a link or form in this page loads into.
 pub fn targetOf(page: *Page, node: *const Node) *Page {
     const name = node.attr("target") orelse return page;
     if (std.ascii.eqlIgnoreCase(name, "_parent")) return page.parent orelse page;

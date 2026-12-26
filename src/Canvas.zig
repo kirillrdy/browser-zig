@@ -463,7 +463,6 @@ fn covered(at: f32, from: f32, to: f32, deviation: f32) f32 {
 
 fn normal(x: f32) f32 {
     const z = @abs(x);
-    // Beyond this, the tail is lost when it is taken from 1.
     if (z > 6) return if (x > 0) 1 else 0;
     const t = 1 / (1 + 0.2316419 * z);
     const tail = 0.3989423 * @exp(-z * z / 2) * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));

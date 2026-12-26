@@ -1,5 +1,3 @@
-//! Draws a frame of a video, scaled.
-
 const std = @import("std");
 const Io = std.Io;
 const Canvas = @import("../Canvas.zig");
@@ -11,7 +9,6 @@ const Ints = @Vector(lanes, i32);
 const Shorts = @Vector(lanes, u16);
 const widest = 16384;
 
-/// How red, green and blue follow from a pixel, in 1/65536.
 const Matrix = struct {
     black: i32,
     luma: i32,
@@ -44,7 +41,6 @@ const Matrix = struct {
     }
 };
 
-/// Where the pixels of a line come from.
 const Axis = struct {
     size: i64,
     step: i64,
@@ -57,7 +53,6 @@ const Axis = struct {
 
     const Sample = struct { index: u32, share: u16 };
 
-    /// The source pixel and the share of the next one, in 1/256.
     fn at(a: Axis, i: i64) Sample {
         const v = std.math.clamp(a.first + i * a.step, 0, (a.size - 1) << 16);
         return .{ .index = @intCast(v >> 16), .share = @intCast(v >> 8 & 255) };

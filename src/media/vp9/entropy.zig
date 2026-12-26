@@ -1,4 +1,3 @@
-//! The probabilities VP9 codes symbols with, and how they adapt to the symbols of a frame.
 const std = @import("std");
 const tables = @import("tables.zig");
 const BoolReader = @import("BoolReader.zig");
@@ -34,7 +33,6 @@ pub const Probabilities = struct {
     comp_ref: [5]u8 = tables.comp_ref,
     single_ref: [5][2]u8 = tables.single_ref,
     interp: [4][2]u8 = tables.interp,
-    /// Indexed by the largest transform of the block less one, then by context.
     tx: [3][2][3]u8 = .{ .{ .{ 100, 0, 0 }, .{ 66, 0, 0 } }, .{ .{ 20, 152, 0 }, .{ 15, 101, 0 } }, .{ .{ 3, 136, 37 }, .{ 5, 52, 13 } } },
     skip: [3]u8 = .{ 192, 128, 64 },
     joints: [3]u8 = .{ 32, 64, 96 },
@@ -54,7 +52,6 @@ pub const ComponentCounts = struct {
     class0_high: [2]u32,
     high: [2]u32,
 
-    /// Counts the difference between a motion vector and its prediction.
     pub fn add(c: *ComponentCounts, difference: i32) void {
         c.sign[@intFromBool(difference < 0)] += 1;
         const z: u32 = @abs(difference) - 1;
@@ -76,9 +73,7 @@ pub const ComponentCounts = struct {
 };
 
 pub const Counts = struct {
-    /// Zero, one, larger tokens and the end of the block.
     coefficients: [4][2][2][6][6][4]u32,
-    /// How often the end of the block was a possibility.
     ends: [4][2][2][6][6]u32,
     y_mode: [4][10]u32,
     uv_mode: [10][10]u32,
@@ -173,7 +168,6 @@ pub fn adaptModes(new: *Probabilities, old: *const Probabilities, counts: *const
     }
 }
 
-/// Reads a change to a probability, if there is one.
 pub fn update(r: *BoolReader, p: *u8) void {
     if (r.read(252) == 0) return;
     const delta: usize = if (r.bit() == 0) r.literal(4) else if (r.bit() == 0) r.literal(4) + 16 else if (r.bit() == 0) r.literal(5) + 32 else blk: {
@@ -185,7 +179,6 @@ pub fn update(r: *BoolReader, p: *u8) void {
     p.* = @intCast(if (m << 1 <= 255) 1 + recenter(v, m) else 255 - recenter(v, 254 - m));
 }
 
-/// Coarse steps come first, as they are the shortest to code.
 const deltas: [255]u8 = blk: {
     @setEvalBranchQuota(5000);
     var out: [255]u8 = undefined;

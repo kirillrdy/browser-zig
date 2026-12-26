@@ -1,5 +1,3 @@
-//! What the media elements of the prelude are made of: buffers that scripts append WebM to, and a player.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Page = @import("../Page.zig");
@@ -66,11 +64,9 @@ pub const Media = struct {
     object: *Object,
     player: *Player,
     buffers: std.ArrayList(Buffer) = .empty,
-    /// When the script wants to look at the state again.
     due: ?f64 = null,
     limit: ?i64 = null,
     size: [2]u32 = .{ 0, 0 },
-    /// The script to call when a file has arrived.
     loaded: Value = .undefined,
 
     pub fn deinit(m: *Media) void {
@@ -169,14 +165,12 @@ pub fn naturalSize(n: *const Node) svg.Size {
     return .{ .width = width, .height = height, .ratio = width / height };
 }
 
-/// Loads the source of an element. Without `restart`, one that it already has is kept.
 pub fn startLoading(page: *Page, node: *Node, restart: bool) Error!void {
     if (!node.document.has_view) return;
     const vm = page.engine.vm;
     _ = try page.engine.callback(try vm.getNamed(page.prelude, "loadMedia"), .undefined, &.{ try b.wrap(node), .boolean(restart) });
 }
 
-/// Shows the frames that are due, and tells the scripts of elements about changes.
 pub fn update(e: *Engine) Error!void {
     var i: usize = 0;
     while (i < e.pages.items.len) : (i += 1) {
@@ -236,7 +230,6 @@ fn bufferOf(vm: *Vm, c: *const Call) Error!?*Buffer {
     return if (x.is_removed) null else x;
 }
 
-/// Nanoseconds from a number of seconds.
 fn timeArg(vm: *Vm, c: *const Call, i: usize) Error!i64 {
     const s = try vm.toNumber(c.arg(i));
     if (std.math.isNan(s)) return 0;
@@ -285,7 +278,6 @@ fn reset(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
-/// Loads a whole file, then calls the function with whether it can be played.
 fn load(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     const url = try b.string(vm, c.arg(0));
@@ -335,7 +327,6 @@ fn removeBuffer(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
-/// Returns whether there was a description of the tracks, or null if the data is broken.
 fn append(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     const x = try bufferOf(vm, c) orelse return .null;
@@ -358,7 +349,6 @@ fn getInfo(vm: *Vm, c: *const Call) Error!Value {
     return .object(try vm.newArray(&.{ .number(duration), .boolean(x.has_video), .boolean(x.has_audio), .number(size[0]), .number(size[1]) }));
 }
 
-/// The ranges of time in a buffer, or those that can be played, as a list of starts and ends.
 fn ranges(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     const a = b.scratch(vm);
@@ -465,7 +455,6 @@ fn seek(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
-/// Lets the time run up to a limit, or stops it.
 fn run(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     const running = c.arg(0).truthy();
@@ -491,7 +480,6 @@ fn getState(vm: *Vm, c: *const Call) Error!Value {
     return .object(try vm.newArray(&.{ .boolean(p.hasPicture()), .number(m.size[0]), .number(m.size[1]), .number(p.total), .number(p.dropped), .boolean(p.failed) }));
 }
 
-/// Calls `updateMedia` after some milliseconds.
 fn wakeIn(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     const at = m.page.engine.now() + try b.float(vm, c.arg(0));

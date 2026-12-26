@@ -36,7 +36,6 @@ pub fn main(init: std.process.Init) !void {
     const url = try net.fromUserInput(gpa, io, input);
     defer gpa.free(url);
 
-    // Sites that sign users in send more headers than fit in the default size.
     var client: std.http.Client = .{ .allocator = gpa, .io = io, .read_buffer_size = 64 * 1024 };
     defer client.deinit();
     defer for ([_]?*std.http.Client.Proxy{ client.http_proxy, client.https_proxy }) |proxy| if (proxy) |p| {

@@ -19,17 +19,13 @@ pub const Request = struct {
     method: []const u8 = "GET",
     body: ?[]const u8 = null,
     headers: []const std.http.Header = &.{},
-    /// The address of the page that asks, or null if the user does.
     initiator: ?[]const u8 = null,
-    /// Whether the page that asks is inside one of another site.
     is_third_party: bool = false,
-    /// Whether the response replaces the whole page.
     is_navigation: bool = false,
     is_script: bool = false,
     credentials: Credentials = .include,
 };
 
-/// Which requests carry cookies.
 pub const Credentials = enum { include, same_origin, omit };
 
 pub const Post = struct { body: []const u8, content_type: []const u8 };
@@ -99,7 +95,6 @@ pub fn send(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, opti
 
 const Answer = union(enum) { response: Response, redirect: struct { status: u16, to: []const u8 } };
 
-/// Sends one request, without following redirects.
 fn exchange(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, options: Request, url: Url, own: ?*const Url) !Answer {
     var plain = url;
     plain.fragment = "";
@@ -168,7 +163,6 @@ fn exchange(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, opti
     var lines: std.ArrayList(u8) = .empty;
     var it = response.head.iterateHeaders();
     while (it.next()) |h| {
-        // Scripts must not see these.
         if (std.ascii.eqlIgnoreCase(h.name, "set-cookie")) {
             if (jar) |c| try c.set(&url, h.value, .{ .site = if (is_same_site) .same else if (options.is_navigation) .link else .cross });
         } else try lines.print(arena, "{s}: {s}\r\n", .{ h.name, h.value });
@@ -179,7 +173,6 @@ fn exchange(arena: Allocator, client: *std.http.Client, cookies: ?*Cookies, opti
     };
     const framed = response.head.content_length != null or response.head.transfer_encoding == .chunked;
     if (location) |to| {
-        // A connection whose response has been read can be used again.
         if (framed) _ = response.reader(&.{}).discardRemaining() catch {};
         return .{ .redirect = .{ .status = status, .to = to } };
     }

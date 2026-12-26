@@ -465,7 +465,6 @@ fn load(c: *Compiler, name: []const u8, dst: Register, quiet: bool) Error!void {
     return c.loadWithThis(name, dst, null, quiet);
 }
 
-/// Leaves the object of a `with` statement and the key in registers, and jumps when it has no such property.
 fn lookUpWith(c: *Compiler, with: Reference, name: []const u8, missing: *Jumps) Error!struct { Register, Register } {
     const o = try c.withObject(with);
     const has = c.temp();

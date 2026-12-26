@@ -77,7 +77,6 @@ pub const Buffer = struct {
     max_length: ?usize = null,
     detached: bool = false,
     shared: bool = false,
-    /// The WebAssembly memory that the bytes belong to
     owner: ?*anyopaque = null,
 
     pub fn trace(b: *Buffer, h: *Heap) void {
@@ -229,7 +228,6 @@ fn allocate(vm: *Vm, length: usize, max: ?usize, prototype: *Object, shared: boo
     return vm.newCellObject(prototype, .array_buffer, b);
 }
 
-/// A buffer over the memory of a cell, which stays alive with it.
 pub fn borrowedBuffer(vm: *Vm, memory: []align(8) u8, owner: *anyopaque) Error!*Object {
     const b = try vm.heap.create(Buffer);
     b.* = .{ .memory = memory, .length = memory.len, .owner = owner };

@@ -1,5 +1,3 @@
-//! Plays sound through the native protocol of PulseAudio, which PipeWire speaks as well.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -32,7 +30,6 @@ const none = std.math.maxInt(u32);
 const latency = rate / 10 * frame_size;
 
 pub const Position = struct {
-    /// How many samples of the stream have been heard.
     heard: i64,
     is_playing: bool,
 };
@@ -44,9 +41,7 @@ in: std.ArrayList(u8) = .empty,
 out: std.ArrayList(u8) = .empty,
 serial: u32 = 0,
 stream: ?u32 = null,
-/// How many bytes the server wants.
 wanted: usize = 0,
-/// The number of the unanswered question for the latency.
 question: ?u32 = null,
 position: ?Position = null,
 
@@ -76,7 +71,6 @@ pub fn handle(p: *const PulseAudio) posix.fd_t {
     return p.connection.socket.handle;
 }
 
-/// Starts a new stream of stereo sound, forgetting what the previous one has not played yet.
 pub fn start(p: *PulseAudio, paused: bool) Error!void {
     try p.stop();
     var m = try p.begin(.create_playback_stream);
@@ -132,7 +126,6 @@ pub fn write(p: *PulseAudio, samples: []const [2]f32) Error!void {
     p.wanted -|= data.len;
 }
 
-/// Asks for the position, which `receive` stores once the answer arrives.
 pub fn askPosition(p: *PulseAudio) Error!void {
     if (p.question != null) return;
     var m = try p.begin(.get_playback_latency);
@@ -142,13 +135,11 @@ pub fn askPosition(p: *PulseAudio) Error!void {
     try m.finish();
 }
 
-/// Handles what the server has sent so far.
 pub fn receive(p: *PulseAudio) Error!void {
     while (try p.read(linux.MSG.DONTWAIT)) {}
     while (try p.message()) |m| _ = try p.dispatch(m.command, m.serial, m.content);
 }
 
-/// Returns false when there is nothing to read.
 fn read(p: *PulseAudio, flags: u32) Error!bool {
     try p.in.ensureUnusedCapacity(p.gpa, 4096);
     const space = p.in.unusedCapacitySlice();
@@ -181,7 +172,6 @@ fn send(p: *PulseAudio, data: []const u8) Error!void {
 
 const Message = struct { command: Command, serial: u32, content: Reader };
 
-/// Takes the next message. What it holds is valid until more is read.
 fn message(p: *PulseAudio) Error!?Message {
     while (p.in.items.len >= 20) {
         const length = std.mem.readInt(u32, p.in.items[0..4], .big);
@@ -224,7 +214,6 @@ fn dispatch(p: *PulseAudio, command: Command, serial: u32, content: Reader) Erro
     }
 }
 
-/// Sends a question and waits for its answer.
 fn ask(p: *PulseAudio, m: Writer) Error!Reader {
     const serial = p.serial;
     try m.finish();

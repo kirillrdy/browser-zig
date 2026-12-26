@@ -1,5 +1,3 @@
-//! The cookies of all sites, which requests on background tasks and scripts share.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -11,9 +9,7 @@ const Cookies = @This();
 gpa: Allocator,
 io: Io,
 mutex: Io.Mutex = .init,
-/// From the oldest to the newest.
 list: std.ArrayList(Cookie) = .empty,
-/// Where to keep the cookies that outlive the browser, if anywhere.
 path: ?[]const u8 = null,
 changed: bool = false,
 
@@ -23,13 +19,11 @@ const max_size = 4096;
 const SameSite = enum { none, lax, strict };
 
 const Cookie = struct {
-    /// Holds the strings.
     bytes: []const u8,
     domain: []const u8,
     path: []const u8,
     name: []const u8,
     value: []const u8,
-    /// In seconds since 1970, or null to last until the browser quits.
     expires: ?i64,
     host_only: bool,
     secure: bool,
@@ -54,7 +48,6 @@ const Cookie = struct {
 };
 
 pub const Access = struct {
-    /// How what asks relates to the address: `link` is another site that leads the user there.
     site: enum { same, link, cross } = .same,
     is_script: bool = false,
 };
@@ -68,7 +61,6 @@ fn seconds(io: Io) i64 {
     return @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 }
 
-/// The cookies for an address, as in the header of a request.
 pub fn get(c: *Cookies, a: Allocator, url: *const Url, access: Access) Allocator.Error![]const u8 {
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
@@ -89,7 +81,6 @@ fn isMoreSpecific(_: void, x: *const Cookie, y: *const Cookie) bool {
     return x.path.len > y.path.len;
 }
 
-/// Takes the value of a `Set-Cookie` header, or what a script assigns to `document.cookie`.
 pub fn set(c: *Cookies, url: *const Url, text: []const u8, access: Access) Allocator.Error!void {
     for (text) |x| if (x < 0x20 or x == 0x7F) return;
     const now = seconds(c.io);
@@ -199,7 +190,6 @@ fn remove(c: *Cookies, i: usize) void {
     c.changed = true;
 }
 
-/// Reads the cookies that `save` wrote.
 pub fn load(c: *Cookies) !void {
     const text = Io.Dir.cwd().readFileAlloc(c.io, c.path orelse return, c.gpa, .limited(64 << 20)) catch |err| return if (err == error.FileNotFound) {} else err;
     defer c.gpa.free(text);
@@ -252,7 +242,6 @@ fn write(c: *Cookies, out: *Io.Writer) Io.Writer.Error!void {
     });
 }
 
-/// Writes the cookies that outlive the browser, if any cookie has changed. Only the user may read them.
 pub fn save(c: *Cookies) !void {
     const path = c.path orelse return;
     var text: Io.Writer.Allocating = .init(c.gpa);
@@ -285,7 +274,6 @@ fn isAddress(host: []const u8) bool {
     return true;
 }
 
-/// Whether a host is a subdomain of a domain.
 fn isWithin(host: []const u8, domain: []const u8) bool {
     return host.len > domain.len and std.mem.endsWith(u8, host, domain) and host[host.len - domain.len - 1] == '.' and !isAddress(host);
 }
@@ -301,7 +289,6 @@ const shared_domains = [_][]const u8{
     "pages.dev",   "vercel.app",        "web.app",               "workers.dev",
 };
 
-/// Whether unrelated sites have names under a domain. This covers the common cases of publicsuffix.org.
 fn isPublicSuffix(domain: []const u8) bool {
     const dot = std.mem.findScalar(u8, domain, '.') orelse return true;
     for (shared_domains) |s| if (std.mem.eql(u8, domain, s)) return true;
@@ -312,7 +299,6 @@ fn isPublicSuffix(domain: []const u8) bool {
     return false;
 }
 
-/// The part of a host that belongs to one owner.
 fn siteOf(host: []const u8) []const u8 {
     if (isAddress(host)) return host;
     var site = host;
@@ -324,7 +310,6 @@ pub fn isSameSite(x: *const Url, y: *const Url) bool {
     return x.host.len > 0 and std.mem.eql(u8, x.scheme, y.scheme) and std.mem.eql(u8, siteOf(x.host), siteOf(y.host));
 }
 
-/// Reads any of the ways to write a date in a cookie, like "Wed, 23-Jun-2027 03:41:29 GMT".
 fn parseDate(text: []const u8) ?i64 {
     var time: ?i64 = null;
     var day: ?u32 = null;
@@ -353,7 +338,6 @@ fn parseDate(text: []const u8) ?i64 {
     const m: i64 = month orelse return null;
     const d: i64 = day orelse return null;
     if (y < 1601 or y > 9999 or d < 1 or d > 31) return null;
-    // Counts the days of years that start in March.
     const from = if (m > 2) y else y - 1;
     const days = 365 * from + @divFloor(from, 4) - @divFloor(from, 100) + @divFloor(from, 400) + @divFloor(153 * @mod(m + 9, 12) + 2, 5) + d - 719469;
     return days * std.time.s_per_day + (time orelse return null);

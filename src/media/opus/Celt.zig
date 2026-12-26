@@ -1,4 +1,3 @@
-//! The part of Opus that codes music, and the high frequencies of speech, as a spectrum.
 //! Follows libopus; see its license in tables.zig.
 const std = @import("std");
 const RangeDecoder = @import("RangeDecoder.zig");
@@ -14,9 +13,7 @@ const min_period = 15;
 
 const Bands = [band_count]f32;
 
-/// The signal before the last filter, which reaches back to previous frames.
 signal: [2][history + overlap]f32 = @splat(@splat(0)),
-/// Logarithms of the energy of each band, in this frame and the last two.
 energy: [2]Bands = @splat(@splat(0)),
 energy_1: [2]Bands = @splat(@splat(-28)),
 energy_2: [2]Bands = @splat(@splat(-28)),
@@ -31,8 +28,6 @@ fn width(band: usize) i32 {
     return @as(i32, tables.bands[band + 1]) - tables.bands[band];
 }
 
-/// Decodes a frame of `120 << log` samples in stereo. Of the bands, only those from `start` to
-/// `end` are coded.
 pub fn decode(d: *Celt, r: *RangeDecoder, log: u2, start: usize, end: usize, channels: usize, out: [][2]f32) void {
     const size = @as(usize, overlap) << log;
     std.debug.assert(out.len == size);
@@ -202,7 +197,6 @@ fn readLaplace(r: *RangeDecoder, first: u32, decay: u32) i32 {
     return v;
 }
 
-/// Reads for each band whether to trade resolution in time for resolution in frequency.
 fn readResolution(r: *RangeDecoder, out: *[band_count]i32, log: u2, start: usize, end: usize, transient: bool) void {
     const table = [4][2][2][2]i8{
         .{ .{ .{ 0, -1 }, .{ 0, -1 } }, .{ .{ 0, -1 }, .{ 0, -1 } } },
@@ -231,17 +225,14 @@ fn readResolution(r: *RangeDecoder, out: *[band_count]i32, log: u2, start: usize
     for (start..end) |i| out[i] = choices[choice][@intFromBool(flags[i])];
 }
 
-/// How the bits of a frame are shared out between its bands.
 const Allocation = struct {
     start: usize,
     end: usize,
     log: u2,
     channels: i32,
-    /// In eighths of a bit.
     pulses: [band_count]i32 = @splat(0),
     fine: [band_count]i32 = @splat(0),
     low_priority: [band_count]bool = @splat(false),
-    /// Bands from this one on are only coded once, for both channels.
     intensity: usize = 0,
     dual: bool = false,
     coded: usize = 0,
@@ -355,7 +346,6 @@ const Allocation = struct {
                 break;
             }
             const span = @as(i32, tables.bands[coded]) - tables.bands[start];
-            // The budget may be exceeded here, and the division is one of unsigned numbers.
             const each: i32 = @bitCast(@as(u32, @bitCast(total - sum)) / @as(u32, @intCast(span)));
             const left = (total - sum) -% span *% each;
             const rest = @max(left - (@as(i32, tables.bands[j]) - tables.bands[start]), 0);
@@ -440,7 +430,6 @@ fn fractionMul(a: i32, b: i32) i32 {
     return (16384 + @as(i32, @as(i16, @truncate(a))) * @as(i16, @truncate(b))) >> 15;
 }
 
-/// The cosine as an integer, exactly as the encoder computes it.
 fn exactCos(x: i32) i32 {
     const x2 = (4096 + x * x) >> 13;
     return 1 + (32767 - x2) + fractionMul(x2, -7651 + fractionMul(x2, 8277 + fractionMul(-626, x2)));
@@ -454,7 +443,6 @@ fn exactLogTan(sin: i32, cos: i32) i32 {
     return (log_sin - log_cos) * (1 << 11) + fractionMul(s, fractionMul(s, -2597) + 7932) - fractionMul(c, fractionMul(c, -2597) + 7932);
 }
 
-/// Reads the shape of the spectrum in each band.
 const BandReader = struct {
     r: *RangeDecoder,
     seed: u32,
@@ -475,7 +463,6 @@ const BandReader = struct {
         var dual = a.dual;
         var balance = a.balance;
         const origin = @as(usize, tables.bands[start]) << log;
-        // The bands so far, scaled to a common level, to fill those without any bits.
         var norm: [2][max_frame]f32 = @splat(@splat(0));
         var lowband: usize = 0;
         var update = true;
@@ -540,7 +527,6 @@ const BandReader = struct {
 
     const Split = struct { inverted: bool = false, middle: i32, side: i32, delta: i32, theta: i32, cost: i32 };
 
-    /// Reads the angle between the halves of a band, or between its channels.
     fn readSplit(s: *BandReader, n: usize, b: *i32, blocks: u32, blocks_before: u32, log: i32, stereo: bool, fill: *u32) Split {
         const r = s.r;
         const size: i32 = @intCast(n);
@@ -659,7 +645,6 @@ const BandReader = struct {
         return mask;
     }
 
-    /// Turns the middle and side of a band into left and right.
     fn merge(x: []f32, y: []f32, middle: f32) void {
         var product: f32 = 0;
         var side: f32 = 0;
@@ -822,10 +807,8 @@ const BandReader = struct {
         return if (b - below <= @as(i32, cache[high]) - b) low else high;
     }
 
-    /// Reads which of all the ways to place `k` signed pulses is used.
     fn readPulses(s: *BandReader, x: []f32, k: usize, blocks: u32, gain: f32) u32 {
         const n = x.len;
-        // Row n of the number of ways to place pulses where the first is not negative.
         var row: [130]u32 = undefined;
         row[0] = 0;
         row[1] = 1;
@@ -872,7 +855,6 @@ const BandReader = struct {
         return mask;
     }
 
-    /// Spreads few pulses over their neighbours, so that they sound less like tones.
     fn rotate(s: *const BandReader, x: []f32, k: usize, blocks: u32) void {
         if (2 * k >= x.len or s.spread == .none) return;
         const factor: usize = switch (s.spread) {
@@ -956,7 +938,6 @@ fn normalize(x: []f32, gain: f32) void {
     for (x) |*v| v.* *= g;
 }
 
-/// Puts noise in the short blocks of a transient that got no pulses at all.
 fn fillCollapsed(d: *const Celt, spectrum: *[2][max_frame]f32, masks: *const [band_count][2]u8, a: *const Allocation, seed_before: u32) void {
     var seed = seed_before;
     const channels: usize = @intCast(a.channels);
@@ -1029,7 +1010,6 @@ fn synthesize(d: *Celt, channel: usize, spectrum: *const [max_frame]f32, size: u
     }
 }
 
-/// cos(2 * pi * (i + 1/8) / 1920), of which shorter transforms use every second value and so on.
 const Twiddles = struct {
     fn Table(comptime n: usize) type {
         return struct {
@@ -1052,7 +1032,6 @@ const Twiddles = struct {
 
 const Complex = std.math.Complex(f32);
 
-/// `n` values, `stride` apart, become `n` samples.
 fn inverseMdct(in: []const f32, stride: usize, n: usize, out: []f32) void {
     const t = Twiddles.get(n);
     const quarter = n / 2;
@@ -1069,7 +1048,6 @@ fn inverseMdct(in: []const f32, stride: usize, n: usize, out: []f32) void {
     }
 }
 
-/// e^(-2 * pi * i * k / 480)
 const roots = blk: {
     @setEvalBranchQuota(20000);
     var t: [480]Complex = undefined;
@@ -1080,7 +1058,6 @@ const roots = blk: {
     break :blk t;
 };
 
-/// The discrete Fourier transform of 60, 120, 240 or 480 values.
 fn fourier(z: []Complex) void {
     var other: [480]Complex = undefined;
     var from = z;
@@ -1119,7 +1096,6 @@ fn pass(comptime radix: usize, from: []const Complex, to: []Complex, done: usize
     };
 }
 
-/// Brings out the pitch, changing smoothly from one setting to the next.
 fn combFilter(x: *[history + overlap]f32, at: usize, n: usize, old: Postfilter, new: Postfilter) void {
     if (old.gain == 0 and new.gain == 0) return;
     const taps = [3][3]f32{ .{ 0.3066406250, 0.2170410156, 0.1296386719 }, .{ 0.4638671875, 0.2680664062, 0 }, .{ 0.7998046875, 0.1000976562, 0 } };

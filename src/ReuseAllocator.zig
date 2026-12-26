@@ -1,7 +1,3 @@
-//! Hands what the main thread has freed back to it. Underneath, `std.heap.smp_allocator` takes a lock for each small
-//! allocation, and maps new pages that the kernel has to clear for each large one.
-//! Memory may move between threads: both allocators agree on the size of each piece.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -21,7 +17,6 @@ var small: [max_shift + 1]?*Free = @splat(null);
 var large: [large_count]?*Free = @splat(null);
 var kept: usize = 0;
 
-/// Call this on the main thread, once.
 pub fn init() Allocator {
     is_main = true;
     return .{ .ptr = undefined, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -36,7 +31,6 @@ const Size = union(enum) {
         const least = @max(len, alignment.toByteUnits());
         if (least <= small_limit) return .{ .small = @intCast(@max(min_shift, std.math.log2_int_ceil(usize, least))) };
         if (len > large_limit or alignment.toByteUnits() > std.heap.page_size_min) return .other;
-        // Four sizes for each doubling.
         const shift = std.math.log2_int(usize, len - 1);
         const step = @as(usize, 1) << (shift - 2);
         const quarter = (len - 1 - (@as(usize, 1) << shift)) / step;

@@ -157,7 +157,6 @@ pub fn submit(form: *Node, submitter: ?*Node) Error!void {
     try target.navigateFrom(page, try with_query.format(a), null, false);
 }
 
-/// An attribute of a form, unless the button that submits it has its own.
 fn attributeOf(form: *const Node, submitter: ?*const Node, name: []const u8, own_name: []const u8) ?[]const u8 {
     if (submitter) |s| if (s.attr(own_name)) |v| return v;
     return form.attr(name);

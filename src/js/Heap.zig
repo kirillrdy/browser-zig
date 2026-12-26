@@ -7,9 +7,7 @@ const Heap = @This();
 
 gpa: Allocator,
 blocks: std.AutoArrayHashMapUnmanaged(usize, void) = .empty,
-/// Empty blocks to use again.
 spare: std.ArrayList(*Block) = .empty,
-/// The block of each class that still has cells that were never used.
 open: [class_count]?*Block = @splat(null),
 free_lists: [class_count]?*FreeCell = @splat(null),
 low: usize = std.math.maxInt(usize),
@@ -43,7 +41,6 @@ pub const max_cell = 1024 - @sizeOf(Header);
 const Block = struct {
     cell_size: u32,
     capacity: u32,
-    /// Only this many cells were ever used, the others hold nothing.
     count: u32,
 
     const first = std.mem.alignForward(usize, @sizeOf(Block), cell_unit);
@@ -100,7 +97,6 @@ pub fn createWithTail(h: *Heap, T: type, tail: usize) Allocator.Error!*T {
     return @ptrCast(@alignCast(free));
 }
 
-/// Prepares a few cells at a time, so that they are still in the processor's cache when they are used.
 fn refill(h: *Heap, class: usize) Allocator.Error!*FreeCell {
     @branchHint(.unlikely);
     const block = h.open[class] orelse try h.addBlock(class);

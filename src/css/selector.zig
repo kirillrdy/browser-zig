@@ -398,7 +398,6 @@ pub fn matchesIn(selector: *const Selector, node: *const Node, context: Context)
     return matchFrom(selector.compounds, node, context);
 }
 
-/// Whether the element has the name, id and classes that the compound asks for.
 pub fn mayMatch(compound: *const Compound, node: *const Node) bool {
     for (compound.parts) |*part| switch (part.*) {
         .type, .id, .class => if (!matchSimple(part, node, .{})) return false,

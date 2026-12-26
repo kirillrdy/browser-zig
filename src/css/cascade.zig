@@ -109,26 +109,20 @@ pub const RuleSet = struct {
     classes: std.StringHashMapUnmanaged(Invalidation) = .empty,
     ids: std.StringHashMapUnmanaged(Invalidation) = .empty,
     attributes: std.StringHashMapUnmanaged(Invalidation) = .empty,
-    /// What to restyle for each child when children come or go.
     positions: std.ArrayList(PositionRule) = .empty,
-    /// The same for the parent.
     parents: std.ArrayList(PositionRule) = .empty,
     states: std.ArrayList(StateRule) = .empty,
 };
 
-/// What to restyle when a state such as `:hover` changes on an element that has everything else `compound` asks for.
 const StateRule = struct {
-    /// Null if the state belongs to another element than the one that `effect` starts from.
     compound: ?*const selector.Compound,
     reaches_ancestors: bool,
     source: StateSource,
     effect: Invalidation,
 };
 
-/// Applies to elements that have everything else `compound` asks for, or to all without one.
 const PositionRule = struct { compound: ?*const selector.Compound, effect: Invalidation };
 
-/// What the states of an element depend on.
 pub const StateSource = enum { value, checked, other };
 
 const no_rules: RuleSet = .{};
@@ -409,7 +403,6 @@ fn isPresentational(node: *const Node, name: []const u8) bool {
     return false;
 }
 
-/// Without a source, any state may have changed.
 pub fn stateChanged(c: *Cascade, node: *Node, source: ?StateSource) Allocator.Error!void {
     var it: ?*Node = node;
     while (it) |n| : (it = parentOf(n)) {
@@ -431,7 +424,6 @@ pub fn childrenChanged(c: *Cascade, parent: *Node) Allocator.Error!void {
         if (owner.data == .element) invalidateNode(owner, positionEffect(rules.parents.items, owner));
         if (rules.positions.items.len == 0 or owner.dirty.positions) continue;
         var child = parent.first_child;
-        // Siblings that depend on a child have rules of their own.
         while (child) |n| : (child = n.next) if (n.data == .element) {
             const effect = positionEffect(rules.positions.items, n);
             if (effect.self) n.dirty.style = true;
@@ -498,7 +490,6 @@ fn computeAll(c: *Cascade, node: *Node, parent: *const Style, is_root: bool) All
     return computed;
 }
 
-/// Points equal lists and custom properties of `new` to those of `old`, so that `sameStyle` need not look inside.
 fn shareValues(new: *Style, old: *const Style) void {
     inline for (@typeInfo(Style).@"struct".field_names) |field| shareValue(&@field(new, field), @field(old, field));
 }

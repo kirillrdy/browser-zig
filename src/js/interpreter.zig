@@ -989,7 +989,6 @@ fn execute(vm: *Vm) Error!Value {
     }
 }
 
-/// Pushes a frame for `f.apply(this, list)`, unless that takes more than copying the list.
 fn applyFrame(vm: *Vm, f: *Object, this: Value, list: Value) Error!bool {
     if (f.class != .function) return false;
     const code = f.cell(Closure).code;

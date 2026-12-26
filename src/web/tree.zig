@@ -303,7 +303,6 @@ pub fn insert(vm: *Vm, parent: *Node, child: *Node, before: ?*Node) Error!void {
     try leave(page);
 }
 
-/// Inserts what the parser made of some markup, whose custom elements run even outside the document.
 pub fn insertParsed(vm: *Vm, parent: *Node, fragment: *Node, before: ?*Node) Error!void {
     const page = enter(parent);
     {

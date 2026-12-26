@@ -13,7 +13,6 @@ const Module = @import("Module.zig");
 const Types = @import("Types.zig");
 const page_size = Module.page_size;
 
-/// What all instances of a virtual machine share.
 pub const State = struct {
     types: Types,
     stack: []u64 = &.{},
@@ -31,7 +30,6 @@ pub const State = struct {
     const stack_size = 1 << 20;
     const max_depth = 1 << 16;
 
-    /// Allocated on first use, since most pages run no WebAssembly.
     pub fn prepare(s: *State) Allocator.Error!void {
         if (s.stack.len > 0) return;
         const gpa = s.types.gpa;
@@ -48,7 +46,6 @@ pub const State = struct {
         s.types.deinit();
     }
 
-    /// The stack does not say which slots hold references.
     pub fn trace(s: *State, h: *Heap) void {
         for (s.stack[0..s.top]) |word| h.markConservatively(word);
         for (s.frames[0..s.depth]) |f| h.markCell(f.instance);
@@ -63,7 +60,6 @@ fn traceReference(h: *Heap, t: ValType, bits: u64) void {
     }
 }
 
-/// A module after compilation, as a garbage collected cell.
 pub const Compiled = struct {
     module: Module,
 
@@ -83,7 +79,6 @@ pub const Function = struct {
         wasm: struct { instance: *Instance, body: *const code.Code },
         host: Value,
     },
-    /// What JavaScript sees of it
     object: ?*Object = null,
 
     pub fn trace(f: *Function, h: *Heap) void {
@@ -95,12 +90,10 @@ pub const Function = struct {
     }
 };
 
-/// The address space for the largest size is reserved up front, so that growing never moves the memory.
 pub const Memory = struct {
     region: []align(std.heap.page_size_min) u8,
     pages: u32 = 0,
     max: ?u32,
-    /// The current ArrayBuffer over the memory
     buffer: ?*Object = null,
     object: ?*Object = null,
 
@@ -129,7 +122,6 @@ pub const Memory = struct {
         return m.region[0 .. @as(usize, m.pages) * page_size];
     }
 
-    /// Returns the previous size in pages, or null if there is no room.
     pub fn grow(m: *Memory, h: *Heap, more: u32) ?u32 {
         const before = m.pages;
         const after = @as(u64, before) + more;
@@ -199,11 +191,9 @@ pub const Instance = struct {
     tables: []*Table = &.{},
     globals: []*Global = &.{},
     memory: ?*Memory = null,
-    /// Contents of segments, emptied when they are dropped
     data: [][]const u8 = &.{},
     elements: [][]u64 = &.{},
     exports: ?*Object = null,
-    /// How much of the lists above is filled in, for the collector
     ready: struct { functions: usize = 0, tables: usize = 0, globals: usize = 0, elements: usize = 0 } = .{},
 
     pub fn trace(i: *Instance, h: *Heap) void {

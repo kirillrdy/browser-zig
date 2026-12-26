@@ -1,10 +1,7 @@
-//! The inverse transforms of VP9. They work on several columns at once, in 32 bit integers with
-//! 14 fractional bits in the constants.
 const std = @import("std");
 
 pub const Kind = enum(u2) { dct_dct, adst_dct, dct_adst, adst_adst };
 
-/// round(16384 * cos(i * pi / 64))
 const cos = blk: {
     var c: [33]i32 = undefined;
     for (&c, 0..) |*x, i| x.* = @intFromFloat(@round(16384 * @cos(@as(f64, i) * std.math.pi / 64)));
@@ -23,7 +20,6 @@ inline fn turn(V: type, a: V, x: i32, b: V, y: i32) V {
     return round(weigh(V, a, x, b, y));
 }
 
-/// a * c(i) - b * c(32 - i) and a * c(32 - i) + b * c(i)
 inline fn rotate(V: type, a: V, b: V, comptime i: usize) [2]V {
     return .{ turn(V, a, cos[i], b, -cos[32 - i]), turn(V, a, cos[32 - i], b, cos[i]) };
 }
@@ -50,7 +46,6 @@ inline fn dct(comptime n: usize, V: type, in: [n]V) [n]V {
     return out;
 }
 
-/// `in` are the odd inputs in order.
 inline fn oddPart(comptime n: usize, V: type, in: [n / 2]V) [n / 2]V {
     switch (n) {
         4 => return rotate(V, in[0], in[1], 24),
@@ -246,8 +241,6 @@ inline fn line(comptime n: usize, V: type, comptime is_adst: bool, in: [n]V) [n]
     return if (is_adst) adst(n, V, in) else dct(n, V, in);
 }
 
-/// Adds the inverse transform of `coefficients`, stored column by column, to the picture. Only the
-/// first `used` rows and columns hold coefficients other than zero.
 fn add(comptime n: usize, comptime kind: Kind, coefficients: []const i32, used: usize, out: [*]u8, stride: usize) void {
     const lanes = @min(n, 8);
     const V = @Vector(lanes, i32);
@@ -301,8 +294,6 @@ fn addConstant(comptime n: usize, coefficient: i32, out: [*]u8, stride: usize) v
     }
 }
 
-/// `end` is the number of coefficients coded, in the order of the scan that belongs to `kind`.
-/// Clears the coefficients.
 pub fn inverse(size: u2, kind: Kind, coefficients: *[1024]i32, end: usize, out: [*]u8, stride: usize) void {
     switch (size) {
         inline else => |s| {
@@ -326,7 +317,6 @@ pub fn inverse(size: u2, kind: Kind, coefficients: *[1024]i32, end: usize, out: 
     }
 }
 
-/// The transform of lossless frames.
 pub fn walsh(coefficients: *[1024]i32, out: [*]u8, stride: usize) void {
     var m: [16]i32 = undefined;
     for (0..4) |i| {

@@ -220,7 +220,6 @@ fn reload(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
-/// The page that a history object is of, which need not be the one the calling function is of.
 fn pageOfHistory(vm: *Vm, history: Value) Error!*Page {
     const current = b.pageOf(vm);
     if (try hasHistory(vm, current, history)) return current;
@@ -307,7 +306,6 @@ fn request(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
-/// Whether only the browser may set a header.
 fn isForbidden(name: []const u8) bool {
     for ([_][]const u8{ "connection", "content-length", "cookie", "cookie2", "host", "origin", "referer", "te", "trailer", "transfer-encoding", "upgrade" }) |n| {
         if (std.ascii.eqlIgnoreCase(name, n)) return true;

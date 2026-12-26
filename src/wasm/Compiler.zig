@@ -1,6 +1,3 @@
-//! Validates function bodies and translates them to register instructions in one pass.
-//! Every operand has a slot of its own in the frame, but locals and constants are only copied there
-//! when something needs them to be: a branch, a call, or a write to the local.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const code = @import("code.zig");
@@ -26,11 +23,8 @@ stack: std.ArrayList(Operand) = .empty,
 blocks: std.ArrayList(Block) = .empty,
 out: std.ArrayList(Instruction) = .empty,
 max_height: usize = 0,
-/// How many operands still stand for a local.
 borrowed: usize = 0,
-/// Instructions before this one may be jumped over, so must stay as they are.
 barrier: usize = 0,
-/// Whether the current position can be reached. Nothing is emitted where it cannot.
 live: bool = true,
 
 const Operand = struct {
@@ -47,13 +41,9 @@ const Block = struct {
     params: []const ValType,
     results: []const ValType,
     height: usize,
-    /// Where a loop starts
     start: u32,
-    /// The last of the jumps to the end, which link to one another through x
     jumps: u32 = none,
-    /// The jump to else
     otherwise: u32 = none,
-    /// The rest of the block is unreachable, and the stack has whatever is asked of it.
     polymorphic: bool = false,
     was_live: bool,
 
@@ -123,7 +113,6 @@ fn push(c: *Compiler, t: ValType, at: Operand.At) Error!void {
     c.max_height = @max(c.max_height, c.here());
 }
 
-/// Pushes an operand that lives in its own slot, which is returned.
 fn result(c: *Compiler, t: ValType) Error!u16 {
     try c.push(t, .slot);
     return c.slotOf(c.here() - 1);
@@ -158,7 +147,6 @@ fn popAll(c: *Compiler, types: []const ValType) Error!void {
     }
 }
 
-/// The slot to read an operand from that was just popped off the given position.
 fn read(c: *Compiler, v: Operand, position: usize) Error!u16 {
     switch (v.at) {
         .slot => return c.slotOf(position),
@@ -175,7 +163,6 @@ fn popRead(c: *Compiler, wanted: ValType) Error!u16 {
     return c.read(v, c.here());
 }
 
-/// Pops the three operands of an instruction, given first to last.
 fn popThree(c: *Compiler, types: [3]ValType) Error![3]u16 {
     const z = try c.pop(types[2]);
     const at = c.here();
@@ -191,7 +178,6 @@ fn load(c: *Compiler, slot: u16, k: u64) Error!void {
     try c.emit(i);
 }
 
-/// Copies an operand still on the stack to its own slot.
 fn settle(c: *Compiler, position: usize) Error!void {
     if (!c.live) return;
     const v = &c.stack.items[position];
@@ -215,7 +201,6 @@ fn settleLocals(c: *Compiler) Error!void {
     for (c.stack.items, 0..) |v, i| if (v.at == .local) try c.settle(i);
 }
 
-/// The last instruction, if it does nothing but put a value into the slot.
 fn producer(c: *Compiler, slot: u16) ?*Instruction {
     if (!c.live or c.out.items.len <= c.barrier) return null;
     const i = &c.out.items[c.out.items.len - 1];
@@ -267,7 +252,6 @@ fn numeric(c: *Compiler, n: Numeric) Error!void {
     const at = c.here();
     const x = try c.pop(s.operand);
     if (x.at == .constant and y.at != .constant and n.isCommutative()) {
-        // The other operand's slot is not this one's, so it has to say where it is.
         const from = try c.read(y, at);
         y = x;
         return c.binary(n, s.result, from, y, at);
@@ -286,8 +270,6 @@ fn binary(c: *Compiler, n: Numeric, t: ValType, from: u16, y: Operand, position:
     return c.push(t, .slot);
 }
 
-/// Pops a condition and returns a jump that is taken if it is, or is not, zero.
-/// A comparison that was only made for it becomes part of the jump.
 fn popCondition(c: *Compiler, wanted: bool) Error!Instruction {
     const v = try c.pop(.i32);
     const slot = c.slotOf(c.here());
@@ -315,7 +297,6 @@ fn popCondition(c: *Compiler, wanted: bool) Error!Instruction {
     return .{ .op = if (wanted) .jump_if else .jump_unless, .a = try c.read(v, c.here()) };
 }
 
-/// Jumps have room for 32 bits, which are sign-extended.
 fn jumpConstant(n: Numeric, form: code.Form, i: *const Instruction) ?u32 {
     if (form == .plain) return 0;
     if (n.signature().operand == .i32) return i.x;
@@ -336,7 +317,6 @@ fn jumpTo(c: *Compiler, jump: Instruction, target: *Block) Error!void {
     try c.emit(i);
 }
 
-/// Makes a list of jumps lead here.
 fn land(c: *Compiler, jumps: u32) void {
     const at: u32 = @intCast(c.out.items.len);
     var i = jumps;
@@ -366,7 +346,6 @@ fn truncate(c: *Compiler, height: usize) void {
     c.stack.shrinkRetainingCapacity(height);
 }
 
-/// Checks the operands a branch takes along, which stay on the stack.
 fn checkTop(c: *Compiler, types: []const ValType) Error!void {
     const b = c.block();
     for (0..types.len) |i| {
@@ -380,7 +359,6 @@ fn checkTop(c: *Compiler, types: []const ValType) Error!void {
     }
 }
 
-/// Moves the top operands to where the target expects them, from their own slots.
 fn carry(c: *Compiler, target: *const Block, count: usize) Error!void {
     if (!c.live or count == 0 or c.here() - count == target.height) return;
     const from = c.slotOf(c.here() - count);
@@ -434,7 +412,6 @@ fn branchIf(c: *Compiler, target: *Block) Error!void {
         c.out.items[at].x = none;
         c.land(@intCast(at));
     }
-    // What stays on the stack now has the types of the label.
     if (c.block().polymorphic) {
         try c.popAll(types);
         try c.pushAll(types);
@@ -446,7 +423,6 @@ fn branchTable(c: *Compiler) Error!void {
     if (count > c.r.bytes.len - c.r.at) return c.fail("invalid table count: {d}", .{count});
     const v = try c.pop(.i32);
     const from = try c.read(v, c.here());
-    // Settling the operands cannot touch the index, which is above them or in a local.
     const first = c.r.at;
     const arity = blk: {
         var last: usize = 0;
@@ -513,7 +489,6 @@ fn enter(c: *Compiler, kind: @FieldType(Block, "kind"), t: FuncType, jump_past: 
     });
 }
 
-/// Checks that exactly the results are left at the end of a block, and puts them where jumps to it do.
 fn finish(c: *Compiler) Error!void {
     const b = c.block();
     try c.settleTop(@min(b.results.len, c.here() - b.height));
@@ -689,7 +664,6 @@ fn instruction(c: *Compiler) Error!void {
             const t = try c.table();
             if (c.tableElement(t) != .funcref) return c.fail("call_indirect: immediate table #{d} is not of function type", .{t});
             const by = try c.pop(.i32);
-            // The index is in the first slot after the arguments, or in a local.
             const from = try c.read(by, c.here());
             try c.callAny(c.types.get(c.module.types[i]), .{ .op = .call_indirect, .b = from, .c = t, .x = c.module.types[i] });
         },

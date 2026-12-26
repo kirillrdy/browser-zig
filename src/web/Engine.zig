@@ -73,11 +73,9 @@ cookies: Cookies,
 
 pub const Navigation = union(enum) { push: Destination, replace: Destination, reload, traverse: i32 };
 
-/// Where a page is loaded from.
 pub const Destination = struct {
     url: []const u8,
     post: ?net.Post = null,
-    /// The address of the page that leads here, or null if the user does.
     initiator: ?[]const u8 = null,
 
     pub fn request(d: *const Destination, headers: *[1]std.http.Header) net.Request {

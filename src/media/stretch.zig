@@ -1,13 +1,9 @@
-//! Plays sound faster or slower at the same pitch, by overlapping pieces of it where they match best.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Stretch = struct {
     input: std.ArrayList([2]f32) = .empty,
-    /// Where the next piece should be taken from.
     at: f64 = search,
-    /// What would follow the last piece.
     tail: [hop][2]f32 = @splat(@splat(0)),
 
     pub const hop = 720;
@@ -23,7 +19,6 @@ pub const Stretch = struct {
         s.tail = @splat(@splat(0));
     }
 
-    /// How many more samples `next` needs.
     pub fn missing(s: *const Stretch) usize {
         return (@as(usize, @intFromFloat(s.at)) + search + 2 * hop) -| s.input.items.len;
     }

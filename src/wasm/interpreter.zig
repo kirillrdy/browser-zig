@@ -14,7 +14,6 @@ const convert = @import("convert.zig");
 pub const Trap = numeric.Trap || error{ Unreachable, OutOfBounds, TableOutOfBounds, ElementOutOfBounds, DataOutOfBounds, BadIndirectCall, StackOverflow };
 pub const Error = Trap || Vm.Error;
 
-/// Calls a function of an instance. The arguments are replaced by the results.
 pub fn call(vm: *Vm, f: *Function, args: []const u64, results: []u64) Error!void {
     const state = &vm.wasm;
     try state.prepare();
@@ -44,7 +43,6 @@ fn within(length: usize, at: u32, count: u32) bool {
     return @as(u64, at) + count <= length;
 }
 
-/// Checks that the stack has room for a function's frame, and clears its locals.
 inline fn open(state: *store.State, slots: [*]u64, body: *const code.Code) Trap!void {
     const used = slots - state.stack.ptr;
     if (used + body.frame_size > state.stack.len) return error.StackOverflow;
@@ -122,7 +120,6 @@ fn run(vm: *Vm, entry: *Function, base: [*]u64) Error!void {
             slots = f.slots;
             body = f.body;
             if (f.instance != instance) instance = f.instance;
-            // Growing in the callee may have changed the size.
             if (instance.memory) |m| {
                 bytes = m.region.ptr;
                 length = m.bytes().len;

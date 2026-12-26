@@ -1,5 +1,3 @@
-//! Takes MP4 and fragmented MP4 (ISOBMFF) apart into the packets of its tracks.
-//! The data may arrive in pieces of any size.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const WebM = @import("WebM.zig");
@@ -18,7 +16,6 @@ const max_meta_box: u64 = 64 << 20;
 const max_mdat_box: u64 = 512 << 20;
 const max_samples: usize = 1_000_000;
 
-/// The names of the boxes that are read, and of those that may come before `moov`.
 const Kind = enum(u32) {
     ftyp = tag("ftyp"),
     styp = tag("styp"),
@@ -78,7 +75,6 @@ const Kind = enum(u32) {
     }
 };
 
-/// What applies to the samples of a fragment that does not say otherwise.
 const Defaults = struct { duration: u32 = 0, size: u32 = 0, flags: u32 = 0 };
 
 const Trex = struct { track_id: u32, defaults: Defaults };
@@ -88,10 +84,8 @@ const TrackState = struct {
     timescale: u32,
     is_audio: bool,
     codec: Codec,
-    /// Presentation time shift from an edit list, in nanoseconds.
     edit_offset: i64 = 0,
     defaults: Defaults = .{},
-    /// Running decode time across fragments, in track timescale units.
     decode_time: u64 = 0,
 };
 
@@ -106,21 +100,14 @@ const SampleRef = struct {
 };
 
 buffer: std.ArrayList(u8) = .empty,
-/// Absolute byte offset of `buffer.items[0]` in the stream.
 stream_offset: u64 = 0,
-/// How much of `buffer` has been read as top-level boxes.
 at: usize = 0,
-/// When non-null, `buffer` must not discard bytes before this absolute offset (e.g. `mdat` before `moov`).
 keep_from: ?u64 = null,
-/// Absolute end offset of the `mdat` currently being read, if any.
 mdat_end: ?u64 = null,
-/// Absolute start offset of the payload of the current `mdat`, if any.
 mdat_data_start: u64 = 0,
-/// True when no more bytes will be pushed (allows top-level `size == 0` boxes to extend to EOF).
 complete: bool = false,
 
 has_info: bool = false,
-/// True when pending samples are ordered by monotonic byte offset.
 samples_monotonic: bool = true,
 tracks: [Info.max_tracks]TrackState = undefined,
 track_count: usize = 0,
@@ -132,7 +119,6 @@ pub fn deinit(m: *Mp4, gpa: Allocator) void {
     m.pending.deinit(gpa);
 }
 
-/// Returns whether `data` starts with a recognizable ISOBMFF top-level box.
 pub fn sniff(data: []const u8) bool {
     if (data.len < 8) return false;
     const size = std.mem.readInt(u32, data[0..4], .big);
@@ -143,7 +129,6 @@ pub fn sniff(data: []const u8) bool {
     };
 }
 
-/// Forgets an incomplete box or fragment, but keeps track descriptions from `moov`.
 pub fn abort(m: *Mp4) void {
     m.buffer.clearRetainingCapacity();
     m.stream_offset = 0;
@@ -160,7 +145,6 @@ fn clearPending(m: *Mp4) void {
     m.samples_monotonic = true;
 }
 
-/// Adds data, which makes packets returned before invalid.
 pub fn push(m: *Mp4, gpa: Allocator, data: []const u8) Allocator.Error!void {
     const discard = m.discardable();
     if (discard > 0) {
@@ -190,10 +174,8 @@ fn discardable(m: *const Mp4) usize {
 const Box = struct {
     kind: Kind,
     header: usize,
-    /// Total box size including header, or null if `size == 0` (extends to EOF).
     size: ?u64,
 
-    /// Returns null if `data` ends too early.
     fn read(data: []const u8) Error!?Box {
         if (data.len < 8) return null;
         const size32 = std.mem.readInt(u32, data[0..4], .big);
@@ -214,7 +196,6 @@ const Box = struct {
     }
 };
 
-/// Walks the boxes inside a complete one.
 const Children = struct {
     rest: []const u8,
 
@@ -229,7 +210,6 @@ const Children = struct {
     }
 };
 
-/// Reads the fields of a box that starts with a version and flags.
 const Reader = struct {
     rest: []const u8,
     version: u8,
@@ -258,7 +238,6 @@ const Reader = struct {
         return std.mem.readInt(T, (try r.slice(n))[0..n], .big);
     }
 
-    /// A number that has 32 bits in version 0 and 64 in version 1.
     fn long(r: *Reader) Error!u64 {
         return switch (r.version) {
             0 => try r.int(u32),
@@ -267,17 +246,14 @@ const Reader = struct {
         };
     }
 
-    /// The times of creation and modification, which start several headers.
     fn skipDates(r: *Reader) Error!void {
         _ = try r.long();
         _ = try r.long();
     }
 };
 
-/// The start of `mvhd` and `mdhd`.
 const Clock = struct {
     timescale: u32 = 0,
-    /// Or 0 if it is unknown.
     duration: u64 = 0,
 
     fn read(data: []const u8) Error!Clock {
@@ -302,18 +278,13 @@ fn toDurationNs(ticks: u64, timescale: u32) Error!u64 {
     return std.math.cast(u64, ns) orelse error.InvalidMp4;
 }
 
-/// The next event of the data so far. Packets are valid until more data is added.
 pub fn next(m: *Mp4, gpa: Allocator) Error!?Event {
     while (true) {
-        // 1. Emit any pending samples whose bytes are already buffered (either inside the current
-        // `mdat` or from an earlier `mdat` retained before `moov`).
         if (m.has_info and (m.mdat_end != null or m.keep_from != null) and m.pending_index < m.pending.items.len) {
             if (try m.nextPendingSample()) |packet| return .{ .packet = packet };
-            // If we are inside an `mdat` and waiting for more bytes of the next sample, stop here.
             if (m.mdat_end) |end| if (m.pending.items[m.pending_index].offset < end) return null;
         }
 
-        // 2. If we are currently inside an `mdat` and have no more samples belonging to it, skip to its end.
         if (m.mdat_end) |end| {
             if (m.stream_offset + m.buffer.items.len < end) {
                 if (m.keep_from == null) m.at = m.buffer.items.len;
@@ -325,7 +296,6 @@ pub fn next(m: *Mp4, gpa: Allocator) Error!?Event {
             continue;
         }
 
-        // 3. Parse the next top-level box.
         const rest = m.buffer.items[m.at..];
         const h = try Box.read(rest) orelse return null;
         if (!h.kind.isPrintable()) return error.InvalidMp4;
@@ -336,7 +306,6 @@ pub fn next(m: *Mp4, gpa: Allocator) Error!?Event {
             if (size > max_mdat_box) return error.InvalidMp4;
             const end = std.math.add(u64, start, size) catch return error.InvalidMp4;
             if (!m.has_info) {
-                // Non-fast-start MP4: `mdat` arrived before `moov`. Keep its bytes until `moov` arrives.
                 if (m.keep_from == null) m.keep_from = start;
                 if (rest.len < size) return null;
                 m.at += @intCast(size);
@@ -402,7 +371,6 @@ fn parseMoov(m: *Mp4, gpa: Allocator, data: []const u8) Error!Info {
     var trex_buffer: [Info.max_tracks * 2]Trex = undefined;
     var trex: std.ArrayList(Trex) = .initBuffer(&trex_buffer);
 
-    // Pass 1: read `mvhd` and `mvex` first so track parsing has movie timescale and `trex` defaults.
     var first: Children = .{ .rest = data };
     while (try first.next()) |c| switch (c.kind) {
         .mvhd => {
@@ -420,7 +388,7 @@ fn parseMoov(m: *Mp4, gpa: Allocator, data: []const u8) Error!Info {
                 .trex => if (trex.items.len < trex.capacity) {
                     var r: Reader = try .init(x.data);
                     const id = try r.int(u32);
-                    try r.skip(4); // default_sample_description_index
+                    try r.skip(4);
                     trex.appendAssumeCapacity(.{ .track_id = id, .defaults = .{
                         .duration = try r.int(u32),
                         .size = try r.int(u32),
@@ -445,7 +413,6 @@ fn parseMoov(m: *Mp4, gpa: Allocator, data: []const u8) Error!Info {
     var longest: u64 = 0;
     var has_samples = false;
 
-    // Pass 2: parse each `trak`.
     var second: Children = .{ .rest = data };
     while (try second.next()) |c| {
         if (c.kind != .trak) continue;
@@ -463,8 +430,6 @@ fn parseMoov(m: *Mp4, gpa: Allocator, data: []const u8) Error!Info {
     return info;
 }
 
-/// If offsets are monotonic within each track, sorts the samples of all tracks by offset, so video and
-/// audio stream out in file order while preserving per-track presentation order.
 fn sortPending(m: *Mp4) void {
     if (!m.samples_monotonic) return;
     std.mem.sort(SampleRef, m.pending.items, {}, struct {
@@ -478,12 +443,10 @@ fn sortPending(m: *Mp4) void {
 const ParsedTrack = struct {
     track: Track,
     state: TrackState,
-    /// In nanoseconds, or 0.
     duration: u64,
     has_samples: bool,
 };
 
-/// Returns null for tracks other than video and audio (subtitles, metadata, timecode, hint, etc.).
 fn parseTrak(m: *Mp4, gpa: Allocator, data: []const u8, movie_timescale: u32, trex: []const Trex) Error!?ParsedTrack {
     var track: Track = .{};
     var track_id: u32 = 0;
@@ -520,7 +483,7 @@ fn parseTrak(m: *Mp4, gpa: Allocator, data: []const u8, movie_timescale: u32, tr
         },
         .hdlr => {
             var r: Reader = try .init(c.data);
-            try r.skip(4); // pre_defined
+            try r.skip(4);
             handler = (try r.slice(4))[0..4].*;
         },
         .minf => {
@@ -563,7 +526,6 @@ fn parseTrak(m: *Mp4, gpa: Allocator, data: []const u8, movie_timescale: u32, tr
         if (!track.is_audio) {
             state.edit_offset -= edit.media_time;
         } else if (track.delay == 0) {
-            // For Opus, `dOps.PreSkip` already sets `track.delay`; only fall back to `elst.media_time` if unset.
             track.delay = @intCast(edit.media_time);
         }
     }
@@ -582,7 +544,6 @@ fn parseStsd(data: []const u8, track: *Track) Error!void {
     var entries: Children = .{ .rest = r.rest };
     const entry = try entries.next() orelse return error.InvalidMp4;
     if (!track.is_audio and entry.kind == .vp09) {
-        // VisualSampleEntry: 6 reserved + 2 data_ref_index + 16 pre_defined/reserved + 2 width + 2 height + 50 rest = 78 bytes.
         if (entry.data.len < 78) return error.InvalidMp4;
         track.width = std.mem.readInt(u16, entry.data[24..26], .big);
         track.height = std.mem.readInt(u16, entry.data[26..28], .big);
@@ -593,7 +554,6 @@ fn parseStsd(data: []const u8, track: *Track) Error!void {
             return;
         };
     } else if (track.is_audio and entry.kind == .Opus) {
-        // AudioSampleEntry: 6 reserved + 2 data_ref_index + 8 reserved + 2 channels + 2 samplesize + 4 pre_def/res + 4 samplerate = 28 bytes.
         if (entry.data.len < 28) return error.InvalidMp4;
         const header_len: usize = switch (std.mem.readInt(u16, entry.data[8..10], .big)) {
             0 => 28,
@@ -606,7 +566,6 @@ fn parseStsd(data: []const u8, track: *Track) Error!void {
         track.codec = .opus;
         var children: Children = .{ .rest = entry.data[header_len..] };
         while (try children.next()) |c| if (c.kind == .dOps) {
-            // OpusSpecificBox (NOT a FullBox): Version(1) OutputChannelCount(1) PreSkip(2) InputSampleRate(4) OutputGain(2) ChannelMappingFamily(1).
             if (c.data.len < 11) return error.InvalidMp4;
             const channels = c.data[1];
             if (c.data[0] != 0 or channels == 0 or channels > 2 or c.data[10] != 0) {
@@ -626,11 +585,9 @@ fn isSupportedVpcc(data: []const u8) Error!bool {
     if (r.version > 1) return false;
     const fields = try r.slice(if (r.version == 1) 8 else 6);
     const chroma = if (r.version == 1) fields[2] >> 1 & 7 else fields[2] & 15;
-    // VP9 profile 0: 8-bit 4:2:0 (chroma 0 = vertical, 1 = colocated).
     return fields[0] == 0 and fields[2] >> 4 == 8 and chroma <= 1;
 }
 
-/// In nanoseconds.
 const Edit = struct { empty_delay: i64 = 0, media_time: i64 = 0 };
 
 fn parseElst(data: []const u8, movie_timescale: u32, track_timescale: u32) Error!Edit {
@@ -639,7 +596,7 @@ fn parseElst(data: []const u8, movie_timescale: u32, track_timescale: u32) Error
     for (0..@min(try r.int(u32), 16)) |_| {
         const duration = try r.long();
         const media_time: i64 = if (r.version == 0) try r.int(i32) else try r.int(i64);
-        try r.skip(4); // media_rate_integer + media_rate_fraction
+        try r.skip(4);
         if (media_time != -1) {
             if (media_time > 0) edit.media_time = try toNs(media_time, track_timescale);
             break;
@@ -649,7 +606,6 @@ fn parseElst(data: []const u8, movie_timescale: u32, track_timescale: u32) Error
     return edit;
 }
 
-/// The contents of the boxes that describe the samples of a track in a file without fragments.
 const SampleTables = struct {
     stts: ?[]const u8 = null,
     ctts: ?[]const u8 = null,
@@ -661,7 +617,6 @@ const SampleTables = struct {
     stss: ?[]const u8 = null,
 };
 
-/// A box with a count and that many entries, which consist of one type of number.
 fn Table(comptime T: type, comptime columns: usize) type {
     return struct {
         version: u8 = 0,
@@ -683,7 +638,6 @@ fn Table(comptime T: type, comptime columns: usize) type {
     };
 }
 
-/// Walks a table of values that each apply to a number of samples. After its end they are 0.
 const Runs = struct {
     table: Table(u32, 2) = .{},
     entry: usize = 0,
@@ -703,7 +657,6 @@ const Runs = struct {
 };
 
 const Sizes = struct {
-    /// The size of all samples, unless it is 0.
     constant: u32 = 0,
     bits: u8 = 32,
     count: u32 = 0,
@@ -738,7 +691,6 @@ const Sizes = struct {
     }
 };
 
-/// Returns whether there were any.
 fn addTableSamples(m: *Mp4, gpa: Allocator, track: *const TrackState, tables: *const SampleTables) Error!bool {
     const sizes: Sizes = try .init(tables);
     if (sizes.count == 0) return false;
@@ -758,7 +710,6 @@ fn addTableSamples(m: *Mp4, gpa: Allocator, track: *const TrackState, tables: *c
     var span: usize = 0;
     var key: usize = 0;
     var sample: usize = 0;
-    // Chunks and samples are counted from 1 in the tables.
     for (0..chunk_count) |chunk| {
         while (span + 1 < spans.count and spans.at(span + 1, 0) <= chunk + 1) span += 1;
         if (chunk + 1 < spans.at(span, 0)) continue;
@@ -785,14 +736,10 @@ fn addTableSamples(m: *Mp4, gpa: Allocator, track: *const TrackState, tables: *c
     return sample > 0;
 }
 
-/// Adds a sample to those of its track that start at `first`, and moves the offset and the time to its end.
-/// There has to be capacity for it.
 fn addSample(m: *Mp4, first: usize, track: *const TrackState, s: struct {
     offset: *u64,
-    /// These are in units of the track's timescale.
     time: *u64,
     duration: u32,
-    /// From the time of decoding to that of presentation.
     shift: i64,
     size: u32,
     is_key: bool,
@@ -821,7 +768,6 @@ fn parseMoof(m: *Mp4, gpa: Allocator, data: []const u8, moof_start: u64) Error!v
     m.sortPending();
 }
 
-/// Returns where the data of the next `traf` starts if it does not say.
 fn parseTraf(m: *Mp4, gpa: Allocator, data: []const u8, moof_start: u64, previous_end: u64) Error!u64 {
     var track_id: ?u32 = null;
     var defaults: Defaults = .{};
@@ -829,7 +775,6 @@ fn parseTraf(m: *Mp4, gpa: Allocator, data: []const u8, moof_start: u64, previou
     var is_empty = false;
     var decode_time: ?u64 = null;
 
-    // Pass 1: parse `tfhd` and `tfdt` (in any order).
     var first: Children = .{ .rest = data };
     while (try first.next()) |c| switch (c.kind) {
         .tfhd => {
@@ -837,7 +782,7 @@ fn parseTraf(m: *Mp4, gpa: Allocator, data: []const u8, moof_start: u64, previou
             track_id = try r.int(u32);
             defaults = if (m.findTrack(track_id.?)) |t| t.defaults else .{};
             base = if (r.flags & 0x000001 != 0) try r.int(u64) else if (r.flags & 0x020000 != 0) moof_start else previous_end;
-            if (r.flags & 0x000002 != 0) try r.skip(4); // sample_description_index
+            if (r.flags & 0x000002 != 0) try r.skip(4);
             if (r.flags & 0x000008 != 0) defaults.duration = try r.int(u32);
             if (r.flags & 0x000010 != 0) defaults.size = try r.int(u32);
             if (r.flags & 0x000020 != 0) defaults.flags = try r.int(u32);
@@ -854,7 +799,6 @@ fn parseTraf(m: *Mp4, gpa: Allocator, data: []const u8, moof_start: u64, previou
     if (decode_time) |x| t.decode_time = x;
     if (t.codec == .other or is_empty) return previous_end;
 
-    // Pass 2: parse each `trun`.
     var offset = base;
     const first_sample = m.pending.items.len;
     var second: Children = .{ .rest = data };
@@ -892,19 +836,13 @@ fn findTrack(m: *Mp4, id: u32) ?*TrackState {
     return null;
 }
 
-/// ISO/IEC 14496-12 section 8.8.3.1 sample_flags:
-/// bit 16 = sample_is_non_sync_sample (1 => non-key),
-/// bits 25..24 = sample_depends_on (1 => depends on others / non-key).
 fn isKeySampleFlags(flags: u32) bool {
     return flags & 0x00010000 == 0 and flags >> 24 & 3 != 1;
 }
 
-// ---- Unit tests (including remuxing real VP9+Opus packets from `test.webm`) ----
-
 const testing = std.testing;
 const ms = std.time.ns_per_ms;
 
-/// Writes boxes, which are open until `end` sets their sizes.
 const Writer = struct {
     gpa: Allocator,
     out: std.ArrayList(u8) = .empty,
@@ -983,7 +921,6 @@ const Writer = struct {
         w.end(start);
     }
 
-    /// Starts a track up to the first entry of its `stbl`. `endTrack` takes the result.
     fn beginTrack(w: *Writer, id: u32, t: Track, duration: u64) ![4]usize {
         const timescale = timescaleOf(t);
         const trak = try w.begin("trak");
@@ -1014,7 +951,7 @@ const Writer = struct {
     fn vp09(w: *Writer, width: u16, height: u16, profile: u8, bit_depth: u8) !void {
         const entry = try w.begin("vp09");
         try w.zeros(6);
-        try w.ints(u16, &.{1}); // data_reference_index
+        try w.ints(u16, &.{1});
         try w.zeros(16);
         try w.ints(u16, &.{ width, height });
         try w.ints(u32, &.{ 0x00480000, 0x00480000, 0 });
@@ -1022,7 +959,6 @@ const Writer = struct {
         try w.zeros(32);
         try w.ints(u16, &.{ 0x0018, 0xFFFF });
         const vpcc = try w.beginFull("vpcC", 1, 0);
-        // Level 10, 4:2:0 vertical, limited range, bt709.
         try w.bytes(&.{ profile, 10, bit_depth << 4, 1, 1, 1, 0, 0 });
         w.end(vpcc);
         w.end(entry);
@@ -1053,7 +989,6 @@ fn toTicks(ns: u64, timescale: u32) u32 {
     return @intCast(@as(u128, ns) * timescale / std.time.ns_per_s);
 }
 
-/// What `test.webm` contains. All packets have a duration.
 const Clip = struct {
     info: Info = .{},
     packets: []Packet,
@@ -1077,8 +1012,6 @@ const Clip = struct {
     }
 };
 
-/// Builds a valid standard (non-fragmented) MP4 from the tracks and samples of `test.webm`.
-/// When `mdat_first` is true, places `mdat` before `moov` (non-fast-start).
 pub fn buildTestMp4(gpa: Allocator, mdat_first: bool) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1091,7 +1024,6 @@ pub fn buildTestMp4(gpa: Allocator, mdat_first: bool) ![]u8 {
     var mdat: usize = undefined;
     if (mdat_first) mdat = try writeMdat(&w, clip.packets);
 
-    // Where the offsets of the packets have to be written.
     const places = try arena.allocator().alloc(usize, clip.packets.len);
     const moov = try w.begin("moov");
     try w.mvhd(@intCast(duration / ms), @intCast(clip.info.count + 1));
@@ -1109,7 +1041,7 @@ pub fn buildTestMp4(gpa: Allocator, mdat_first: bool) ![]u8 {
         const track = try w.beginTrack(@intCast(id), t, duration);
         try w.stsd(t);
         try w.fullBox("stts", 0, 0, try std.mem.concat(a, u32, &.{ &.{count}, durations.items }));
-        try w.fullBox("stsc", 0, 0, &.{ 1, 1, 1, 1 }); // one sample per chunk
+        try w.fullBox("stsc", 0, 0, &.{ 1, 1, 1, 1 });
         try w.fullBox("stsz", 0, 0, try std.mem.concat(a, u32, &.{ &.{ 0, count }, sizes.items }));
         const co64 = try w.beginFull("co64", 0, 0);
         try w.ints(u32, &.{count});
@@ -1139,7 +1071,6 @@ fn writeMdat(w: *Writer, packets: []const Packet) !usize {
     return start;
 }
 
-/// Builds a fragmented MP4 (init segment + multiple `moof`+`mdat` fragments) from `test.webm`.
 pub fn buildTestFmp4(gpa: Allocator) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1149,7 +1080,7 @@ pub fn buildTestFmp4(gpa: Allocator) ![]u8 {
     errdefer w.deinit();
     try w.box("ftyp", "iso5\x00\x00\x02\x00iso5iso6mp41");
     const moov = try w.begin("moov");
-    try w.mvhd(0, @intCast(clip.info.count + 1)); // mehd provides the duration
+    try w.mvhd(0, @intCast(clip.info.count + 1));
     for (clip.info.all(), 1..) |t, id| {
         const track = try w.beginTrack(@intCast(id), t, 0);
         try w.stsd(t);
@@ -1161,18 +1092,16 @@ pub fn buildTestFmp4(gpa: Allocator) ![]u8 {
     w.end(mvex);
     w.end(moov);
 
-    // Two fragments with both tracks in each.
     const split = clip.packets.len / 2;
     for ([_][]const Packet{ clip.packets[0..split], clip.packets[split..] }, 1..) |packets, sequence| {
         try w.box("styp", "msdh\x00\x00\x00\x00msdhmsix");
         const moof = try w.begin("moof");
         try w.fullBox("mfhd", 0, 0, &.{@intCast(sequence)});
-        // Where the offset of the data of a track has to be written.
         var places: [Info.max_tracks]?usize = @splat(null);
         for (clip.info.all(), 1.., places[0..clip.info.count]) |t, id, *place| {
             const timescale = timescaleOf(t);
             const traf = try w.begin("traf");
-            try w.fullBox("tfhd", 0, 0x020000, &.{@intCast(id)}); // default-base-is-moof
+            try w.fullBox("tfhd", 0, 0x020000, &.{@intCast(id)});
             const tfdt = try w.beginFull("tfdt", 1, 0);
             const start = for (packets) |p| {
                 if (p.track == t.number) break p.time;
@@ -1206,7 +1135,6 @@ fn sampleFlags(is_key: bool) u32 {
     return if (is_key) 0x02000000 else 0x01010000;
 }
 
-/// Demuxes a file that arrives in pieces and checks that it has the tracks and as many packets as `test.webm`.
 fn expectClip(bytes: []const u8, piece: usize) !void {
     const gpa = testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1261,7 +1189,6 @@ test "demuxes fragmented MP4 across arbitrary chunk sizes" {
 test "rejects unsupported codecs and non-MP4 data" {
     const gpa = testing.allocator;
 
-    // WebM data must not sniff as MP4 and must fail to demux as MP4.
     const webm = @embedFile("test.webm");
     try testing.expect(!sniff(webm));
     var m: Mp4 = .{};
@@ -1269,7 +1196,6 @@ test "rejects unsupported codecs and non-MP4 data" {
     try m.push(gpa, webm);
     try testing.expectError(error.InvalidMp4, m.next(gpa));
 
-    // 10-bit VP9 profile 2, and Opus with 6 channels and mapping family 1.
     for ([_]bool{ false, true }) |is_audio| {
         var w: Writer = .{ .gpa = gpa };
         defer w.deinit();
@@ -1289,7 +1215,6 @@ test "handles stco, multi-entry stsc, stz2, ctts, elst, non-av tracks, and size-
     const moov = try w.begin("moov");
     try w.mvhd(500, 3);
 
-    // A metadata track, which is ignored.
     const other = try w.begin("trak");
     try w.tkhd(1, 0, 0, 0);
     const mdia = try w.begin("mdia");
@@ -1298,22 +1223,21 @@ test "handles stco, multi-entry stsc, stz2, ctts, elst, non-av tracks, and size-
     w.end(other);
 
     const track = try w.beginTrack(2, .{ .width = 320, .height = 240 }, 400 * ms);
-    try w.stsd(.{}); // without a size, so that of the track counts
+    try w.stsd(.{});
     try w.fullBox("stts", 0, 0, &.{ 1, 4, 100 });
     try w.fullBox("ctts", 1, 0, &.{ 2, 2, 10, 2, @bitCast(@as(i32, -5)) });
-    try w.fullBox("stsc", 0, 0, &.{ 2, 1, 2, 1, 2, 1, 1 }); // 2 samples in the first chunk, then 1
+    try w.fullBox("stsc", 0, 0, &.{ 2, 1, 2, 1, 2, 1, 1 });
     try w.fullBox("stz2", 0, 0, &.{ 8, 4, 0x03040205 });
     const stco = w.out.items.len + 16;
     try w.fullBox("stco", 0, 0, &.{ 3, 0, 0, 0 });
     try w.fullBox("stss", 0, 0, &.{ 2, 1, 3 });
     for (track[1..]) |start| w.end(start);
     const edts = try w.begin("edts");
-    // Nothing for 50 ms, then the track from its start.
     try w.fullBox("elst", 0, 0, &.{ 2, 50, @bitCast(@as(i32, -1)), 0x00010000, 400, 0, 0x00010000 });
     w.end(edts);
     w.end(track[0]);
     w.end(moov);
-    _ = try w.begin("mdat"); // lasts until the end of the file
+    _ = try w.begin("mdat");
     for ([_]u32{ 0, 7, 9 }, 0..) |offset, i| w.set(u32, stco + 4 * i, @intCast(w.out.items.len + offset));
     try w.bytes("aaabbbbccddddd");
 
@@ -1349,7 +1273,7 @@ test "handles tfdt before tfhd, trex defaults, first_sample_flags, and abort" {
     try w.stsd(video);
     w.endTrack(track);
     const mvex = try w.begin("mvex");
-    try w.fullBox("trex", 0, 0, &.{ 1, 1, 40, 3, sampleFlags(false) }); // 40 ms and 3 bytes
+    try w.fullBox("trex", 0, 0, &.{ 1, 1, 40, 3, sampleFlags(false) });
     w.end(mvex);
     w.end(moov);
 
@@ -1371,7 +1295,6 @@ test "handles tfdt before tfhd, trex defaults, first_sample_flags, and abort" {
     try m.push(gpa, w.out.items[0..moof]);
     try testing.expectEqual(1, (try m.next(gpa)).?.info.count);
 
-    // Half of the fragment is forgotten.
     try m.push(gpa, fragment[0 .. fragment.len / 2]);
     _ = try m.next(gpa);
     m.abort();

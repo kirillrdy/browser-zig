@@ -1,4 +1,3 @@
-//! Values and calls between JavaScript and WebAssembly.
 const std = @import("std");
 const Vm = @import("../js/Vm.zig");
 const Value = @import("../js/value.zig").Value;
@@ -37,7 +36,6 @@ pub fn fromValue(vm: *Vm, t: ValType, v: Value) Error!u64 {
     };
 }
 
-/// The function behind an object, if it is one that was exported by an instance.
 pub fn exportedFunction(v: Value) ?*Function {
     if (!v.isObject() or v.asObject().class != .native_function) return null;
     const n = v.asObject().cell(Native);
@@ -62,7 +60,6 @@ fn callExported(vm: *Vm, c: *const Vm.Call) Error!Value {
     var few: [16]u64 = undefined;
     const slots = if (t.params.len + t.results.len <= few.len) few[0 .. t.params.len + t.results.len] else try vm.gpa.alloc(u64, t.params.len + t.results.len);
     defer if (slots.ptr != &few) vm.gpa.free(slots);
-    // References among many arguments are only alive through the call's own.
     for (t.params, slots[0..t.params.len], 0..) |p, *s, i| s.* = try fromValue(vm, p, c.arg(i));
     const results = slots[t.params.len..];
     interpreter.call(vm, f, slots[0..t.params.len], results) catch |err| return raise(vm, err);
@@ -77,7 +74,6 @@ fn callExported(vm: *Vm, c: *const Vm.Call) Error!Value {
     }
 }
 
-/// Calls a JavaScript function with the arguments in the slots, and puts the results there.
 pub fn callHost(vm: *Vm, f: *Function, slots: [*]u64) Error!void {
     const t = vm.wasm.types.get(f.type);
     var few: [16]Value = undefined;

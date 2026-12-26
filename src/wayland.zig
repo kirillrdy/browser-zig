@@ -29,7 +29,6 @@ pub const Buffer = struct {
     width: u32,
     height: u32,
     busy: bool = false,
-    /// Which state of the window it shows.
     content: u32 = 0,
 
     pub fn pixels(b: *Buffer) []u32 {
@@ -204,7 +203,6 @@ pub const Window = struct {
         return b;
     }
 
-    /// Shows a buffer, in which only an area is new, given in pixels.
     pub fn present(w: *Window, b: *Buffer, area: Canvas.Rect) !void {
         b.busy = true;
         if (w.compositor_version >= 3) try w.request(w.surface, 8, .{w.scale});

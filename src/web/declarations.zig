@@ -454,7 +454,6 @@ pub const Sheet = struct {
     rules: std.ArrayList([]const u8) = .empty,
     split: bool = false,
     disabled: bool = false,
-    /// Made by a script that has not adopted it yet.
     unused: bool = false,
     page: *Page,
     owner: ?*Node = null,

@@ -1,5 +1,3 @@
-//! Decodes VP9 video of profile 0: 8 bits per sample, with chroma at half the resolution.
-//!
 //! The parts whose results are fixed by the format follow libvpx.
 //! Copyright (c) 2010 The WebM project authors. All Rights Reserved.
 //! Use of this source code is governed by a BSD-style license.
@@ -27,7 +25,6 @@ pub const Frame = struct {
     height: u32,
     data: []align(64) u8,
     planes: [3]predict.Plane,
-    /// The motion of every 8x8 block, which predicts that of the next frame.
     motion: []Motion,
     colors: Colors = .{},
 
@@ -91,17 +88,14 @@ const Mv = struct {
         return @abs(m.row) < 64 and @abs(m.col) < 64;
     }
 
-    /// Drops eighths of a pixel if they may not be used.
     fn lower(m: Mv, high_precision: bool) Mv {
         if (high_precision and m.isSmall()) return m;
         return .{ .row = m.row - @rem(m.row, 2), .col = m.col - @rem(m.col, 2) };
     }
 };
 
-/// Sizes of blocks: 4x4, 4x8, 8x4, 8x8, 8x16 and so on up to 64x64.
 const Size = u4;
 const size_8x8 = 3;
-/// Binary logarithms of the size in units of 4 pixels.
 const wide_log = [13]u3{ 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4 };
 const high_log = [13]u3{ 0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4 };
 
@@ -114,10 +108,8 @@ const Block = struct {
     skip: bool = false,
     tx: u2 = 0,
     interp: u8 = 3,
-    /// 0 is this frame, 1 to 3 are the last, golden and alternate frames, -1 is none.
     refs: [2]i8 = .{ 0, -1 },
     mv: [2]Mv = @splat(.{}),
-    /// The quarters of an 8x8 block.
     modes: [4]Mode = @splat(.dc),
     mvs: [4][2]Mv = @splat(@splat(.{})),
 
@@ -160,7 +152,6 @@ const Header = struct {
     refs: [3]u3 = @splat(0),
     sign_bias: [4]bool = @splat(false),
     high_precision: bool = false,
-    /// 4 leaves the choice to each block.
     interp: u8 = 0,
     refresh_context: bool = false,
     parallel: bool = false,
@@ -170,9 +161,7 @@ const Header = struct {
     lossless: bool = false,
     tile_columns: u3 = 0,
     tile_rows: u2 = 0,
-    /// 4 leaves the choice to each block.
     tx_mode: u3 = 0,
-    /// 0 for one reference, 1 for two, 2 leaves the choice to each block.
     compound: u8 = 0,
     fixed_ref: i8 = 0,
     var_refs: [2]i8 = @splat(0),
@@ -190,7 +179,6 @@ columns: u32 = 0,
 rows: u32 = 0,
 slots: [8]?*Frame = @splat(null),
 frame: ?*Frame = null,
-/// The frame decoded before, whose motion predicts this one.
 previous: ?*Frame = null,
 previous_header: Header = .{},
 h: Header = .{},
@@ -201,7 +189,6 @@ use_deltas: bool = false,
 colors: Frame.Colors = .{},
 contexts: [4]entropy.Probabilities = @splat(.{}),
 p: entropy.Probabilities = .{},
-/// Factors of the constant and the other coefficients, by segment, for luma and chroma.
 quantizers: [8][2][2]i32 = undefined,
 levels: [8][4][2]u6 = undefined,
 use_previous_motion: bool = false,
@@ -220,7 +207,6 @@ pub fn deinit(d: *Decoder) void {
     d.freeBuffers();
 }
 
-/// Forgets all frames, so that decoding can continue at another key frame.
 pub fn reset(d: *Decoder) void {
     for (&d.slots) |*s| {
         if (s.*) |f| f.release();
@@ -265,7 +251,6 @@ fn resize(d: *Decoder, width: u32, height: u32) Error!void {
     d.height = height;
 }
 
-/// Decodes a packet, and returns the picture to show, if there is one. The caller releases it.
 pub fn decode(d: *Decoder, packet: []const u8) Error!?*Frame {
     if (packet.len == 0) return error.InvalidVp9;
     var shown: ?*Frame = null;
@@ -445,7 +430,6 @@ fn decodeFrame(d: *Decoder, data: []const u8) Error!?*Frame {
     return if (h.show) frame.retain() else null;
 }
 
-/// Whether a frame can be scaled to predict one of another size.
 fn fits(f: *const Frame, width: u32, height: u32) bool {
     return 2 * width >= f.width and 2 * height >= f.height and width <= 16 * f.width and height <= 16 * f.height;
 }
@@ -625,7 +609,6 @@ fn decodeTiles(d: *Decoder, data: []const u8) Error!void {
 
 const Scan = struct { order: []const u16, neighbors: []const [2]u16 };
 
-/// Coefficients are stored column by column, so the tables, which count along rows, are turned.
 fn makeScan(comptime n: usize, comptime table: [n * n]u16, comptime kind: enum { default, column, row }) Scan {
     const S = struct {
         const order = blk: {
@@ -634,7 +617,6 @@ fn makeScan(comptime n: usize, comptime table: [n * n]u16, comptime kind: enum {
             for (&out, table) |*o, at| o.* = at % n * n + at / n;
             break :blk out;
         };
-        /// The coefficients read before, whose sizes predict that of the next one.
         const neighbors = blk: {
             @setEvalBranchQuota(20000);
             var out: [n * n + 1][2]u16 = @splat(.{ 0, 0 });
@@ -655,7 +637,6 @@ fn makeScan(comptime n: usize, comptime table: [n * n]u16, comptime kind: enum {
     return .{ .order = &S.order, .neighbors = &S.neighbors };
 }
 
-/// By size and kind of the transform.
 const scans = blk: {
     const small = [3]Scan{ makeScan(4, tables.default_scan_4x4, .default), makeScan(4, tables.row_scan_4x4, .row), makeScan(4, tables.col_scan_4x4, .column) };
     const middle = [3]Scan{ makeScan(8, tables.default_scan_8x8, .default), makeScan(8, tables.row_scan_8x8, .row), makeScan(8, tables.col_scan_8x8, .column) };
@@ -674,7 +655,6 @@ const bands_large = [21]u8{ 0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4
 
 const kinds = [10]transform.Kind{ .dct_dct, .adst_dct, .dct_adst, .dct_dct, .adst_adst, .adst_dct, .dct_adst, .dct_adst, .adst_dct, .adst_adst };
 
-/// Where to look for motion to predict that of a block, as rows and columns relative to it.
 const candidates = [13][8][2]i8{
     small_candidates,                                                                                       small_candidates,                                                                                       small_candidates,                                                                                      small_candidates,
     .{ .{ 0, -1 }, .{ -1, 0 }, .{ 1, -1 }, .{ -1, -1 }, .{ 0, -2 }, .{ -2, 0 }, .{ -2, -1 }, .{ -1, -2 } }, .{ .{ -1, 0 }, .{ 0, -1 }, .{ -1, 1 }, .{ -1, -1 }, .{ -2, 0 }, .{ 0, -2 }, .{ -1, -2 }, .{ -2, -1 } }, .{ .{ -1, 0 }, .{ 0, -1 }, .{ -1, 1 }, .{ 1, -1 }, .{ -1, -1 }, .{ -3, 0 }, .{ 0, -3 }, .{ -3, -3 } }, .{ .{ 0, -1 }, .{ -1, 0 }, .{ 2, -1 }, .{ -1, -1 }, .{ -1, 1 }, .{ 0, -3 }, .{ -3, 0 }, .{ -3, -3 } },
@@ -683,13 +663,11 @@ const candidates = [13][8][2]i8{
 };
 const small_candidates = [8][2]i8{ .{ -1, 0 }, .{ 0, -1 }, .{ -1, -1 }, .{ -2, 0 }, .{ 0, -2 }, .{ -2, -1 }, .{ -1, -2 }, .{ -2, -2 } };
 
-/// Decodes one column of tiles.
 const Tile = struct {
     d: *Decoder,
     r: BoolReader,
     parts: [4][]const u8,
     result: Error!void,
-    /// The columns this tile covers, in units of 8 pixels like all positions below.
     first: u32,
     end: u32,
     row: u32,
@@ -722,7 +700,6 @@ const Tile = struct {
         }
     }
 
-    /// Splits the square of `8 << log` pixels at a position into blocks.
     fn partition(t: *Tile, row: u32, col: u32, log: u2) Error!void {
         const d = t.d;
         if (row >= d.rows or col >= d.columns) return;
@@ -1061,7 +1038,6 @@ const Tile = struct {
         return 2 * uses(a, 2) + 2 * uses(l, 2);
     }
 
-    /// The block at an offset, if it has been decoded as part of this tile.
     fn neighbor(t: *const Tile, offset: [2]i8) ?*const Block {
         const row = @as(i32, @intCast(t.row)) + offset[0];
         const col = @as(i32, @intCast(t.col)) + offset[1];
@@ -1151,7 +1127,6 @@ const Tile = struct {
         return @fromBackingInt(@backingInt(Mode.nearest) + m);
     }
 
-    /// The motion predicted for a quarter of an 8x8 block.
     fn quarterMotion(t: *Tile, i: u2, ref: usize, near: bool) Mv {
         const b = t.b;
         if (i == 0) return t.findMotion(b.refs[ref], 0)[@intFromBool(near)];
@@ -1168,7 +1143,6 @@ const Tile = struct {
         mv: [2]Mv = @splat(.{}),
         count: usize = 0,
 
-        /// Whether the list is full now.
         fn add(l: *List, mv: Mv) bool {
             if (l.count == 1 and l.mv[0].eql(mv)) return false;
             l.mv[l.count] = mv;
@@ -1177,7 +1151,6 @@ const Tile = struct {
         }
     };
 
-    /// The two likeliest motions relative to a frame, judging by blocks nearby and the last frame.
     fn findMotion(t: *Tile, ref: i8, quarter: ?u2) [2]Mv {
         var list: List = .{};
         t.collectMotion(&list, ref, quarter);
@@ -1221,7 +1194,6 @@ const Tile = struct {
         if (old) |o| _ = t.addOther(list, ref, o.refs, o.mv, false);
     }
 
-    /// Adds motion relative to other frames, turned around if those are on the other side in time.
     fn addOther(t: *const Tile, list: *List, ref: i8, refs: [2]i8, mvs: [2]Mv, comptime _: bool) bool {
         const bias = &t.d.h.sign_bias;
         for (refs, mvs, 0..) |r, mv, i| {
@@ -1303,7 +1275,6 @@ const Tile = struct {
         const to = &d.frame.?.planes[plane];
         const left: i32 = @intCast(t.col * 8 >> shift);
         const top: i32 = @intCast(t.row * 8 >> shift);
-        // In sixteenths of a pixel of this plane.
         var mx = @as(i32, mv.col) << (1 - shift);
         var my = @as(i32, mv.row) << (1 - shift);
         const out = to.data + @as(usize, @intCast(top + y)) * to.stride + @as(usize, @intCast(left + x));
@@ -1332,15 +1303,12 @@ const Tile = struct {
         predict.inter(from.planes[plane], m, w, h, interp, average, out, to.stride, &t.scratch);
     }
 
-    /// Reads and adds what the prediction of a plane missed, predicting intra blocks on the way.
-    /// Returns whether there was anything.
     fn residual(t: *Tile, plane: usize, comptime is_inter: bool) Error!bool {
         const d = t.d;
         const b = t.b;
         const shift: u1 = @intFromBool(plane > 0);
         const tx = if (plane > 0) b.uvTx() else b.tx;
         const step = @as(usize, 1) << tx;
-        // In units of 4 pixels.
         const wide = @max(2, @as(usize, 1) << wide_log[b.size]) >> shift;
         const high = @max(2, @as(usize, 1) << high_log[b.size]) >> shift;
         const left = @as(usize, t.col) * 2 >> shift;
@@ -1405,7 +1373,6 @@ const Tile = struct {
     }
 
     fn readCoefficients(t: *Tile, tx: u2, plane: u1, is_inter: bool, kind: transform.Kind, first_ctx: usize, quantizer: *const [2]i32) usize {
-        // Working on a copy keeps the state of the reader in registers.
         var r = t.r;
         defer t.r = r;
         const scan = &scans[tx][@backingInt(kind)];
@@ -1493,7 +1460,6 @@ fn filterFrame(d: *Decoder) void {
     };
 }
 
-/// The filters of the 8x8 pixels at one position, one bit for each of up to 8 columns.
 const Edges = struct { wide: u8 = 0, middle: u8 = 0, narrow: u8 = 0, inner: u8 = 0 };
 
 fn filterPlane(d: *Decoder, plane: usize) void {

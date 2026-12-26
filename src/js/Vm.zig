@@ -64,7 +64,6 @@ regexp_scratch: @import("Pattern.zig").Scratch = .{},
 guarded: std.ArrayList(*const std.ArrayList(Value)) = .empty,
 joining: std.ArrayList(*Object) = .empty,
 lookups: [2048]Lookup = @splat(.{}),
-/// Shapes that new functions, without and with a prototype, and iterator results end up with.
 function_shapes: [2]Growth = @splat(.{}),
 result_shape: Growth = .{},
 absent: ?*Object = null,
@@ -688,7 +687,6 @@ pub fn characterAt(vm: *Vm, s: *String, i: usize) Error!Value {
 
 pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value {
     var it: ?*Object = start;
-    // Whether what is found only depends on shapes.
     var cachable = !key.isInt();
     if (cachable) switch (start.class) {
         .typed_array, .module_namespace, .host, .proxy => {},
@@ -1541,7 +1539,6 @@ pub fn pushFrame(vm: *Vm, callee: *Object, this: Value, new_target: Value, args:
         inline 0...4 => |few| registers[0..few].* = args[0..few].*,
         else => @memcpy(registers[0..n], args[0..n]),
     }
-    // There is room beyond the registers.
     var unset: usize = n;
     while (unset < code.register_count) : (unset += 4) registers[unset..][0..4].* = @splat(.undefined);
     vm.stack_top = top + code.register_count;

@@ -1,5 +1,4 @@
-//! The part of Opus that codes speech, by predicting it from its past. Numbers are fixed point, as
-//! both sides have to compute exactly the same. Follows libopus; see its license in tables.zig.
+//! Follows libopus; see its license in tables.zig.
 const std = @import("std");
 const RangeDecoder = @import("RangeDecoder.zig");
 const tables = @import("tables.zig");
@@ -20,7 +19,6 @@ only_middle: bool = false,
 const Signal = enum(u2) { inactive, unvoiced, voiced };
 const Coding = enum { independent, independent_no_scaling, conditional };
 
-/// a * b / 2^16, where only the low 16 bits of b count.
 inline fn mulWB(a: i32, b: i32) i32 {
     return @truncate(@as(i64, a) * @as(i16, @truncate(b)) >> 16);
 }
@@ -54,7 +52,6 @@ fn shiftBack(v: i32, shift: i32) i32 {
     return if (shift < 32) v >> @intCast(shift) else 0;
 }
 
-/// 2^q / b
 fn inverse(b: i32, q: i32) i32 {
     const room = headroom(b);
     const top = b << room;
@@ -63,7 +60,6 @@ fn inverse(b: i32, q: i32) i32 {
     return shiftBack((inverted << 16) +% mulWW(missed, inverted), 61 - @as(i32, room) - q);
 }
 
-/// 2^q * a / b
 fn divide(a: i32, b: i32, q: i32) i32 {
     if (a == 0) return 0;
     const room_a = headroom(a);
@@ -76,7 +72,6 @@ fn divide(a: i32, b: i32, q: i32) i32 {
     return shiftBack(first +% mulWB(missed, inverted), 29 + @as(i32, room_a) - room_b - q);
 }
 
-/// 2^(x / 128)
 fn exponent(x: i32) i32 {
     if (x < 0) return 0;
     if (x >= 3967) return std.math.maxInt(i32);
@@ -87,7 +82,6 @@ fn exponent(x: i32) i32 {
 }
 
 const Channel = struct {
-    /// In kHz: 8, 12 or 16. 0 if nothing has been decoded.
     rate: usize = 0,
     subframes: usize = 0,
     frames: usize = 0,
@@ -97,7 +91,6 @@ const Channel = struct {
     is_first: bool = true,
     gain: i32 = 65536,
     gain_index: i32 = 10,
-    /// The end of the prediction filter's output, in units of 2^-14.
     memory: [max_order]i32 = @splat(0),
     output: [max_frame + max_frame / 2]i16 = @splat(0),
     frequencies: [max_order]i16 = @splat(0),
@@ -217,7 +210,6 @@ const Channel = struct {
         }
     }
 
-    /// Distributes pulses over the halves of a block, and so on.
     fn split(r: *RangeDecoder, out: []i32, sum: u8) void {
         if (out.len == 1) {
             out[0] = sum;
@@ -266,7 +258,6 @@ const Channel = struct {
             i -= 1;
             const chosen: usize = select[i / 2] >> (if (i % 2 == 0) 0 else 4) & 1;
             const at = i + chosen * (n - 1);
-            // The last value has nothing after it to be predicted from.
             const predicted = if (i + 1 == n) 0 else v * predictors[at] >> 8;
             v = c.frequency_indices[i + 1] << 10;
             if (v > 0) v -= 102 else if (v < 0) v += 102;
@@ -277,7 +268,6 @@ const Channel = struct {
         return out;
     }
 
-    /// Keeps frequencies in order and a minimal distance apart.
     fn stabilize(f: []i16, minimum: []const i16) void {
         const n = f.len;
         for (0..20) |_| {
@@ -388,7 +378,6 @@ const Channel = struct {
                 const lag: usize = @intCast(lags[k]);
                 const reach = lag + taps / 2;
                 if (k == 0 or (k == 2 and interpolated)) {
-                    // Finds what excitation the past output would have had with this filter.
                     if (k == 2) @memcpy(c.output[past..][0 .. 2 * len], out[0 .. 2 * len]);
                     if (k == 0) inverse_gain = mulWB(inverse_gain, tables.ltp_scales[c.scale]) << 2;
                     const from = c.output[k * len ..][0..past];
@@ -429,7 +418,6 @@ const Channel = struct {
     }
 };
 
-/// Turns the frequencies that describe a prediction filter into its coefficients.
 fn toFilter(frequencies: []const i16) [max_order]i16 {
     const n = frequencies.len;
     const order: []const u8 = if (n == 16) &.{ 0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1 } else &.{ 0, 9, 6, 3, 4, 5, 8, 1, 2, 7 };
@@ -490,7 +478,6 @@ fn polynomial(cosines: []const i32, from: usize) [max_order / 2 + 1]i32 {
     return out;
 }
 
-/// Makes the resonances of a filter wider.
 fn expand(a: []i32, factor: i32) void {
     const less = factor - 65536;
     var f = factor;
@@ -533,10 +520,8 @@ fn isStable(filter: []const i16) bool {
     return true;
 }
 
-/// Brings the signal to 48 kHz: doubles the rate, then interpolates.
 const Resampler = struct {
     rate: usize = 0,
-    /// How much of the input is held back, so that all rates have the same delay.
     delay: usize = 0,
     step: i32 = 0,
     waiting: [16]i16 = @splat(0),
@@ -605,7 +590,6 @@ const Resampler = struct {
     }
 };
 
-/// Decodes the speech of an Opus frame, `out.len` samples at 48 kHz.
 pub fn decode(s: *Silk, r: *RangeDecoder, rate: usize, channel_count: usize, out: [][2]i16) void {
     const ms = out.len / 48;
     const all = s.channels[0..channel_count];
@@ -638,7 +622,6 @@ pub fn decode(s: *Silk, r: *RangeDecoder, rate: usize, channel_count: usize, out
         };
         for (&c.redundant, 0..) |*x, i| x.* = flags >> @intCast(i) & 1 != 0;
     }
-    // A copy of the previous packet, in case that was lost.
     for (0..all[0].frames) |i| for (all, 0..) |*c, n| if (c.redundant[i]) {
         if (channel_count == 2 and n == 0) {
             _ = readPredictors(r);
@@ -671,7 +654,6 @@ fn decodeFrame(s: *Silk, r: *RangeDecoder, out: [][2]i16, was_stereo: bool) void
         }
     }
     const len = s.channels[0].frameLen();
-    // Two samples of the last frame come first.
     var samples: [2][2 + max_frame]i16 = undefined;
     for (s.channels[0..s.channel_count], 0..) |*c, n| {
         const to = samples[n][2..][0..len];
@@ -712,7 +694,6 @@ fn readPredictors(r: *RangeDecoder) [2]i32 {
     return out;
 }
 
-/// Turns middle and side into left and right.
 fn separate(s: *Silk, middle: []i16, side: []i16, predictors: [2]i32) void {
     const n = middle.len - 2;
     const fade = 8 * s.channels[0].rate;

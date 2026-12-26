@@ -1,6 +1,3 @@
-//! Plays what is in a video and an audio track: decodes both on background tasks, keeps the time, and
-//! chooses the frame to show.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -15,10 +12,8 @@ pub const Frame = VideoDecoder.Frame;
 
 const Player = @This();
 
-/// The way to the sound server.
 pub const Sound = struct {
     path: []const u8,
-    /// Proves to the server who we are.
     cookie: [256]u8 = @splat(0),
 
     pub fn find(io: Io, environ: *const std.process.Environ.Map, buffer: *[Io.net.UnixAddress.max_len]u8) ?Sound {
@@ -39,50 +34,37 @@ const Picture = struct { frame: *Frame, time: i64 };
 
 const ns_per_ms = std.time.ns_per_ms;
 const queue_length = 6;
-/// How long the time stands still for sound to be heard.
 const patience = 1500 * ns_per_ms;
-/// How long an Opus decoder takes to converge.
 const preroll = 80 * ns_per_ms;
 
 gpa: Allocator,
 io: Io,
-/// An event to signal when there is something to look at.
 wake: ?posix.fd_t,
 sound: ?*const Sound,
 
 mutex: Io.Mutex = .init,
-/// Tells the video task about changes.
 changed: Io.Condition = .init,
-/// An event that tells the audio task about changes.
 bell: ?posix.fd_t = null,
 tasks: [2]?Io.Future(void) = .{ null, null },
 stopping: bool = false,
 
 video: Track = .{},
 audio: Track = .{},
-/// The start of the audio that is not to be heard.
 audio_delay: i64 = 0,
-/// No more frames will come after those in the tracks.
 is_complete: bool = false,
 
 running: bool = false,
-/// The media time at the moment `since`.
 base: i64 = 0,
 since: i64 = 0,
 rate: f64 = 1,
 volume: f32 = 1,
-/// The media time does not go beyond this.
 limit: i64 = std.math.maxInt(i64),
-/// Whether the time follows the sound, and since when it waits for the sound to start.
 has_sound: bool = false,
 waiting: ?i64 = null,
-/// The latest media time that was seen.
 seen: i64 = 0,
 
 target: i64 = 0,
-/// Counts jumps in time, which the video follows.
 jumps: u32 = 0,
-/// Counts jumps in time and changes of the rate, which the audio follows.
 turns: u32 = 0,
 
 queue: [queue_length]Picture = undefined,
@@ -93,7 +75,6 @@ shown_jump: ?u32 = null,
 failed: bool = false,
 total: u32 = 0,
 dropped: u32 = 0,
-/// Something happened that the owner should look at.
 news: std.atomic.Value(bool) = .init(false),
 
 pub fn create(gpa: Allocator, io: Io, wake: ?posix.fd_t, sound: ?*const Sound) Allocator.Error!*Player {
@@ -107,7 +88,6 @@ pub fn destroy(p: *Player) void {
     p.gpa.destroy(p);
 }
 
-/// Goes back to the state after creation, except for the rate and the volume.
 pub fn stop(p: *Player) void {
     const io = p.io;
     p.mutex.lockUncancelable(io);
@@ -126,7 +106,6 @@ pub fn stop(p: *Player) void {
     p.* = .{ .gpa = p.gpa, .io = io, .wake = p.wake, .sound = p.sound, .rate = p.rate, .volume = p.volume };
 }
 
-/// Makes the tasks look at what has changed.
 fn notify(p: *Player) void {
     p.changed.broadcast(p.io);
     ring(p.bell);
@@ -164,7 +143,6 @@ pub fn startAudio(p: *Player) void {
     };
 }
 
-/// Locks the tracks. They belong to the owner of the player, which may read them without the lock.
 pub fn beginChange(p: *Player) void {
     p.mutex.lockUncancelable(p.io);
 }
@@ -185,7 +163,6 @@ fn timeAt(p: *Player, at: i64) i64 {
     return p.seen;
 }
 
-/// Makes the media time continue from here.
 fn anchor(p: *Player) void {
     const at = p.now();
     p.base = p.timeAt(at);
@@ -237,12 +214,10 @@ pub fn seek(p: *Player, to: i64) void {
     p.turns +%= 1;
 }
 
-/// Whether the frame of the latest jump is there.
 pub fn hasPicture(p: *const Player) bool {
     return p.shown_jump == p.jumps;
 }
 
-/// Chooses the frame to show. Returns whether it is another one than before.
 pub fn advance(p: *Player) bool {
     p.mutex.lockUncancelable(p.io);
     defer p.mutex.unlock(p.io);
@@ -262,7 +237,6 @@ pub fn advance(p: *Player) bool {
     return true;
 }
 
-/// In how many nanoseconds the next frame is due, or the time ends.
 pub fn delay(p: *Player) ?i64 {
     p.mutex.lockUncancelable(p.io);
     defer p.mutex.unlock(p.io);
@@ -283,14 +257,11 @@ fn emptyQueue(p: *Player) void {
 
 const VideoState = struct {
     jump: ?u32 = null,
-    /// What was decoded last.
     group: ?u32 = null,
     time: i64 = 0,
     end: i64 = 0,
-    /// Frames that end before this are only decoded for others.
     visible: i64 = 0,
 
-    /// Chooses the packet to decode next.
     fn next(s: *VideoState, p: *Player) ?Track.Packet {
         const list = p.video.packets.items;
         if (s.jump != p.jumps) {
@@ -358,16 +329,12 @@ fn playVideo(p: *Player) void {
     }
 }
 
-/// Decodes the audio track into one sample after the other.
 const AudioReader = struct {
     decoder: OpusDecoder = .{},
     data: std.ArrayList(u8) = .empty,
     samples: [OpusDecoder.max_samples][2]f32 = undefined,
-    /// What has been decoded but not read yet.
     rest: []const [2]f32 = &.{},
-    /// The number of the first sample of the rest.
     rest_at: i64 = 0,
-    /// The number of the sample to read next.
     at: i64 = 0,
     target: i64 = 0,
     last: ?Track.Packet = null,
@@ -393,7 +360,6 @@ const AudioReader = struct {
         return if (packet.time - last.end > Track.tolerance) null else packet;
     }
 
-    /// Reads as many samples as there are, up to the size of `out`.
     fn read(r: *AudioReader, p: *Player, out: [][2]f32) Allocator.Error!usize {
         var done: usize = 0;
         while (done < out.len) {
@@ -431,7 +397,6 @@ const AudioReader = struct {
             const late = p.audio_delay;
             p.mutex.unlock(p.io);
             try kept;
-            // Times are rounded, so a sample more or less does not mean that there is a gap.
             const continued = r.rest_at;
             const start = toSamples(packet.time - late);
             r.rest_at = if (r.last != null and @abs(start - continued) <= PulseAudio.rate / 100) continued else start;
@@ -549,7 +514,6 @@ fn runAudio(p: *Player) PulseAudio.Error!void {
     }
 }
 
-/// Brings the media time in line with what is heard.
 fn follow(p: *Player, turn: u32, heard: i64) void {
     p.mutex.lockUncancelable(p.io);
     defer p.mutex.unlock(p.io);

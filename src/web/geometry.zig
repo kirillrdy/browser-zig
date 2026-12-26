@@ -47,7 +47,6 @@ pub const Rect = struct {
     }
 };
 
-/// Null for what the cascade has not reached since it last forgot its styles, which is only what is not shown.
 pub fn currentStyle(page: *const Page, node: *const Node) ?*const css.Style {
     if (node.style_generation != page.cascade.generation) return null;
     const computed: *const css.Computed = @ptrCast(@alignCast(node.computed orelse return null));

@@ -1,4 +1,3 @@
-//! Decodes Opus audio to stereo at 48 kHz.
 const std = @import("std");
 const Celt = @import("Celt.zig");
 const RangeDecoder = @import("RangeDecoder.zig");
@@ -8,7 +7,6 @@ const Decoder = @This();
 
 pub const Error = error{InvalidOpus};
 pub const rate = 48000;
-/// The most samples a packet may have.
 pub const max_samples = rate * 120 / 1000;
 const max_frame = 2880;
 
@@ -17,15 +15,12 @@ const Mode = enum { silk, hybrid, celt };
 silk: Silk = .{},
 celt: Celt = .{},
 last_mode: ?Mode = null,
-/// Whether the last frame ended with a part that eases the change to another mode.
 last_eased: bool = false,
 
 const Header = struct {
     mode: Mode,
-    /// Of speech, in kHz.
     speech_rate: usize,
     end_band: usize,
-    /// Samples in each frame.
     size: usize,
     channels: usize,
 
@@ -128,7 +123,6 @@ const Frames = struct {
     }
 };
 
-/// Returns the part of `out` that has been filled.
 pub fn decode(d: *Decoder, packet: []const u8, out: *[max_samples][2]f32) Error![]const [2]f32 {
     const f = try Frames.init(packet);
     for (f.list[0..f.count], 0..) |frame, i| d.decodeFrame(&f.header, frame, out[i * f.header.size ..][0..f.header.size]);
@@ -137,7 +131,6 @@ pub fn decode(d: *Decoder, packet: []const u8, out: *[max_samples][2]f32) Error!
 
 fn decodeFrame(d: *Decoder, h: *const Header, data: []const u8, out: [][2]f32) void {
     @memset(out, @splat(0));
-    // The encoder had nothing to say.
     if (data.len <= 1) return;
     var r: RangeDecoder = .init(data);
     const mode = h.mode;
@@ -148,7 +141,6 @@ fn decodeFrame(d: *Decoder, h: *const Header, data: []const u8, out: [][2]f32) v
         for (out, speech[0..out.len]) |*o, s| o.* = .{ @as(f32, @floatFromInt(s[0])) / 32768, @as(f32, @floatFromInt(s[1])) / 32768 };
     }
 
-    // Where the mode changes, a short frame of music covers the gap.
     var eased = false;
     var from_celt = false;
     var easing: [240][2]f32 = undefined;
@@ -171,7 +163,6 @@ fn decodeFrame(d: *Decoder, h: *const Header, data: []const u8, out: [][2]f32) v
         d.celt.decode(&r, @intCast(std.math.log2_int(usize, out.len / 120)), if (mode == .hybrid) 17 else 0, h.end_band, h.channels, music[0..out.len]);
         for (out, music[0..out.len]) |*o, m| o.* = .{ o[0] + m[0], o[1] + m[1] };
     } else if (d.last_mode == .hybrid and !(eased and from_celt and d.last_eased)) {
-        // Lets the high frequencies fade.
         var fade: [120][2]f32 = undefined;
         var silence: RangeDecoder = .init(&.{ 0xFF, 0xFF });
         d.celt.decode(&silence, 0, 0, h.end_band, h.channels, &fade);

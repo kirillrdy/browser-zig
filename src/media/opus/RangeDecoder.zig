@@ -1,4 +1,3 @@
-//! The entropy decoder of Opus. Symbols are read from the front of a frame, raw bits from its end.
 const std = @import("std");
 const RangeDecoder = @This();
 
@@ -6,10 +5,8 @@ data: []const u8,
 at: usize = 0,
 range: u32 = 128,
 value: u32 = 0,
-/// The byte that has been read, but used only in part.
 rest: u32 = 0,
 total_bits: i32 = 9,
-/// Raw bits read from the end, but not used yet.
 window: u64 = 0,
 window_bits: u32 = 0,
 end: usize = 0,
@@ -38,12 +35,10 @@ fn normalize(r: *RangeDecoder) void {
     }
 }
 
-/// How many bits have been used, rounded up.
 pub fn tell(r: *const RangeDecoder) i32 {
     return r.total_bits - (32 - @as(i32, @clz(r.range)));
 }
 
-/// The same in eighths of a bit.
 pub fn tellFraction(r: *const RangeDecoder) i32 {
     const corrections = [8]u32{ 35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535 };
     const log: i32 = 32 - @as(i32, @clz(r.range));
@@ -52,7 +47,6 @@ pub fn tellFraction(r: *const RangeDecoder) i32 {
     return (r.total_bits << 3) - ((log << 3) + @as(i32, @intCast(b + @intFromBool(top > corrections[b]))));
 }
 
-/// Finds where in a distribution of the given total the next symbol lies. `update` must follow.
 pub fn decode(r: *RangeDecoder, total: u32) u32 {
     return total - @min(r.value / (r.range / total) + 1, total);
 }
@@ -65,7 +59,6 @@ pub fn update(r: *RangeDecoder, low: u32, high: u32, total: u32) void {
     r.normalize();
 }
 
-/// Reads a bit which is one with a probability of 1 / 2^n.
 pub fn bit(r: *RangeDecoder, n: u5) bool {
     const s = r.range >> n;
     const one = r.value < s;
@@ -77,7 +70,6 @@ pub fn bit(r: *RangeDecoder, n: u5) bool {
     return one;
 }
 
-/// Reads a symbol from an inverse cumulative distribution that ends with 0 and has a total of 2^n.
 pub fn symbol(r: *RangeDecoder, table: []const u8, n: u5) u8 {
     const unit = r.range >> n;
     var s = r.range;
@@ -94,7 +86,6 @@ pub fn symbol(r: *RangeDecoder, table: []const u8, n: u5) u8 {
     unreachable;
 }
 
-/// Reads a number below `total`, all of which are equally likely.
 pub fn uniform(r: *RangeDecoder, total: u32) u32 {
     const max = total - 1;
     const log: u32 = 32 - @clz(max);

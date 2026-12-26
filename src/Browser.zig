@@ -38,7 +38,6 @@ shown_url: []const u8 = "",
 
 zoom: f32 = 1,
 needs_paint: bool = true,
-/// Counts what the window has shown, except for frames of videos.
 content: u32 = 0,
 video_area: Canvas.Rect = .empty,
 quit: bool = false,

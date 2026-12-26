@@ -13,7 +13,6 @@ fn Float(comptime t: ValType) type {
     return if (t == .f32) f32 else f64;
 }
 
-/// What follows the type in a name, as in "add".
 fn suffix(comptime n: Numeric) []const u8 {
     return @tagName(n)[4..];
 }
@@ -97,7 +96,6 @@ inline fn bits(F: type, v: F) u64 {
     return @as(@Int(.unsigned, @bitSizeOf(F)), @bitCast(v));
 }
 
-/// Rounds to the nearest integer, and to an even one from halfway between two.
 fn nearest(F: type, v: F) F {
     const whole: F = 1 << std.math.floatMantissaBits(F);
     if (!(@abs(v) < whole)) return v;
@@ -154,7 +152,6 @@ pub inline fn unary(comptime n: Numeric, x: u64) Trap!u64 {
     const sign = @as(U, 1) << (@bitSizeOf(U) - 1);
     if (comptime is(n, "abs")) return a & ~sign;
     if (comptime is(n, "neg")) return a ^ sign;
-    // Adding makes a signaling NaN quiet, which not all of the following would.
     if (v != v) return bits(Float(s.result), @floatCast(v + v));
     if (comptime is(n, "ceil")) return bits(F, @ceil(v));
     if (comptime is(n, "floor")) return bits(F, @floor(v));

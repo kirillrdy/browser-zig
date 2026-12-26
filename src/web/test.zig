@@ -391,12 +391,6 @@ test "mouse and keyboard reach the page" {
     try std.testing.expectEqual(100, page.scroll[1]);
 }
 
-/// Compiled from this, with functions named after what they do:
-///   imports env.note (i32) -> i32 and env.base, an immutable i32 global
-///   memory of 1 to 3 pages with "hello" at 8, a table of fac, swap, note and null, a mutable global count
-///   old(x) = x + 7 * 10, with x still on the stack when its local becomes 7
-///   pick(x) = br_table over three blocks: 111, 110 or 100; read(x) = the signed byte at x + 8
-///   tell(x) = note(x) after adding base to count; apply(i, x) = call_indirect i64 -> i64
 const wasm_module = "AGFzbQEAAAABIQZgAn9+An5/YAF/AX9gAX4BfmACf34BfmACf38Bf2AAAAIYAgNlbnYEbm90ZQABA2VudgRiYXNlA38AAwwLAAIBAQEBAQEDBAUEBAFwAAQFBAEBAQMGBgF/AUEACwdkDgZtZW1vcnkCAAV0YWJsZQEABWNvdW50AwEEc3dhcAABA2ZhYwACA3N1bQADA29sZAAEBHBpY2sABQRyZWFkAAYEZ3JvdwAHBHRlbGwACAVhcHBseQAJA2RpdgAKBGRlZXAACwkJAQBBAAsDAgEACpcBCwYAIAEgAAsVACAAUAR+QgEFIAAgAEIBfRACfgsLGQEBfwNAIAEgAGohASAAQQFrIgANAAsgAQsOACAAQQchACAAQQpsagsbAAJ/An8Cf0HkACAADgIAAQILQQFqC0EKagsLBwAgACwACAsGACAAQAALDQAjASMAaiQBIAAQAAsJACABIAARAgALBwAgACABbQsEABALCwsLAQBBCAsFaGVsbG8=";
 
 test "WebAssembly modules compile, link and run" {
@@ -521,7 +515,6 @@ test "a video plays from a file" {
     var canvas: Canvas = .init(pixels, 96, 64);
     var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 1 };
     try painter.document(page.tree);
-    // The test picture starts with a black bar at the bottom left and red to the right of it.
     try std.testing.expect(pixels[60 * 96 + 4] & 0xF0F0F0 == 0);
 }
 
@@ -856,7 +849,6 @@ test "history methods act on the history they are called on" {
     try h.expect("log.join()", "#b,1,,0,TypeError");
 }
 
-/// Signs users in: it hands out cookies on the way through redirects, and answers with what it was sent.
 fn serveSignIn(server: *std.Io.net.Server) void {
     while (true) {
         const stream = server.accept(io) catch return;

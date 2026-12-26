@@ -1,12 +1,9 @@
-//! The arithmetic decoder of VP9: reads bits whose probability of being zero is known.
 const std = @import("std");
 const BoolReader = @This();
 
 data: []const u8,
-/// The next bits of the stream, starting at the most significant one.
 value: u64 = 0,
 range: u32 = 255,
-/// How many bits of `value` are valid, less the 8 that reading one bit may need.
 count: i32 = -8,
 
 pub fn init(data: []const u8) error{InvalidVp9}!BoolReader {
@@ -32,7 +29,6 @@ fn fill(r: *BoolReader) void {
         r.count += 8;
         r.data = r.data[1..];
     }
-    // Past the end the stream continues with zeros.
     if (r.data.len == 0) r.count += 1 << 28;
 }
 
@@ -60,7 +56,6 @@ pub fn literal(r: *BoolReader, n: u5) u32 {
     return v;
 }
 
-/// Walks a tree whose positive entries are indices of the next pair, and the others negated leaves.
 pub inline fn tree(r: *BoolReader, comptime nodes: []const i8, probabilities: []const u8) u8 {
     var i: i8 = 0;
     while (true) {

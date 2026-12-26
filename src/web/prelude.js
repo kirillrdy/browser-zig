@@ -141,7 +141,6 @@
   const location = new Location();
   for (const o of [window, Document.prototype]) Object.defineProperty(o, "location", { configurable: false, enumerable: true, get() { return o === window || this.defaultView === window ? location : this.defaultView ? this.defaultView.location : null; }, set(v) { location.href = v; } });
 
-  // Pages call these with the history of another frame.
   class History {
     get length() { return host.historyLength(this); }
     get state() { return host.historyState(this); }
@@ -320,7 +319,6 @@
     async bytes() { return (await this.#take()).slice(); }
     async blob() { return new Blob([await this.#take()], { type: this.headers.get("content-type") ?? "" }); }
   }
-  // Pages may redefine the properties of a request, which must not change what is fetched.
   class Request extends Body {
     #state;
     static { requestState = (r) => r.#state; }
@@ -935,7 +933,6 @@
     if (mime === "video/mp4" || mime === "audio/mp4") return "mp4";
     return null;
   };
-  // What `type` says about a format: "", "maybe" or "probably".
   const mediaSupport = (type) => {
     const [mime, ...rest] = String(type).split(";").map((s) => s.trim());
     if (!/^(video|audio)\/(webm|mp4)$/i.test(mime)) return "";
@@ -980,7 +977,6 @@
   const timeOf = (m) => m.info ? (m.ended ? m.duration : m.player.time()) : m.start;
   const isOver = (m, t) => m.complete && t >= m.duration - 0.001;
   const rangeOf = (m, t) => { const r = m.player.ranges(-1); for (let i = 0; i < r.length; i += 2) if (r[i] - 0.1 <= t && t < r[i + 1]) return r[i + 1]; return null; };
-  // Remembers which part of the media has been played.
   const countPlayed = (m, t) => {
     if (m.from === null || t <= m.from) return;
     const all = [], add = [m.from, t];
@@ -1001,7 +997,6 @@
     fire(e, "error");
   };
   const setDuration = (e, d) => { const m = mediaOf(e); if (!Object.is(m.duration, d)) { m.duration = d; if (m.readyState > 0) fire(e, "durationchange"); } };
-  // Everything that follows from new data, time that has passed, or an action of a script.
   const updateMedia = (e) => {
     const m = mediaOf(e), p = m.player;
     if (!p || m.error || !m.info) return;
@@ -1212,7 +1207,6 @@
 
   const sourceOf = (b) => { const s = b._source; if (!s) throw new DOMException("This SourceBuffer has been removed from the parent media source.", "InvalidStateError"); return s; };
   const idleSource = (b) => { const s = sourceOf(b); if (b._updating) throw new DOMException("This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.", "InvalidStateError"); return s; };
-  // Enough for some minutes, like in other browsers.
   const mediaQuota = { video: 150 << 20, audio: 12 << 20 };
   class SourceBuffer extends EventTarget {
     _updating = false; _offset = 0; _start = 0; _end = Infinity; _job = 0; _described = false;
@@ -1379,7 +1373,6 @@
       this._element = null; this._duration = NaN;
       setReadyState(this, "closed");
     }
-    // The data of a buffer has changed.
     _refresh() {
       const e = this._element;
       if (!e) return;

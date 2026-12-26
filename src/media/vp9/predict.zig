@@ -1,4 +1,3 @@
-//! Predicting blocks from their neighbours in the same frame, and from other frames.
 const std = @import("std");
 const tables = @import("tables.zig");
 
@@ -23,7 +22,6 @@ pub const Mode = enum(u8) {
     }
 };
 
-/// What surrounds a block. `above` starts with the pixel to its upper left.
 pub const Edges = struct {
     above: [65]u8 = undefined,
     left: [32]u8 = undefined,
@@ -107,7 +105,6 @@ fn intraSized(comptime n: usize, mode: Mode, e: *const Edges, out: [*]u8, stride
             for (0..n) |r| out[r * stride ..][0..n].* = line[2 * r ..][0..n].*;
         },
         .d135, .d117, .d153 => {
-            // The edge from the lower left over the corner to the upper right.
             var edge: [2 * n + 1]u8 = undefined;
             for (0..n) |i| edge[n - 1 - i] = left[i];
             edge[n] = corner;
@@ -129,7 +126,6 @@ fn intraSized(comptime n: usize, mode: Mode, e: *const Edges, out: [*]u8, stride
                 }
                 for (0..n) |r| out[r * stride ..][0..n].* = rows[r & 1][start - r / 2 ..][0..n].*;
             } else {
-                // The rows are windows of one line, two apart.
                 var line: [3 * n]u8 = undefined;
                 for (0..n) |i| {
                     line[2 * i] = avg2(edge[i], edge[i + 1]);
@@ -155,13 +151,11 @@ pub const Source = struct {
     stride: usize,
 };
 
-/// Position and step in sixteenths of a pixel.
 pub const Motion = struct { x: i32, y: i32, step_x: i32 = 16, step_y: i32 = 16 };
 
 const max_reach = 64 * 2 + 16;
 pub const Scratch = [max_reach * max_reach]u8;
 
-/// Predicts a block from another frame, whose edge pixels continue forever.
 pub fn inter(from: Plane, m: Motion, w: usize, h: usize, filter: u8, average: bool, out: [*]u8, stride: usize, scratch: *Scratch) void {
     const scaled = m.step_x != 16 or m.step_y != 16;
     const fx: usize = @intCast(m.x & 15);
@@ -206,7 +200,6 @@ inline fn put(comptime w: usize, comptime average: bool, to: *[w]u8, v: @Vector(
     to.* = if (average) @as(@Vector(w, u8), @intCast((@as(Wide, v) + @as(Wide, @as(@Vector(w, u8), to.*)) + @as(Wide, @splat(1))) >> @splat(1))) else v;
 }
 
-/// Applies a filter to eight neighbours `step` apart.
 inline fn convolve(comptime w: usize, src: [*]const u8, step: usize, kernel: *const [8]i16) @Vector(w, u8) {
     const V = @Vector(w, i32);
     var sum: V = @splat(64);

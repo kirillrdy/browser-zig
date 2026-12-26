@@ -191,7 +191,6 @@ pub const Node = struct {
         custom: bool = false,
         observed: bool = false,
         lead: bool = false,
-        /// The children whose styles depend on their position are marked.
         positions: bool = false,
     } = .{},
 
@@ -422,7 +421,6 @@ pub const Document = struct {
         return doc;
     }
 
-    /// The document that owns the contents of this one's templates. It has no view, so nothing in it runs.
     pub fn templateDocument(doc: *Document) Allocator.Error!*Document {
         if (doc.inert) |d| return d;
         const d = try create(doc.arena);

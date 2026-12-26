@@ -27,7 +27,6 @@ pub const Painter = struct {
     y: f32 = 0,
     invert: bool = false,
     scroll: [2]f32 = .{ 0, 0 },
-    /// Grows to the area that videos cover.
     video_area: ?*Canvas.Rect = null,
 
     pub fn document(p: *Painter, tree: layout.Tree) Allocator.Error!void {
@@ -37,7 +36,6 @@ pub const Painter = struct {
         try p.contents(tree);
     }
 
-    /// The box whose background covers the whole page.
     fn backdropOf(root: *const Box) *const Box {
         if (root.style.background.a != 0 or root.background_image != null) return root;
         var source = root;
@@ -214,7 +212,6 @@ pub const Painter = struct {
             try corners.moveTo(.{ 0, 0 });
             for ([_]Path.Point{ .{ w, 0 }, .{ w, h }, .{ 0, h } }) |c| try corners.lineTo(c);
             p.canvas.drawTransformed(.{ .width = width, .height = height, .pixels = pixels }, inverse, corners.bounds(), s.opacity);
-            // The videos are somewhere in what the layer may cover.
             if (has_video) if (p.video_area) |total| {
                 total.* = total.unite(outer.clip);
             };
@@ -232,7 +229,6 @@ pub const Painter = struct {
         p.canvas.drawLayer(.{ .width = width, .height = height, .pixels = pixels }, .{ @floatFromInt(area.left), @floatFromInt(area.top), @floatFromInt(width), @floatFromInt(height) }, s.opacity);
     }
 
-    /// Paints a box onto transparent pixels of its own. Returns whether there is a video in it.
     fn offscreen(p: *Painter, pixels: []u32, width: u32, height: u32, origin: [2]f32, b: *const Box, at: [2]f32, how: Situation) Allocator.Error!bool {
         @memset(pixels, 0);
         var target: Canvas = .init(pixels, width, height);

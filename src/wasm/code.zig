@@ -49,7 +49,6 @@ pub const Access = enum(u8) {
         };
     }
 
-    /// The integer stored in memory, which loads extend by its signedness.
     pub fn Stored(comptime a: Access) type {
         const text = @tagName(a);
         const suffix = text[if (a.isStore()) 9 else 8..];
@@ -86,7 +85,6 @@ pub const Numeric = enum(u8) {
     f64_convert_i32_s, f64_convert_i32_u, f64_convert_i64_s, f64_convert_i64_u, f64_promote_f32,
     i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64,
     i32_extend8_s, i32_extend16_s, i64_extend8_s, i64_extend16_s, i64_extend32_s,
-    // These follow the 0xFC prefix, as 0 to 7.
     i32_trunc_sat_f32_s, i32_trunc_sat_f32_u, i32_trunc_sat_f64_s, i32_trunc_sat_f64_u,
     i64_trunc_sat_f32_s, i64_trunc_sat_f32_u, i64_trunc_sat_f64_s, i64_trunc_sat_f64_u,
     // zig fmt: on
@@ -170,57 +168,35 @@ pub const Numeric = enum(u8) {
     pub const count = @typeInfo(Numeric).@"enum".field_names.len;
 };
 
-/// Instructions address the frame's slots: locals first, then the operand stack.
-/// `a` is the destination unless noted, and `x` the distance to jump in branches.
 const Special = enum {
-    /// a = b
     copy,
-    /// a.. = b.., c slots
     copy_many,
-    /// a = x, y
     constant,
-    /// a = x is not zero ? b : c
     select,
     jump,
-    /// if a
     jump_if,
-    /// if not a
     jump_unless,
-    /// Continue at one of the x + 1 following jumps, by a
     jump_table,
-    /// Return c slots from b
     ret,
-    /// Call the module's own function x with arguments from slot a
     call,
-    /// Call the function x, an import
     call_import,
-    /// Call the element at b of table c, which must have type x
     call_indirect,
-    /// Not in code: calls whichever function the previous two found
     invoke,
     @"unreachable",
     global_get,
-    /// global x = b
     global_set,
     memory_size,
-    /// a = result of growing by b
     memory_grow,
-    /// at a, from b, c bytes of segment x
     memory_init,
     data_drop,
     memory_copy,
     memory_fill,
-    /// a = element b of table x
     table_get,
-    /// element a of table x = b
     table_set,
     table_size,
-    /// a = result of growing table x by c, filled with b
     table_grow,
     table_fill,
-    /// at a in table x, from b in table y, c elements
     table_copy,
-    /// at a in table y, from b in segment x, c elements
     table_init,
     elem_drop,
     ref_func,
@@ -229,8 +205,6 @@ const Special = enum {
 const special_count = @typeInfo(Special).@"enum".field_names.len;
 const access_count = @typeInfo(Access).@"enum".field_names.len;
 
-/// The forms of a numeric instruction: a = b op c, a = b op constant,
-/// and for comparisons a jump if a op b, or a op y.
 pub const Form = enum { plain, constant, jump, jump_constant };
 
 pub const Op = blk: {

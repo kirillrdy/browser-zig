@@ -3,7 +3,6 @@ const Allocator = std.mem.Allocator;
 const tables = @import("unicode_tables.zig");
 const String = @import("string.zig").String;
 
-/// The entry of a sorted list that starts with the first and the last character it is for.
 fn findRange(list: anytype, c: u21) ?std.meta.Elem(@TypeOf(list)) {
     var low: usize = 0;
     var high: usize = list.len;
@@ -15,7 +14,6 @@ fn findRange(list: anytype, c: u21) ?std.meta.Elem(@TypeOf(list)) {
     return null;
 }
 
-/// What a sorted list of pairs has for a character.
 fn findPair(list: anytype, c: u21) ?@FieldType(std.meta.Elem(@TypeOf(list)), "1") {
     var low: usize = 0;
     var high: usize = list.len;

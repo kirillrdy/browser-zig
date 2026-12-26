@@ -1,4 +1,3 @@
-//! Function types by structure, so that comparing two of any module is comparing indices.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const FuncType = @import("code.zig").FuncType;

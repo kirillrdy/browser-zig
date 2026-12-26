@@ -1,4 +1,3 @@
-//! The WebAssembly object. What takes a Response is in web/prelude.js.
 const std = @import("std");
 const Vm = @import("../js/Vm.zig");
 const Error = Vm.Error;
@@ -53,7 +52,6 @@ fn prototype(comptime class: object.Class) Realm.Intrinsic {
     return @field(Realm.Intrinsic, @tagName(class) ++ "_prototype");
 }
 
-/// The object for a memory, table or global, which is always the same one.
 fn wrap(vm: *Vm, comptime class: object.Class, cell: *Cell(class)) Error!Value {
     if (cell.object) |o| return .object(o);
     const o = try vm.newCellObject(vm.realm.get(prototype(class)), class, cell);
@@ -79,7 +77,6 @@ fn compile(vm: *Vm, source: []const u8, what: []const u8, p: *Object) Error!*Obj
     errdefer module.deinit();
     const cell = try vm.heap.create(store.Compiled);
     cell.* = .{ .module = module };
-    // From here on the cell owns the module, also if there is no room for the object.
     module = .{ .arena = .init(vm.gpa) };
     return vm.newCellObject(p, .wasm_module, cell);
 }
@@ -335,7 +332,6 @@ fn validate(vm: *Vm, c: *const Call) Error!Value {
     return .true;
 }
 
-/// A promise for what the function returns or throws.
 fn promised(vm: *Vm, c: *const Call, f: *const fn (*Vm, *const Call) Error!Value) Error!Value {
     const o = try promise.new(vm);
     if (f(vm, c)) |v| try promise.resolve(vm, o, v) else |err| {
@@ -419,7 +415,6 @@ fn typeNamed(vm: *Vm, v: Value) Error!?ValType {
     return if (t == .bottom or t == .funcref) null else t;
 }
 
-/// What a reference is when it is left out: null for functions, undefined for the rest.
 fn defaultReference(vm: *Vm, t: ValType, c: *const Call, i: usize) Error!u64 {
     if (t == .funcref and (i >= c.args.len or c.arg(i) == .undefined)) return 0;
     return convert.fromValue(vm, t, c.arg(i));

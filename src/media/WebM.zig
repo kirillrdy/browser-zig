@@ -1,4 +1,3 @@
-//! Takes WebM apart into the packets of its tracks. The data may arrive in pieces of any size.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -15,14 +14,11 @@ pub const Track = struct {
     width: u32 = 0,
     height: u32 = 0,
     channels: u8 = 1,
-    /// Of a frame, in nanoseconds, or 0.
     duration: u64 = 0,
-    /// The start of the audio that is not to be heard, in nanoseconds.
     delay: u64 = 0,
 };
 
 pub const Info = struct {
-    /// In nanoseconds.
     duration: ?u64 = null,
     tracks: [max_tracks]Track = undefined,
     count: usize = 0,
@@ -36,7 +32,6 @@ pub const Info = struct {
 
 pub const Packet = struct {
     track: u64,
-    /// In nanoseconds.
     time: i64,
     duration: ?u64 = null,
     is_key: bool,
@@ -44,7 +39,6 @@ pub const Packet = struct {
 };
 
 pub const Event = union(enum) {
-    /// The description of the tracks, which starts a stream.
     info: Info,
     packet: Packet,
 };
@@ -52,7 +46,6 @@ pub const Event = union(enum) {
 const max_element = 64 << 20;
 
 buffer: std.ArrayList(u8) = .empty,
-/// How much of the buffer has been read.
 at: usize = 0,
 scale: u64 = 1_000_000,
 duration: ?f64 = null,
@@ -63,14 +56,12 @@ pub fn deinit(w: *WebM, gpa: Allocator) void {
     w.buffer.deinit(gpa);
 }
 
-/// Forgets an element that has arrived in part, but not the description of the tracks.
 pub fn abort(w: *WebM) void {
     w.buffer.clearRetainingCapacity();
     w.at = 0;
     w.cluster_time = null;
 }
 
-/// Adds data, which makes packets returned before invalid.
 pub fn push(w: *WebM, gpa: Allocator, data: []const u8) Allocator.Error!void {
     w.buffer.replaceRangeAssumeCapacity(0, w.at, &.{});
     w.at = 0;
@@ -108,10 +99,8 @@ const Id = enum(u32) {
 const Element = struct {
     id: Id,
     header: usize,
-    /// Unknown if the element lasts until the next of its kind.
     size: ?u64,
 
-    /// Returns null if `data` ends too early.
     fn read(data: []const u8) Error!?Element {
         if (data.len == 0) return null;
         const id_len = @clz(data[0]) + @as(usize, 1);
@@ -128,7 +117,6 @@ const Element = struct {
     }
 };
 
-/// Walks the elements inside a complete one.
 const Children = struct {
     rest: []const u8,
 
@@ -157,11 +145,9 @@ fn float(data: []const u8) Error!f64 {
     };
 }
 
-/// The next event of the data so far. Packets are valid until more data is added.
 pub fn next(w: *WebM) Error!?Event {
     while (try Element.read(w.buffer.items[w.at..])) |e| {
         switch (e.id) {
-            // Their children are read as if they were on the same level.
             .segment, .cluster => {
                 w.at += e.header;
                 if (e.id == .cluster) w.cluster_time = null;
