@@ -235,6 +235,38 @@ test "rounded boxes clip their content and borders meet at an angle" {
     try std.testing.expectEqual(0xFFFFFFFF, pixels[35 * 20 + 10]);
 }
 
+test "SVG gradients and masks" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const page = try h.open("<!doctype html>" ++ rects ++
+        \\<style>:root{--c:#00f}</style><svg width=20 height=20 style="display:block"><defs>
+        \\<linearGradient id=g x1=0 x2=0 y1=1 y2=0><stop offset=50% stop-color=var(--c)></stop><stop offset=50% stop-color=red></stop></linearGradient>
+        \\<mask id=m x=0 y=0 width=20 height=20><rect width=10 height=20 fill=#fff></rect></mask>
+        \\<mask id=l><rect width=20 height=20 fill=#fff mask=url(#l)></rect></mask></defs>
+        \\<rect width=20 height=20 style="fill:url(#g);mask:url(#m)"></rect><rect width=0 height=5 fill=url(#none) mask=url(#l)></rect></svg>
+    , 20, 20);
+    var pixels: [20 * 20]u32 = @splat(0xFFFFFFFF);
+    var canvas: Canvas = .init(&pixels, 20, 20);
+    var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 1 };
+    try painter.document(page.tree);
+    try std.testing.expectEqual(0xFFFF0000, pixels[2 * 20 + 5]);
+    try std.testing.expectEqual(0xFF0000FF, pixels[17 * 20 + 5]);
+    try std.testing.expectEqual(0xFFFFFFFF, pixels[2 * 20 + 15]);
+    try h.expect("[CSS.supports('mask', 'url(#m)'), CSS.supports('mask', 'url(a.png)')].join()", "true,false");
+}
+
+test "grid percentages include the gaps, and images share the baseline of their line" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html>" ++ rects ++
+        \\<style>body{font:14px/21px sans-serif}</style><div style="display:grid;grid-template-columns:auto 0 minmax(0,calc(100% - 56px));grid-gap:16px;width:400px">
+        \\<div id=a style="width:40px;height:9px"></div><div id=b style="grid-column:2/span 2"></div></div>
+        \\<div id=c><div style="display:inline-block"><img style="vertical-align:middle;width:60px;height:60px"></div></div>
+    , 400, 300);
+    try h.expect("rect('b')", "56,0,344,9");
+    try h.expect("rect('c')", "0,9,400,60");
+}
+
 test "styles and layout follow changes to the document" {
     const h = try Harness.init();
     defer h.deinit();

@@ -526,7 +526,7 @@ fn emit(b: *LineBreaker, pieces: []const Piece, left: f32, right: f32, baseline:
                 b.l.shift(box, b.width);
                 try b.done.append(arena, .{
                     .x = box.x,
-                    .baseline = at,
+                    .baseline = baseline,
                     .width = box.width,
                     .top = box.y,
                     .height = box.height,

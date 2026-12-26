@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Canvas = @import("../Canvas.zig");
 const Path = @import("../Path.zig");
+const Rasterizer = @import("../Rasterizer.zig");
 const Stroker = @import("../Stroker.zig");
 const Node = @import("../dom.zig").Node;
 const css = @import("../css/style.zig");
@@ -134,6 +135,27 @@ fn side(node: *const Node, name: []const u8) f32 {
         return share * ((if (axis == 0) size.width else size.height) orelse 0);
     };
     return 0;
+}
+
+fn viewSize(node: *const Node) [2]f32 {
+    var it = node.parent;
+    while (it) |n| : (it = n.parent) if (n.isTag(.svg)) {
+        if (viewBox(n)) |v| return .{ v[2], v[3] };
+        const size = naturalSize(n);
+        return .{ size.width orelse 0, size.height orelse 0 };
+    };
+    return .{ 0, 0 };
+}
+
+fn inheritedAttr(nodes: []const *const Node, name: []const u8) ?[]const u8 {
+    for (nodes) |n| if (n.attr(name)) |v| return v;
+    return null;
+}
+
+fn measure(nodes: []const *const Node, name: []const u8, default: f32, whole: f32) f32 {
+    var numbers: Numbers = .{ .text = inheritedAttr(nodes, name) orelse return default * whole };
+    const v = numbers.next() orelse return default * whole;
+    return if (std.mem.startsWith(u8, numbers.text[numbers.pos..], "%")) v / 100 * whole else v;
 }
 
 pub fn placeOf(node: *const Node) Transform {
@@ -347,6 +369,7 @@ const Drawing = struct {
     path: Path,
     invert: bool,
     root: *const Node,
+    depth: u8 = 0,
 
     fn children(d: *Drawing, node: *const Node, transform: Transform, opacity: f32) Allocator.Error!void {
         var child = node.first_child;
@@ -363,7 +386,12 @@ const Drawing = struct {
         const saved = d.canvas.clip;
         defer d.canvas.clip = saved;
         if (node.attr("clip-path")) |reference| try d.clipTo(reference, transform);
+        const mask: ?Rasterizer.Mask = if (style.mask) |id| try d.maskOf(id, node, transform) else null;
+        defer if (mask) |m| m.deinit(d.lib.gpa);
         if (d.canvas.clip.isEmpty()) return;
+        const kept: Canvas.Kept = if (mask != null) try d.canvas.keep(d.lib.gpa, d.canvas.clip) else .{ .area = .empty, .pixels = &.{} };
+        defer d.lib.gpa.free(kept.pixels);
+        defer if (mask) |m| kept.restore(d.canvas, m, true);
         const kind = std.meta.stringToEnum(Shape, name) orelse {
             const Group = enum { g, a, svg, text, @"switch" };
             switch (std.meta.stringToEnum(Group, name) orelse return) {
@@ -387,10 +415,8 @@ const Drawing = struct {
         p.clear();
         try trace(p, node, kind);
         if (p.points.items.len == 0) return;
-        if (d.paint(style, style.fill, style.fill_opacity * opacity)) |color| {
-            try p.fill(d.canvas, if (style.fill_evenodd) .evenodd else .nonzero, color, !style.crisp_edges);
-        }
-        if (d.paint(style, style.stroke, style.stroke_opacity * opacity)) |color| if (style.stroke_width > 0) {
+        try d.pour(p, if (style.fill_evenodd) .evenodd else .nonzero, node, style, style.fill, style.fill_opacity * opacity);
+        if (style.stroke != .none and style.stroke_width > 0) {
             var outline: Path = .{ .gpa = p.gpa, .transform = transform };
             defer outline.deinit();
             if (style.stroke_dasharray.len > 0) {
@@ -399,17 +425,124 @@ const Drawing = struct {
                 try web_canvas.dash(&dashes, p, style.stroke_dasharray, 0);
                 try Stroker.stroke(&outline, &dashes, style.stroke_width);
             } else try Stroker.stroke(&outline, p, style.stroke_width);
-            try outline.fill(d.canvas, .nonzero, color, !style.crisp_edges);
+            try d.pour(&outline, .nonzero, node, style, style.stroke, style.stroke_opacity * opacity);
+        }
+    }
+
+    fn pour(d: *Drawing, p: *const Path, rule: Path.FillRule, node: *const Node, style: *const css.Style, value: css.Paint, opacity: f32) Allocator.Error!void {
+        if (value == .server) if (d.find(value.server.id)) |server| if (isGradient(server)) {
+            var gradient = (try d.gradientOf(server, node, p.transform)) orelse return;
+            defer gradient.stops.deinit(d.lib.gpa);
+            return p.shade(d.canvas, rule, &gradient, opacity);
         };
+        const color = d.paint(style, value, opacity) orelse return;
+        try p.fill(d.canvas, rule, color, !style.crisp_edges);
+    }
+
+    fn find(d: *const Drawing, id: []const u8) ?*Node {
+        const top = d.root.document.root;
+        var it: ?*Node = top;
+        while (it) |n| : (it = n.following(top)) if (n.attr("id")) |v| if (std.mem.eql(u8, v, id)) return n;
+        return null;
+    }
+
+    fn isGradient(node: *const Node) bool {
+        const name = (node.element() orelse return false).name;
+        return std.mem.eql(u8, name, "linearGradient") or std.mem.eql(u8, name, "radialGradient");
+    }
+
+    fn gradientOf(d: *Drawing, server: *const Node, node: *const Node, transform: Transform) Allocator.Error!?web_canvas.Gradient {
+        var chain: [8]*const Node = undefined;
+        chain[0] = server;
+        var len: usize = 1;
+        while (len < chain.len) : (len += 1) {
+            const last = chain[len - 1];
+            const reference = last.attr("href") orelse last.attr("xlink:href") orelse break;
+            if (!std.mem.startsWith(u8, reference, "#")) break;
+            const next = d.find(reference[1..]) orelse break;
+            if (!isGradient(next)) break;
+            chain[len] = next;
+        }
+        const nodes = chain[0..len];
+        var place = transform;
+        const is_user_space = std.mem.eql(u8, inheritedAttr(nodes, "gradientUnits") orelse "", "userSpaceOnUse");
+        var size: [2]f32 = .{ 1, 1 };
+        if (is_user_space) {
+            size = viewSize(node);
+        } else {
+            const box = (try bounds(d.lib, node)) orelse return null;
+            place = place.compose(.{ .a = box[2], .d = box[3], .e = box[0], .f = box[1] });
+        }
+        if (inheritedAttr(nodes, "gradientTransform")) |value| place = place.compose(parseTransform(value));
+        var g: web_canvas.Gradient = .{ .radial = std.mem.eql(u8, server.element().?.name, "radialGradient"), .from = @splat(0), .to = @splat(0), .inverse = web_canvas.invert(place) orelse return null };
+        if (g.radial) {
+            const diagonal = @sqrt((size[0] * size[0] + size[1] * size[1]) / 2);
+            g.to = .{ measure(nodes, "cx", 0.5, size[0]), measure(nodes, "cy", 0.5, size[1]), measure(nodes, "r", 0.5, diagonal) };
+            g.from = .{ g.to[0], g.to[1], measure(nodes, "fr", 0, diagonal) };
+        } else {
+            g.from = .{ measure(nodes, "x1", 0, size[0]), measure(nodes, "y1", 0, size[1]), 0 };
+            g.to = .{ measure(nodes, "x2", 1, size[0]), measure(nodes, "y2", 0, size[1]), 0 };
+        }
+        errdefer g.stops.deinit(d.lib.gpa);
+        for (nodes) |n| {
+            var child = n.first_child;
+            while (child) |c| : (child = c.next) {
+                const e = c.element() orelse continue;
+                if (!std.mem.eql(u8, e.name, "stop")) continue;
+                const style = styleOf(c) orelse continue;
+                const least = if (g.stops.items.len > 0) g.stops.items[g.stops.items.len - 1].at else 0;
+                try g.stops.append(d.lib.gpa, .{
+                    .at = @max(least, std.math.clamp(measure(&.{c}, "offset", 0, 1), 0, 1)),
+                    .color = d.paint(style, style.stop_color, style.stop_opacity) orelse .transparent,
+                });
+            }
+            if (g.stops.items.len > 0) return g;
+        }
+        return null;
+    }
+
+    fn maskOf(d: *Drawing, id: []const u8, node: *const Node, transform: Transform) Allocator.Error!?Rasterizer.Mask {
+        const source = d.find(id) orelse return null;
+        if (!std.mem.eql(u8, (source.element() orelse return null).name, "mask")) return null;
+        if (d.depth >= 3) return null;
+        const gpa = d.lib.gpa;
+        const box = (try bounds(d.lib, node)) orelse [4]f32{ 0, 0, 0, 0 };
+        const unit: Transform = .{ .a = box[2], .d = box[3], .e = box[0], .f = box[1] };
+        const is_user_space = std.mem.eql(u8, source.attr("maskUnits") orelse "", "userSpaceOnUse");
+        const size: [2]f32 = if (is_user_space) viewSize(node) else .{ 1, 1 };
+        var region: Path = .{ .gpa = gpa, .transform = if (is_user_space) transform else transform.compose(unit) };
+        defer region.deinit();
+        const x = measure(&.{source}, "x", -0.1, size[0]);
+        const y = measure(&.{source}, "y", -0.1, size[1]);
+        try region.roundedRect(x, y, x + measure(&.{source}, "width", 1.2, size[0]), y + measure(&.{source}, "height", 1.2, size[1]), @splat(0));
+        const area = d.canvas.clip.intersect(region.bounds());
+        d.canvas.clip = area;
+        if (area.isEmpty()) return null;
+        const width: u32 = @intCast(area.right - area.left);
+        const height: u32 = @intCast(area.bottom - area.top);
+        const pixels = try gpa.alloc(u32, @as(usize, width) * height);
+        defer gpa.free(pixels);
+        @memset(pixels, 0);
+        var canvas: Canvas = .init(pixels, width, height);
+        var inner: Drawing = .{ .canvas = &canvas, .lib = d.lib, .path = .{ .gpa = gpa }, .invert = false, .root = d.root, .depth = d.depth + 1 };
+        defer inner.path.deinit();
+        const moved = (Transform{ .e = @floatFromInt(-area.left), .f = @floatFromInt(-area.top) }).compose(transform);
+        const uses_box = std.mem.eql(u8, source.attr("maskContentUnits") orelse "", "objectBoundingBox");
+        try inner.children(source, if (uses_box) moved.compose(unit) else moved, 1);
+        const coverage = try gpa.alloc(u8, pixels.len);
+
+        for (coverage, pixels) |*to, p| {
+            const r: f32 = @floatFromInt(p >> 16 & 0xFF);
+            const g: f32 = @floatFromInt(p >> 8 & 0xFF);
+            const b: f32 = @floatFromInt(p & 0xFF);
+            to.* = @intFromFloat(@round(@min(255, r * 0.2125 + g * 0.7154 + b * 0.0721)));
+        }
+        return .{ .left = area.left, .top = area.top, .width = width, .height = height, .coverage = coverage };
     }
 
     fn clipTo(d: *Drawing, reference: []const u8, transform: Transform) Allocator.Error!void {
         const start = std.mem.findScalar(u8, reference, '#') orelse return;
-        const id = std.mem.trim(u8, reference[start + 1 ..], ")\"' ");
-        var it: ?*Node = d.root.document.root;
-        const node = while (it) |n| : (it = n.following(d.root.document.root)) {
-            if (n.attr("id")) |v| if (std.mem.eql(u8, v, id)) break n;
-        } else return;
+        const node = d.find(std.mem.trim(u8, reference[start + 1 ..], ")\"' ")) orelse return;
         const r = (try bounds(d.lib, node)) orelse return;
         var path: Path = .{ .gpa = d.path.gpa, .transform = transform };
         defer path.deinit();
@@ -434,6 +567,14 @@ const Drawing = struct {
             .none => return null,
             .current => style.color,
             .color => |c| c,
+            .server => |r| r.fallback orelse blk: {
+                const server = d.find(r.id) orelse return null;
+                var child = server.first_child;
+                break :blk while (child) |c| : (child = c.next) {
+                    const s = styleOf(c) orelse continue;
+                    if (s.stop_color == .color) break s.stop_color.color;
+                } else return null;
+            },
         };
         color.a = @intFromFloat(@round(@as(f32, @floatFromInt(color.a)) * opacity));
         return if (d.invert) color.inverted() else color;

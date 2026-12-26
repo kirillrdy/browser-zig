@@ -441,6 +441,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
             .none => "none",
             .current => colorText(a, s.color),
             .color => |c| colorText(a, c),
+            .server => |r| std.fmt.allocPrint(a, "url(\"#{s}\")", .{r.id}),
         },
         .stroke_width => px(a, s.stroke_width),
         .fill_opacity => std.fmt.allocPrint(a, "{d}", .{s.fill_opacity}),

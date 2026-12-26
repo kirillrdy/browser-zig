@@ -135,7 +135,9 @@ fn sum(values: []const f32) f32 {
     return total;
 }
 
-fn sizeTracks(l: *Layout, tracks: []const css.Track, implicit: css.Track, out: []f32, natural: []const f32, floors: []const f32, available: ?f32, stretch: bool) Allocator.Error!void {
+fn sizeTracks(l: *Layout, tracks: []const css.Track, implicit: css.Track, out: []f32, natural: []const f32, floors: []const f32, whole: ?f32, gaps: f32, stretch: bool) Allocator.Error!void {
+    const available = if (whole) |v| v - gaps else null;
+    const base = whole orelse 0;
     var fractions: f32 = 0;
     var autos: f32 = 0;
     var used: f32 = 0;
@@ -145,8 +147,8 @@ fn sizeTracks(l: *Layout, tracks: []const css.Track, implicit: css.Track, out: [
                 fractions += f.factor;
                 w.* = if (available == null) n else 0;
             },
-            .length => |v| w.* = if (v == .value and v.value.percent != 0 and available == null) n else @max(0, snap(v.resolve(available orelse 0))),
-            .bounded => |v| w.* = if (available) |a| @max(0, snap(v.least.resolve(a))) else n,
+            .length => |v| w.* = if (v == .value and v.value.percent != 0 and available == null) n else @max(0, snap(v.resolve(base))),
+            .bounded => |v| w.* = if (available != null) @max(0, snap(v.least.resolve(base))) else n,
             .auto => {
                 autos += 1;
                 w.* = n;
@@ -159,7 +161,7 @@ fn sizeTracks(l: *Layout, tracks: []const css.Track, implicit: css.Track, out: [
     for (out, 0..) |*w, i| {
         const track = trackAt(tracks, i, implicit);
         if (track != .bounded or remaining <= 0) continue;
-        const grown = std.math.clamp(snap(track.bounded.most.resolve(total)) - w.*, 0, remaining);
+        const grown = std.math.clamp(snap(track.bounded.most.resolve(base)) - w.*, 0, remaining);
         w.* += grown;
         remaining -= grown;
     }
@@ -174,7 +176,7 @@ fn sizeTracks(l: *Layout, tracks: []const css.Track, implicit: css.Track, out: [
             for (out, floors, frozen, 0..) |*w, floor, *done, i| {
                 const track = trackAt(tracks, i, implicit);
                 if (track != .fraction or done.*) continue;
-                const least = if (track.fraction.least) |v| v.resolve(total) else floor;
+                const least = if (track.fraction.least) |v| v.resolve(base) else floor;
                 w.* = snap(share * track.fraction.factor);
                 if (least <= w.*) continue;
                 w.* = least;
@@ -286,7 +288,7 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
             autos += 1;
             fixed += w;
         },
-        .length => |v| fixed += @max(0, snap(v.resolve(room))),
+        .length => |v| fixed += @max(0, snap(v.resolve(width))),
         .fraction, .bounded => {},
     };
     if (autos > 0 and fixed > room) {
@@ -313,7 +315,7 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
             w.* = snap(min);
         };
     }
-    try sizeTracks(l, s.grid_columns, .auto, widths, wanted, try fractionFloors(l, s, p), room, stretch_columns);
+    try sizeTracks(l, s.grid_columns, .auto, widths, wanted, try fractionFloors(l, s, p), width, gapsBetween(column_gap, p.columns), stretch_columns);
     const across: Distribution = .init(s.justify_content, width - sum(widths) - gapsBetween(column_gap, p.columns), p.columns);
 
     const natural = try l.scratch.alloc(f32, p.rows);
@@ -335,7 +337,7 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
     };
     const heights = try l.scratch.alloc(f32, p.rows);
     const stretch_rows = s.align_content == .normal or s.align_content == .stretch;
-    try sizeTracks(l, s.grid_rows, s.grid_auto_rows, heights, natural, natural, if (height) |h| h - gapsBetween(row_gap, p.rows) else null, stretch_rows);
+    try sizeTracks(l, s.grid_rows, s.grid_auto_rows, heights, natural, natural, height, gapsBetween(row_gap, p.rows), stretch_rows);
     if (height != null) for (heights, natural, 0..) |*h, n, i| {
         if (trackAt(s.grid_rows, i, s.grid_auto_rows) == .auto) h.* = @max(h.*, n);
     };

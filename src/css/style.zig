@@ -102,6 +102,9 @@ pub const Property = enum {
     stroke_opacity,
     stroke_width,
     shape_rendering,
+    stop_color,
+    stop_opacity,
+    mask,
     background,
     font,
     text_decoration,
@@ -249,7 +252,7 @@ pub const FlexDirection = enum {
 pub const FlexWrap = enum { nowrap, wrap, wrap_reverse };
 pub const Align = enum { auto, normal, start, end, center, stretch, baseline, space_between, space_around, space_evenly };
 
-pub const Paint = union(enum) { none, current, color: Color };
+pub const Paint = union(enum) { none, current, color: Color, server: struct { id: []const u8, fallback: ?Color } };
 
 pub const BackgroundSize = union(enum) { contain, cover, size: [2]Length };
 
@@ -380,6 +383,9 @@ pub const Style = struct {
     stroke_opacity: f32 = 1,
     stroke_width: f32 = 1,
     crisp_edges: bool = false,
+    stop_color: Paint = .{ .color = .black },
+    stop_opacity: f32 = 1,
+    mask: ?[]const u8 = null,
     opacity: f32 = 1,
     z_index: ?i32 = null,
     transform: []const TransformOp = &.{},
@@ -976,6 +982,9 @@ pub const Applier = struct {
             .grid_column_end => s.grid_column[1] = parseGridLine(value) orelse return,
             .fill => s.fill = parsePaint(value) orelse return,
             .stroke => s.stroke = parsePaint(value) orelse return,
+            .stop_color => s.stop_color = parsePaint(value) orelse return,
+            .stop_opacity => s.stop_opacity = parseOpacity(value) orelse return,
+            .mask => s.mask = if (parseReference(value)) |r| r.id else null,
             .fill_opacity => s.fill_opacity = parseOpacity(value) orelse return,
             .stroke_opacity => s.stroke_opacity = parseOpacity(value) orelse return,
             .fill_rule => s.fill_evenodd = std.ascii.eqlIgnoreCase(value, "evenodd"),
@@ -1132,7 +1141,7 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .grid_column_end => dst.grid_column[1] = src.grid_column[1],
         .fill_rule => dst.fill_evenodd = src.fill_evenodd,
         .shape_rendering => dst.crisp_edges = src.crisp_edges,
-        inline .max_height, .background_image, .background_size, .background_repeat, .background_position, .float, .clear, .position, .object_fit, .content, .flex_direction, .flex_wrap, .flex_grow, .flex_shrink, .flex_basis, .justify_content, .align_items, .align_self, .justify_items, .justify_self, .line_clamp, .align_content, .fill, .fill_opacity, .stroke, .stroke_opacity, .stroke_width => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
+        inline .max_height, .background_image, .background_size, .background_repeat, .background_position, .float, .clear, .position, .object_fit, .content, .flex_direction, .flex_wrap, .flex_grow, .flex_shrink, .flex_basis, .justify_content, .align_items, .align_self, .justify_items, .justify_self, .line_clamp, .align_content, .fill, .fill_opacity, .stroke, .stroke_opacity, .stroke_width, .stop_color, .stop_opacity, .mask => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
         .outline_width => dst.outline.width = src.outline.width,
         .outline_style => dst.outline.style = src.outline.style,
         .outline_color => dst.outline.color = src.outline.color,
@@ -1268,7 +1277,16 @@ fn parseOpacity(value: []const u8) ?f32 {
 fn parsePaint(value: []const u8) ?Paint {
     if (std.ascii.eqlIgnoreCase(value, "none")) return .none;
     if (std.ascii.eqlIgnoreCase(value, "currentcolor")) return .current;
+    if (parseReference(value)) |r| return .{ .server = .{ .id = r.id, .fallback = color_mod.parse(r.rest) } };
     return .{ .color = color_mod.parse(value) orelse return null };
+}
+
+fn parseReference(value: []const u8) ?struct { id: []const u8, rest: []const u8 } {
+    if (!std.ascii.startsWithIgnoreCase(value, "url(")) return null;
+    const end = std.mem.findScalar(u8, value, ')') orelse return null;
+    const url = std.mem.trim(u8, value[4..end], " \t\r\n\"'");
+    const start = std.mem.findScalar(u8, url, '#') orelse return null;
+    return .{ .id = url[start + 1 ..], .rest = parser.trim(value[end + 1 ..]) };
 }
 
 fn parseAlign(value: []const u8) ?Align {
@@ -1596,7 +1614,7 @@ fn svgProperty(e: *const dom.Element, name: []const u8) ?Property {
     if (e.tag != .unknown and e.tag != .svg) return null;
     const property = Property.fromName(name) orelse return null;
     return switch (property) {
-        .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .color, .display, .visibility => property,
+        .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .stop_color, .stop_opacity, .mask, .opacity, .color, .display, .visibility => property,
         else => null,
     };
 }

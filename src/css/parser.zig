@@ -173,7 +173,8 @@ pub fn supportsDeclaration(property: []const u8, value: []const u8) bool {
     for ([_][]const u8{ "subgrid", "masonry", "-webkit-hyphens" }) |unsupported| {
         if (std.mem.eql(u8, value, unsupported) or std.mem.eql(u8, property, unsupported)) return false;
     }
-    return Property.fromName(property) != null;
+    const known = Property.fromName(property) orelse return false;
+    return known != .mask or std.ascii.eqlIgnoreCase(value, "none") or std.mem.startsWith(u8, value, "url(#");
 }
 
 pub fn parseDeclarations(arena: Allocator, text: []const u8) Allocator.Error![]const Declaration {
