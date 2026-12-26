@@ -17,18 +17,27 @@ pub const Bitmap = struct {
         const width = @max(1, b.width / 2);
         const height = @max(1, b.height / 2);
         const pixels = try gpa.alloc(u32, @as(usize, width) * height);
-        const across = weights(b.width);
-        const down = weights(b.height);
-        const shift: @Vector(4, u4) = @splat(@intCast(@ctz(total(across) * total(down))));
-        for (0..height) |y| for (pixels[y * width ..][0..width], 0..) |*out, x| {
+        const half: Bitmap = .{ .width = width, .height = height, .pixels = pixels };
+        switch (weights(b.width).len) {
+            inline 1...3 => |across| switch (weights(b.height).len) {
+                inline 1...3 => |down| b.halveInto(half, comptime weights(across), comptime weights(down)),
+                else => unreachable,
+            },
+            else => unreachable,
+        }
+        return half;
+    }
+
+    fn halveInto(b: Bitmap, half: Bitmap, comptime across: []const u16, comptime down: []const u16) void {
+        const shift: @Vector(4, u4) = @splat(@ctz(comptime total(across) * total(down)));
+        for (0..half.height) |y| for (half.pixels[y * half.width ..][0..half.width], 0..) |*out, x| {
             var sum: @Vector(4, u16) = @splat(0);
-            for (down, 0..) |dw, dy| for (across, 0..) |aw, dx| {
+            inline for (down, 0..) |dw, dy| inline for (across, 0..) |aw, dx| {
                 const pixel: @Vector(4, u8) = @bitCast(b.pixels[(y * 2 + dy) * b.width + x * 2 + dx]);
                 sum += @as(@Vector(4, u16), pixel) * @as(@Vector(4, u16), @splat(aw * dw));
             };
             out.* = @bitCast(@as(@Vector(4, u8), @intCast(sum >> shift)));
         };
-        return .{ .width = width, .height = height, .pixels = pixels };
     }
 
     fn weights(size: u32) []const u16 {
@@ -138,8 +147,22 @@ pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
         while (y < h.height) : (y += pass.dy) {
             const filter = inflate.reader.takeByte() catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
             inflate.reader.readSliceAll(row) catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
-            try unfilter(filter, row, above, @max(1, h.channels() * h.depth / 8));
-            for (0..width) |i| pixels[y * h.width + pass.x + i * pass.dx] = convert(h, row, i, &palette, transparent);
+            switch (@max(1, h.channels() * h.depth / 8)) {
+                inline 1, 2, 3, 4, 6, 8 => |step| try unfilter(filter, row, above, step),
+                else => unreachable,
+            }
+            const out = pixels[y * h.width ..][0..h.width];
+            if (h.depth == 8 and !h.interlaced and transparent == null) switch (h.color) {
+                .rgb => for (out, 0..) |*p, i| {
+                    p.* = 0xFF000000 | @as(u32, row[i * 3]) << 16 | @as(u32, row[i * 3 + 1]) << 8 | row[i * 3 + 2];
+                },
+                .rgba => for (out, 0..) |*p, i| {
+                    p.* = premultiply(row[i * 4 ..][0..4].*);
+                },
+                else => for (out, 0..) |*p, i| {
+                    p.* = convert(h, row, i, &palette, null);
+                },
+            } else for (0..width) |i| out[pass.x + i * pass.dx] = convert(h, row, i, &palette, transparent);
             std.mem.swap([]u8, &row, &above);
         }
     }
@@ -172,7 +195,7 @@ fn parseHeader(body: []const u8) Error!Header {
     return h;
 }
 
-fn unfilter(filter: u8, row: []u8, above: []const u8, step: usize) Error!void {
+fn unfilter(filter: u8, row: []u8, above: []const u8, comptime step: usize) Error!void {
     switch (filter) {
         0 => {},
         1 => for (row[@min(step, row.len)..], 0..) |*b, i| {
@@ -284,4 +307,40 @@ test "halving" {
     const b = try column.halved(gpa);
     defer gpa.free(b.pixels);
     try std.testing.expectEqualSlices(u32, &.{ 2, 12 }, b.pixels);
+}
+
+test "whole rows convert like single samples" {
+    const gpa = std.testing.allocator;
+    const palette: [256][4]u8 = @splat(@splat(0));
+    const row = [_]u8{ 0, 10, 200, 255, 90, 128, 7, 0, 255, 254, 253, 1 };
+    for ([_]Header{
+        .{ .width = 4, .height = 1, .depth = 8, .color = .rgb, .interlaced = false },
+        .{ .width = 3, .height = 1, .depth = 8, .color = .rgba, .interlaced = false },
+    }) |h| {
+        var idat: std.Io.Writer.Allocating = try .initCapacity(gpa, 64);
+        defer idat.deinit();
+        const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+        defer gpa.free(window);
+        var compress: std.compress.flate.Compress = try .init(&idat.writer, window, .zlib, .fastest);
+        try compress.writer.writeByte(0);
+        try compress.writer.writeAll(&row);
+        try compress.finish();
+
+        var file: std.Io.Writer.Allocating = .init(gpa);
+        defer file.deinit();
+        const w = &file.writer;
+        try w.writeAll(signature);
+        try w.writeInt(u32, 13, .big);
+        try w.writeAll("IHDR");
+        try w.writeInt(u32, h.width, .big);
+        try w.writeInt(u32, h.height, .big);
+        try w.writeAll(&.{ h.depth, @backingInt(h.color), 0, 0, 0, 0, 0, 0, 0 });
+        try w.writeInt(u32, @intCast(idat.written().len), .big);
+        try w.writeAll("IDAT");
+        try w.writeAll(idat.written());
+        try w.writeInt(u32, 0, .big);
+        const image = try decode(gpa, file.written());
+        defer gpa.free(image.pixels);
+        for (image.pixels, 0..) |p, i| try std.testing.expectEqual(convert(h, &row, i, &palette, null), p);
+    }
 }

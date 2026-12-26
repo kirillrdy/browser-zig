@@ -748,6 +748,12 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
         }
         it = o.shape.prototype;
     }
+    if (cachable and !start.shape.dictionary) vm.lookup(start.shape, key).* = .{
+        .shape = start.shape,
+        .key = key,
+        .holder = try vm.absentHolder(),
+        .epoch = vm.heap.prototype_epoch,
+    };
     return .undefined;
 }
 
@@ -819,12 +825,7 @@ pub fn getCached(vm: *Vm, base: Value, cache: *Cache) Error!Value {
         return slot.*;
     }
     if (!o.shape.dictionary) {
-        const holder = vm.absent orelse blk: {
-            const new = try vm.newObjectWith(null, .object);
-            new.inline_slots[0] = .undefined;
-            vm.absent = new;
-            break :blk new;
-        };
+        const holder = try vm.absentHolder();
         seen.* = .{ .shape = o.shape, .key = cache.key, .holder = holder, .epoch = vm.heap.prototype_epoch };
         cache.shape = o.shape;
         cache.holder = holder;
@@ -832,6 +833,14 @@ pub fn getCached(vm: *Vm, base: Value, cache: *Cache) Error!Value {
         cache.epoch = vm.heap.prototype_epoch;
     }
     return .undefined;
+}
+
+fn absentHolder(vm: *Vm) Error!*Object {
+    if (vm.absent) |o| return o;
+    const o = try vm.newObjectWith(null, .object);
+    o.inline_slots[0] = .undefined;
+    vm.absent = o;
+    return o;
 }
 
 const Lookup = struct {
@@ -1289,8 +1298,9 @@ pub fn toString(vm: *Vm, v: Value) Error!*String {
         .boolean => vm.name(if (v == .true) .true else .false).asString(),
         .number => {
             if (v.isInt() and v.asInt() >= 0 and v.asInt() < 10) return vm.single_characters[@intCast('0' + v.asInt())];
+            var digits: [number.max_int_digits]u8 = undefined;
             var buffer: [128]u8 = undefined;
-            const text = if (v.isInt()) std.fmt.bufPrint(&buffer, "{d}", .{v.asInt()}) catch unreachable else number.format(&buffer, v.asDouble());
+            const text = if (v.isInt()) number.formatInt(&digits, v.asInt()) else number.format(&buffer, v.asDouble());
             return .fromLatin1(&vm.heap, text);
         },
         .symbol => vm.throwType("Cannot convert a Symbol value to a string", .{}),

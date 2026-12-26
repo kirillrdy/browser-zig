@@ -5,13 +5,36 @@ pub fn format(buffer: *[128]u8, d: f64) []const u8 {
     if (d != d) return "NaN";
     if (d == 0) return "0";
     if (std.math.isInf(d)) return if (d < 0) "-Infinity" else "Infinity";
-    if (@abs(d) < 1e15 and @trunc(d) == d) return std.fmt.bufPrint(buffer, "{d}", .{@as(i64, @intFromFloat(d))}) catch unreachable;
+    if (@abs(d) < 1e15 and @trunc(d) == d) return formatInt(buffer[0..max_int_digits], @intFromFloat(d));
     var digit_buffer: [64]u8 = undefined;
     const digits, const exponent = shortest(&digit_buffer, @abs(d));
     var w: std.Io.Writer = .fixed(buffer);
     if (d < 0) w.writeByte('-') catch unreachable;
     writeDigits(&w, digits, exponent) catch unreachable;
     return w.buffered();
+}
+
+pub const max_int_digits = 20;
+
+pub fn formatInt(buffer: *[max_int_digits]u8, i: i64) []const u8 {
+    var rest = @abs(i);
+    var at: usize = buffer.len;
+    while (rest >= 100) : (rest /= 100) {
+        at -= 2;
+        buffer[at..][0..2].* = std.fmt.digits2(@intCast(rest % 100));
+    }
+    if (rest >= 10) {
+        at -= 2;
+        buffer[at..][0..2].* = std.fmt.digits2(@intCast(rest));
+    } else {
+        at -= 1;
+        buffer[at] = '0' + @as(u8, @intCast(rest));
+    }
+    if (i < 0) {
+        at -= 1;
+        buffer[at] = '-';
+    }
+    return buffer[at..];
 }
 
 fn writeDigits(w: *std.Io.Writer, digits: []const u8, n: i32) !void {
@@ -211,4 +234,11 @@ test parse {
     try std.testing.expect(std.math.isNan(f("1px")) and std.math.isNan(f("0x")) and std.math.isNan(f("1_0")) and std.math.isNan(f(".")));
     try std.testing.expectEqual(@as(f64, 1.5), parsePrefix(.{ .narrow = " 1.5px" }));
     try std.testing.expectEqual(@as(i32, -1), toInt32(4294967295));
+}
+
+test formatInt {
+    var buffer: [max_int_digits]u8 = undefined;
+    var expected: [max_int_digits]u8 = undefined;
+    for ([_]i64{ 0, 7, 10, 99, 100, 101, 1000, 12345, -1, -10, -100, -2147483648, 2147483647, std.math.maxInt(i64), std.math.minInt(i64) }) |i|
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{d}", .{i}), formatInt(&buffer, i));
 }

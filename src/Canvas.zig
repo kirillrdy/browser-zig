@@ -574,11 +574,14 @@ pub fn writePng(c: *const Canvas, gpa: std.mem.Allocator, w: *std.Io.Writer) !vo
     const window = try gpa.alloc(u8, flate.max_window_len);
     defer gpa.free(window);
     var compress: flate.Compress = try .init(&idat.writer, window, .zlib, .fastest);
+    const line = try gpa.alloc(u8, 1 + @as(usize, c.width) * 3);
+    defer gpa.free(line);
+    line[0] = 0;
     for (0..c.height) |y| {
-        try compress.writer.writeByte(0);
-        for (c.pixels[y * c.width ..][0..c.width]) |p| {
-            try compress.writer.writeAll(&.{ @truncate(p >> 16), @truncate(p >> 8), @truncate(p) });
+        for (c.pixels[y * c.width ..][0..c.width], 0..) |p, x| {
+            line[1 + x * 3 ..][0..3].* = .{ @truncate(p >> 16), @truncate(p >> 8), @truncate(p) };
         }
+        try compress.writer.writeAll(line);
     }
     try compress.finish();
 

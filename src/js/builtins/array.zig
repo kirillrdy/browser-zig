@@ -10,6 +10,7 @@ const collections = @import("../collections.zig");
 const typed_array = @import("../typed_array.zig");
 const objects = @import("object.zig");
 const helpers = @import("helpers.zig");
+const number = @import("../number.zig");
 
 const max_length: f64 = 9007199254740991;
 
@@ -354,6 +355,11 @@ fn joinWith(vm: *Vm, c: *const Call, locale: bool) Error!Value {
         if (i > 0) try out.append(between);
         const v = try at(vm, o, i);
         if (v.isNullish()) continue;
+        if (v.isInt() and !locale) {
+            var digits: [number.max_int_digits]u8 = undefined;
+            try out.append(.{ .narrow = number.formatInt(&digits, v.asInt()) });
+            continue;
+        }
         const s = try vm.toString(if (locale) try vm.invoke(v, try vm.keyFrom("toLocaleString"), &.{}) else v);
         try out.append(try s.slice(&vm.heap));
     }

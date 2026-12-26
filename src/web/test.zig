@@ -1087,3 +1087,18 @@ test "forms that are posted sign in with cookies set by redirects" {
     }
     try h.expect("log.join()", "POST|a/b|from page|x,,POST|a/b|from page|script=1; session=2; form=; late=3|x,,done");
 }
+
+test "a property that was missing is found once it is added" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 100, 100);
+    try h.expect("var a=[1],s=Symbol.isConcatSpreadable,r=[];r.push([].concat(a,a).length);Array.prototype[s]=false;r.push([].concat(a,a).length);delete Array.prototype[s];r.push([].concat(a,a).length);Object.prototype[s]=false;r.push([].concat(a,a).length);delete Object.prototype[s];a[s]=false;r.push([].concat(a,a).length);r+''", "2,3,2,3,2");
+    try h.expect("class P{};class Q extends P{};var q=new Q,k='late',t=[];for(const f of [()=>{},()=>{P.prototype[k]=1},()=>{Object.setPrototypeOf(Q.prototype,{late:2})},()=>{q[k]=3}]){f();t.push(Reflect.get(q,k),q[k])}t.join()", ",,1,1,2,2,3,3");
+}
+
+test "joining numbers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 100, 100);
+    try h.expect("[0,-0,9,10,-10,2147483647,-2147483648,4294967296,1.5,null,'é',[7,[8]]].join('-')", "0-0-9-10--10-2147483647--2147483648-4294967296-1.5--é-7,8");
+}
