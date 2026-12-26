@@ -1,7 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
 const net = @import("net.zig");
-const ReuseAllocator = @import("ReuseAllocator.zig");
 const Browser = @import("Browser.zig");
 const wayland = @import("wayland.zig");
 const Canvas = @import("Canvas.zig");
@@ -18,7 +17,7 @@ const height = 800;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    const gpa = if (std.debug.runtime_safety) init.gpa else ReuseAllocator.init();
+    const gpa = init.gpa;
 
     var input: []const u8 = "about:home";
     var screenshot_path: ?[]const u8 = null;
@@ -103,7 +102,6 @@ fn screenshot(gpa: std.mem.Allocator, io: Io, client: *std.http.Client, lib: *Li
 }
 
 test {
-    _ = @import("ReuseAllocator.zig");
     _ = @import("base64.zig");
     _ = @import("dom.zig");
     _ = @import("html/entities.zig");

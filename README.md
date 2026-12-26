@@ -32,11 +32,9 @@ Optimized builds take minutes rather than seconds.
     zig build test
 
 Pages should look exactly like in Chromium on Linux. To compare, take a screenshot of the whole page, 1000
-pixels wide, and diff it with one from Chromium:
+pixels wide, and check it against one from Chromium:
 
     zig build run -- --screenshot ours.png https://ziglang.org
-    zig build pixels
-    zig-out/bin/pixels diff ours.png chromium.png difference.png
 
 ## Not there yet
 
