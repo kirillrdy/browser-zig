@@ -56,7 +56,6 @@ repeat_delay_ms: u32 = 400,
 repeat: ?struct { code: u32, at_ms: i64 } = null,
 
 const toolbar_height = 40;
-const button_width = 36;
 const scrollbar_width = 12;
 const menu_row = 22;
 
@@ -68,7 +67,7 @@ const Navigation = union(enum) {
     traverse: usize,
 };
 
-const Target = enum { back, forward, reload, address, scrollbar, content, menu };
+const Target = enum { address, scrollbar, content, menu };
 
 pub fn run(gpa: Allocator, io: Io, client: *std.http.Client, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, cookies_path: ?[]const u8, url: []const u8) !void {
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
@@ -350,12 +349,7 @@ fn targetAt(b: *Browser, p: [2]f32) Target {
     if (b.menu_shown != null) if (b.menuArea() catch null) |m| {
         if (x >= m.x and x < m.x + m.width and y >= m.y and y < m.y + m.height) return .menu;
     };
-    if (y < toolbar_height) {
-        if (x < button_width) return .back;
-        if (x < 2 * button_width) return .forward;
-        if (x < 3 * button_width) return .reload;
-        return .address;
-    }
+    if (y < toolbar_height) return .address;
     if (x >= @as(f32, @floatFromInt(b.window.width)) - scrollbar_width) return .scrollbar;
     return .content;
 }
@@ -431,14 +425,7 @@ fn buttonEvent(b: *Browser, code: u32, pressed: bool) !void {
     }
     if (down == .content) {
         try b.input.release(button);
-        return b.updateHover();
-    }
-    if (down != target or button != .left) return;
-    switch (target) {
-        .back => try b.go(-1),
-        .forward => try b.go(1),
-        .reload => if (b.next != null) b.stopLoading() else try b.reload(),
-        else => {},
+        try b.updateHover();
     }
 }
 
@@ -645,12 +632,7 @@ fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
     canvas.clip = everything;
     ui.fill(0, 0, width, toolbar_height, .rgb(0xe8e8e8));
     ui.fill(0, toolbar_height - 1, width, 1, .rgb(0xbbbbbb));
-    const enabled: Color = .rgb(0x333333);
-    const disabled: Color = .rgb(0xb0b0b0);
-    try ui.icon(0, "\u{2190}", if (b.canTravel(-1)) enabled else disabled);
-    try ui.icon(1, "\u{2192}", if (b.canTravel(1)) enabled else disabled);
-    try ui.icon(2, if (b.next != null) "\u{2715}" else "\u{21bb}", enabled);
-    try b.paintAddress(ui, 3 * button_width + 4, width - 3 * button_width - 12);
+    try b.paintAddress(ui, 8, width - 16);
 }
 
 fn paintMenu(b: *Browser, ui: Ui) !void {
@@ -723,13 +705,6 @@ const Ui = struct {
 
     fn text(ui: Ui, x: f32, baseline: f32, string: []const u8, color: Color) !void {
         try ui.canvas.drawText(ui.lib, try ui.style(14), x * ui.scale, baseline * ui.scale, string, color);
-    }
-
-    fn icon(ui: Ui, index: f32, string: []const u8, color: Color) !void {
-        const s = try ui.style(20);
-        const width = try ui.lib.textWidth(s, string) / ui.scale;
-        const x = index * button_width + (button_width - width) / 2;
-        try ui.canvas.drawText(ui.lib, s, x * ui.scale, 27 * ui.scale, string, color);
     }
 };
 
