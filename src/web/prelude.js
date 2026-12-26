@@ -1025,6 +1025,7 @@
     }
     if (state < 3 && before >= 3 && !m.paused && !m.seeking) { m.stalled = true; fire(e, "timeupdate", "waiting"); }
 
+    if (m.textTracks) updateCues(m.textTracks, over ? m.duration : t);
     const runs = !m.paused && !over && state >= 3 && !m.seeking && m.playbackRate > 0;
     if (runs) { if (m.from === null) m.from = t; countPlayed(m, t); } else { countPlayed(m, t); m.from = null; }
     p.run(runs, m.complete ? Math.min(end ?? m.duration, m.duration) : end ?? 0);
@@ -1209,6 +1210,142 @@
     getVideoPlaybackQuality() { const s = mediaOf(this).player?.state(); return { creationTime: host.now(), totalVideoFrames: s?.[3] ?? 0, droppedVideoFrames: s?.[4] ?? 0, corruptedVideoFrames: 0 }; },
     get poster() { const p = this.getAttribute("poster"); if (!p) return ""; try { return new URL(p, host.baseUrl()).href; } catch { return p; } },
     set poster(v) { this.setAttribute("poster", v); },
+  });
+  class TextTrackCue extends EventTarget {
+    id = ""; pauseOnExit = false; _track = null; _active = false;
+    constructor(start, end) {
+      super();
+      this.startTime = Number(start); this.endTime = Number(end);
+      if (!Number.isFinite(this.startTime) || Number.isNaN(this.endTime)) throw new TypeError("The provided double value is non-finite.");
+    }
+    get track() { return this._track; }
+  }
+  handler(TextTrackCue, "enter", "exit");
+  tag(TextTrackCue);
+  class VTTCue extends TextTrackCue {
+    region = null; vertical = ""; snapToLines = true; line = "auto"; lineAlign = "start"; position = "auto"; positionAlign = "auto"; size = 100; align = "center";
+    constructor(start, end, text) { super(start, end); this.text = String(text); }
+  }
+  tag(VTTCue);
+  class TextTrackCueList {
+    _list = [];
+    get length() { return this._list.length; }
+    [Symbol.iterator]() { return this._list[Symbol.iterator](); }
+    getCueById(id) { id = String(id); return (id && this._list.find((c) => c.id === id)) || null; }
+    _splice(at, remove, ...cues) {
+      const before = this._list.length;
+      this._list.splice(at, remove, ...cues);
+      for (let i = at; i < Math.max(before, this._list.length); i++) if (i < this._list.length) this[i] = this._list[i]; else delete this[i];
+    }
+  }
+  tag(TextTrackCueList);
+  const trackKinds = ["subtitles", "captions", "descriptions", "chapters", "metadata"];
+  class TextTrack extends EventTarget {
+    _mode = "disabled"; _cues = new TextTrackCueList(); _active = new TextTrackCueList(); _owner = null; _element = null;
+    constructor(kind, label, language) { super(); this._words = [kind, label, language]; }
+    get kind() { return this._element ? this._element.kind : this._words[0]; }
+    get label() { return this._element ? this._element.label : this._words[1]; }
+    get language() { return this._element ? this._element.srclang : this._words[2]; }
+    get id() { return this._element?.id ?? ""; }
+    get inBandMetadataTrackDispatchType() { return ""; }
+    get mode() { return this._mode; }
+    set mode(v) {
+      v = String(v);
+      if (v === this._mode || !["disabled", "hidden", "showing"].includes(v)) return;
+      this._mode = v;
+      this._owner?._changed();
+    }
+    get cues() { return this._mode === "disabled" ? null : this._cues; }
+    get activeCues() { return this._mode === "disabled" ? null : this._active; }
+    addCue(cue) {
+      if (!(cue instanceof TextTrackCue)) throw new TypeError("Failed to execute 'addCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.");
+      cue._track?.removeCue(cue);
+      cue._track = this;
+      const list = this._cues._list;
+      let at = list.length;
+      while (at > 0 && (list[at - 1].startTime > cue.startTime || (list[at - 1].startTime === cue.startTime && list[at - 1].endTime < cue.endTime))) at--;
+      this._cues._splice(at, 0, cue);
+    }
+    removeCue(cue) {
+      const at = this._cues._list.indexOf(cue);
+      if (at < 0) throw new DOMException("The specified cue is not listed in the TextTrack's list of cues.", "NotFoundError");
+      this._cues._splice(at, 1);
+      const active = this._active._list.indexOf(cue);
+      if (active >= 0) this._active._splice(active, 1);
+      cue._track = null; cue._active = false;
+    }
+  }
+  handler(TextTrack, "cuechange");
+  tag(TextTrack);
+  class TrackEvent extends Event {
+    #track;
+    constructor(type, init) { super(type, init); this.#track = init?.track ?? null; }
+    get track() { return this.#track; }
+  }
+  tag(TrackEvent);
+  class TextTrackList extends EventTarget {
+    _list = []; _added = []; _pending = false;
+    constructor(element) { super(); this._element = element; }
+    get length() { this._sync(); return this._list.length; }
+    [Symbol.iterator]() { this._sync(); return this._list[Symbol.iterator](); }
+    getTrackById(id) { this._sync(); id = String(id); return (id && this._list.find((t) => t.id === id)) || null; }
+    _sync() {
+      const old = this._list, list = [...this._element.children].filter((c) => c instanceof HTMLTrackElement).map((c) => c.track).concat(this._added);
+      if (list.length === old.length && list.every((t, i) => t === old[i])) return;
+      this._list = list;
+      for (let i = 0; i < Math.max(old.length, list.length); i++) if (i < list.length) this[i] = list[i]; else delete this[i];
+      const tell = (name, track) => host.task(() => this.dispatchEvent(new TrackEvent(name, { track })));
+      for (const t of old) if (!list.includes(t)) { if (t._owner === this) t._owner = null; tell("removetrack", t); }
+      for (const t of list) if (!old.includes(t)) { t._owner = this; tell("addtrack", t); }
+    }
+    _changed() {
+      if (this._pending) return;
+      this._pending = true;
+      host.task(() => { this._pending = false; this.dispatchEvent(new Event("change")); });
+    }
+  }
+  handler(TextTrackList, "change", "addtrack", "removetrack");
+  tag(TextTrackList);
+  const updateCues = (tracks, t) => {
+    for (const track of tracks) {
+      if (track._mode === "disabled") continue;
+      const old = track._active._list, active = track._cues._list.filter((c) => c.startTime <= t && t < c.endTime);
+      if (active.length === old.length && active.every((c, i) => c === old[i])) continue;
+      track._active._splice(0, old.length, ...active);
+      for (const c of track._cues._list) {
+        const now = active.includes(c);
+        if (now !== c._active) { c._active = now; fire(c, now ? "enter" : "exit"); }
+      }
+      fire(track, "cuechange");
+    }
+  };
+  members(HTMLMediaElement, {
+    get textTracks() { const m = mediaOf(this); return (m.textTracks ??= new TextTrackList(this)); },
+    addTextTrack(kind, label = "", language = "") {
+      kind = String(kind);
+      if (!trackKinds.includes(kind)) throw new TypeError(`Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '${kind}' is not a valid enum value of type TextTrackKind.`);
+      const track = new TextTrack(kind, String(label), String(language)), list = this.textTracks;
+      track._mode = "hidden";
+      list._added.push(track);
+      list._sync();
+      return track;
+    },
+  });
+  const elementTracks = new WeakMap();
+  members(HTMLTrackElement, {
+    get track() {
+      let t = elementTracks.get(this);
+      if (!t) { elementTracks.set(this, (t = new TextTrack())); t._element = this; }
+      return t;
+    },
+    get kind() { const k = this.getAttribute("kind")?.toLowerCase(); return k === undefined ? "subtitles" : trackKinds.includes(k) ? k : "metadata"; },
+    set kind(v) { this.setAttribute("kind", v); },
+    get label() { return this.getAttribute("label") ?? ""; }, set label(v) { this.setAttribute("label", v); },
+    get srclang() { return this.getAttribute("srclang") ?? ""; }, set srclang(v) { this.setAttribute("srclang", v); },
+    get src() { const s = this.getAttribute("src"); if (s === null) return ""; try { return new URL(s, host.baseUrl()).href; } catch { return s; } },
+    set src(v) { this.setAttribute("src", v); },
+    get default() { return this.hasAttribute("default"); }, set default(v) { this.toggleAttribute("default", !!v); },
+    get readyState() { return 0; },
   });
   define("Audio", function Audio(src) { const a = document.createElement("audio"); a.preload = "auto"; if (src !== undefined) a.src = src; return a; });
   Image.prototype = HTMLImageElement.prototype; Option.prototype = HTMLOptionElement.prototype; Audio.prototype = HTMLAudioElement.prototype;

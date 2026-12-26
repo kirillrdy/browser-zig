@@ -749,6 +749,28 @@ test "a video plays fragmented MP4 via MediaSource" {
     try h.expect("[v.videoWidth, v.videoHeight, v.getVideoPlaybackQuality().totalVideoFrames >= 15].join()", "96,64,true");
 }
 
+test "media elements have text tracks" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<!doctype html><video id=v muted><track id=a kind=captions label=A srclang=en></video><script>var log = [];" ++ clip ++
+        \\const list = v.textTracks;
+        \\log.push(list === v.textTracks, list.length, list[0] === a.track, list[0].kind, list[0].language, list[0].cues);
+        \\for (const n of ["addtrack", "removetrack", "change"]) list.addEventListener(n, (e) => log.push(n + (e.track?.label ?? "")));
+        \\const el = document.createElement("track"); el.kind = "metadata"; el.label = "B"; el.track.mode = "hidden"; v.appendChild(el);
+        \\const late = new VTTCue(5, Infinity, "late"), early = new VTTCue(0, 0.3, "early"); early.id = "x";
+        \\el.track.addCue(late); el.track.addCue(early);
+        \\log.push([...el.track.cues].map(c => c.text).join("+"), el.track.cues.getCueById("x") === early, list.length);
+        \\early.onenter = () => log.push("enter"); early.onexit = () => log.push("exit");
+        \\const added = v.addTextTrack("chapters", "C"); added.mode = "showing"; log.push(list.length);
+        \\el.track.removeCue(late); log.push(el.track.cues.length, late.track);
+        \\a.remove(); log.push(list.length, list[2]);
+        \\v.src = URL.createObjectURL(new Blob([clip], { type: "video/webm" })); v.onended = () => log.push("ended"); v.play();</script>
+    , 400, 300);
+    try h.playUntilEnd();
+    try h.expect("log.slice(0, 14).join()", "true,1,true,captions,en,,early+late,true,2,3,1,,2,");
+    try h.expect("log.slice(14).join()", "addtrackA,addtrackB,addtrackC,change,removetrackA,enter,exit,ended");
+}
+
 test "mutation observers hear about changes" {
     const h = try Harness.init();
     defer h.deinit();
