@@ -123,6 +123,7 @@ pub fn draw(vm: *Vm, c: *const Call) Error!Value {
     defer arena.deinit();
     const a = arena.allocator();
     var d: Drawing = .{
+        .io = b.pageOf(vm).engine.io,
         .arena = a,
         .temporary = .init(vm.gpa),
         .program = p,

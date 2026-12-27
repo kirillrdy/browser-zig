@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const lane = @import("lane.zig");
 const Machine = @import("Machine.zig");
 const Program = @import("Program.zig");
@@ -53,7 +54,35 @@ pub const Target = struct { data: []u8, format: Texture.Format, channels: u4 };
 
 const Point = struct { x: f64, y: f64, z: f32, w: f32, values: []f32 };
 const Rect = struct { left: i32, bottom: i32, right: i32, top: i32 };
+const Piece = struct { points: [3]Point, corners: [3][2]i64, area: i64, bounds: Rect, front: bool, shift: f32, sprite: ?[3]f32, provoking: []const f32 };
 
+const tile = 8;
+const Grid = struct {
+    left: usize = std.math.maxInt(usize),
+    bottom: usize = std.math.maxInt(usize),
+    right: usize = 0,
+    top: usize = 0,
+
+    fn of(r: Rect) Grid {
+        return .{ .left = @intCast(@divFloor(r.left, tile)), .bottom = @intCast(@divFloor(r.bottom, tile)), .right = @intCast(@divFloor(r.right - 1, tile) + 1), .top = @intCast(@divFloor(r.top - 1, tile) + 1) };
+    }
+
+    fn with(g: Grid, o: Grid) Grid {
+        return .{ .left = @min(g.left, o.left), .bottom = @min(g.bottom, o.bottom), .right = @max(g.right, o.right), .top = @max(g.top, o.top) };
+    }
+
+    fn row(g: Grid, o: Grid, y: usize) [2]usize {
+        const start = (y - g.bottom) * (g.right - g.left);
+        return .{ start + o.left - g.left, start + o.right - g.left };
+    }
+};
+
+const max_pieces = 1 << 14;
+const max_workers = 32;
+const least_work = 50_000;
+const vertices_each = 256;
+
+io: Io,
 arena: Allocator,
 temporary: std.heap.ArenaAllocator,
 program: *Program,
@@ -75,7 +104,10 @@ bounds: Rect = undefined,
 inside: Rect = undefined,
 stride: usize = 0,
 shaded: []f32 = &.{},
-fragment: Machine = undefined,
+pieces: std.ArrayList(Piece) = .empty,
+pixels: u64 = 0,
+grid: Grid = .{},
+has_flat: bool = false,
 sprite: ?[3]f32 = null,
 
 fn int(x: f64) i32 {
@@ -198,7 +230,7 @@ pub fn run(d: *Drawing, values: []const f32) Allocator.Error!void {
             };
         }
     }
-    d.fragment = .{ .regs = p.regs[1], .textures = d.textures, .lookups = p.stages[1].lookups.items };
+    for (p.varyings.items) |v| d.has_flat = d.has_flat or v.is_flat;
     const count: usize = @intCast(int(s.count));
     const list = try d.arena.alloc(u32, count);
     var highest: u32 = 0;
@@ -225,7 +257,7 @@ pub fn run(d: *Drawing, values: []const f32) Allocator.Error!void {
     d.stride = 5 + p.varyings.items.len + p.captures.items.len;
     d.shaded = try d.arena.alloc(f32, unique.items.len * d.stride);
     for (0..@intCast(int(s.instances))) |instance| {
-        d.shade(unique.items, instance);
+        try d.shadeAll(unique.items, instance);
         var from: usize = 0;
         while (from < list.len) {
             const end = std.mem.findScalarPos(u32, list, from, restart) orelse list.len;
@@ -233,6 +265,99 @@ pub fn run(d: *Drawing, values: []const f32) Allocator.Error!void {
             from = end + 1;
         }
     }
+    try d.flush();
+}
+
+const Worker = struct {
+    d: *const Drawing,
+    stage: usize,
+    regs: []V,
+    next: *std.atomic.Value(u32),
+    end: u32,
+    job: union(enum) {
+        vertices: struct { list: []const u32, instance: usize },
+        tiles: struct { starts: []const u32, order: []const u32 },
+    },
+    passed: u32 = 0,
+
+    fn start(w: *Worker) void {
+        const p = w.d.program;
+        if (w.regs.ptr != p.regs[w.stage].ptr) @memcpy(w.regs, p.regs[w.stage]);
+        var machine: Machine = .{ .regs = w.regs, .textures = w.d.textures, .lookups = p.stages[w.stage].lookups.items };
+        while (true) {
+            const i = w.next.fetchAdd(1, .monotonic);
+            if (i >= w.end) return;
+            switch (w.job) {
+                .vertices => |v| {
+                    const from = @as(usize, i) * vertices_each;
+                    w.d.shade(&machine, v.list[from..@min(v.list.len, from + vertices_each)], from, v.instance);
+                },
+                .tiles => |b| {
+                    const g = w.d.grid;
+                    const columns = g.right - g.left;
+                    const corner: [2]i32 = .{ @intCast((g.left + i % columns) * tile), @intCast((g.bottom + i / columns) * tile) };
+                    for (b.order[b.starts[i]..b.starts[i + 1]]) |k| fill(w, &machine, &w.d.pieces.items[k], corner);
+                },
+            }
+        }
+    }
+};
+
+fn work(d: *Drawing, stage: usize, wanted: u64, end: u32, job: @FieldType(Worker, "job")) Allocator.Error!void {
+    const p = d.program;
+    const cores = std.Thread.getCpuCount() catch 1;
+    const count: usize = @intCast(@max(1, @min(wanted, end, cores, max_workers)));
+    const len = p.regs[stage].len;
+    const copies = if (count > 1) try p.copiesOf(stage, @min(cores, max_workers)) else p.regs[stage];
+    var next: std.atomic.Value(u32) = .init(0);
+    var workers: [max_workers]Worker = undefined;
+    for (workers[0..count], 0..) |*w, i| w.* = .{ .d = d, .stage = stage, .regs = copies[i * len ..][0..len], .next = &next, .end = end, .job = job };
+    var group: Io.Group = .init;
+    for (workers[1..count]) |*w| group.async(d.io, Worker.start, .{w});
+    workers[0].start();
+    group.await(d.io) catch |err| switch (err) {
+        error.Canceled => d.io.recancel(),
+    };
+    for (workers[0..count]) |w| d.passed += w.passed;
+}
+
+fn shadeAll(d: *Drawing, vertices: []const u32, instance: usize) Allocator.Error!void {
+    const parts = std.math.divCeil(usize, vertices.len, vertices_each) catch unreachable;
+    try d.work(0, parts, @intCast(parts), .{ .vertices = .{ .list = vertices, .instance = instance } });
+}
+
+fn flush(d: *Drawing) Allocator.Error!void {
+    if (d.pieces.items.len > 0) {
+        const a = d.temporary.allocator();
+        const g = d.grid;
+        const tiles = (g.right - g.left) * (g.top - g.bottom);
+        const starts = try a.alloc(u32, tiles + 2);
+        @memset(starts, 0);
+        for (d.pieces.items) |p| {
+            const o: Grid = .of(p.bounds);
+            for (o.bottom..o.top) |y| {
+                const from, const to = g.row(o, y);
+                for (starts[2..][from..to]) |*n| n.* += 1;
+            }
+        }
+        for (starts[1..], starts[0 .. tiles + 1]) |*x, before| x.* += before;
+        const order = try a.alloc(u32, starts[tiles + 1]);
+        for (d.pieces.items, 0..) |p, k| {
+            const o: Grid = .of(p.bounds);
+            for (o.bottom..o.top) |y| {
+                const from, const to = g.row(o, y);
+                for (starts[1..][from..to]) |*n| {
+                    order[n.*] = @intCast(k);
+                    n.* += 1;
+                }
+            }
+        }
+        try d.work(1, d.pixels * d.program.stages[1].code.items.len / least_work, @intCast(tiles), .{ .tiles = .{ .starts = starts, .order = order } });
+    }
+    d.pieces.clearRetainingCapacity();
+    d.pixels = 0;
+    d.grid = .{};
+    _ = d.temporary.reset(.retain_capacity);
 }
 
 fn intersect(r: Rect, box: [4]f64) Rect {
@@ -241,11 +366,10 @@ fn intersect(r: Rect, box: [4]f64) Rect {
     return .{ .left = @max(r.left, left), .bottom = @max(r.bottom, bottom), .right = @min(r.right, left +| int(box[2])), .top = @min(r.top, bottom +| int(box[3])) };
 }
 
-fn shade(d: *Drawing, vertices: []const u32, instance: usize) void {
+fn shade(d: *const Drawing, machine: *Machine, vertices: []const u32, start: usize, instance: usize) void {
     const p = d.program;
-    const regs = p.regs[0];
+    const regs = machine.regs;
     const stage = &p.stages[0];
-    var machine: Machine = .{ .regs = regs, .textures = d.textures, .lookups = stage.lookups.items };
     if (stage.modern) regs[stage.instance_id] = @splat(@bitCast(@as(u32, @intCast(instance))));
     var from: usize = 0;
     while (from < vertices.len) : (from += lanes) {
@@ -272,7 +396,7 @@ fn shade(d: *Drawing, vertices: []const u32, instance: usize) void {
         for (0..d.stride) |k| {
             const varyings = p.varyings.items;
             const column: [lanes]f32 = regs[if (k < 4) stage.position + k else if (k == 4) stage.point_size else if (k - 5 < varyings.len) varyings[k - 5].from else p.captures.items[k - 5 - varyings.len]];
-            for (0..batch.len) |i| d.shaded[(from + i) * d.stride + k] = column[i];
+            for (0..batch.len) |i| d.shaded[(start + from + i) * d.stride + k] = column[i];
         }
     }
 }
@@ -306,8 +430,8 @@ fn assemble(d: *Drawing, list: []const u32) Allocator.Error!void {
 const restart = std.math.maxInt(u32);
 
 fn begin(d: *Drawing, vertices: []const []const f32) Allocator.Error!bool {
-    _ = d.temporary.reset(.retain_capacity);
-    d.provoking = vertices[vertices.len - 1][5..];
+    if (d.pieces.items.len >= max_pieces) try d.flush();
+    if (d.has_flat) d.provoking = try d.temporary.allocator().dupe(f32, vertices[vertices.len - 1][5..]);
     d.primitives += 1;
     const count = d.program.captures.items.len;
     if (count > 0) for (vertices) |v| try d.captured.appendSlice(d.arena, v[v.len - count ..]);
@@ -406,7 +530,7 @@ fn drawTriangle(d: *Drawing, a: u32, b: u32, c: u32) Allocator.Error!void {
         const slope = if (twice == 0) 0 else @max(@abs((dz1 * (r.y - p.y) - dz2 * (q.y - p.y)) / twice), @abs((dz2 * (q.x - p.x) - dz1 * (r.x - p.x)) / twice));
         shift = @floatCast(d.state.offset_factor * slope + d.state.offset_units / 16777216.0);
     }
-    for (2..n) |i| d.fill(points[0], points[i - 1], points[i], front, shift, d.inside);
+    for (2..n) |i| try d.push(points[0], points[i - 1], points[i], front, shift, d.inside);
 }
 
 fn drawLine(d: *Drawing, from: u32, to: u32) Allocator.Error!void {
@@ -435,8 +559,8 @@ fn drawLine(d: *Drawing, from: u32, to: u32) Allocator.Error!void {
         c.x += dx * sign;
         c.y += dy * sign;
     }
-    d.fill(corners[0], corners[1], corners[2], true, 0, d.bounds);
-    d.fill(corners[0], corners[2], corners[3], true, 0, d.bounds);
+    try d.push(corners[0], corners[1], corners[2], true, 0, d.bounds);
+    try d.push(corners[0], corners[2], corners[3], true, 0, d.bounds);
 }
 
 fn drawPoint(d: *Drawing, v: []const f32) Allocator.Error!void {
@@ -454,8 +578,8 @@ fn drawPoint(d: *Drawing, v: []const f32) Allocator.Error!void {
     }
     d.sprite = .{ @floatCast(p.x - half), @floatCast(p.y - half), size };
     defer d.sprite = null;
-    d.fill(corners[0], corners[1], corners[2], true, 0, d.bounds);
-    d.fill(corners[0], corners[2], corners[3], true, 0, d.bounds);
+    try d.push(corners[0], corners[1], corners[2], true, 0, d.bounds);
+    try d.push(corners[0], corners[2], corners[3], true, 0, d.bounds);
 }
 
 const across: @Vector(lanes, i32) = .{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 };
@@ -496,7 +620,7 @@ fn compare(func: i32, a: V, b: V) Mask {
     };
 }
 
-fn fill(d: *Drawing, a: Point, second: Point, third: Point, front: bool, shift: f32, bounds: Rect) void {
+fn push(d: *Drawing, a: Point, second: Point, third: Point, front: bool, shift: f32, bounds: Rect) Allocator.Error!void {
     var b = second;
     var c = third;
     const fixed = struct {
@@ -519,15 +643,38 @@ fn fill(d: *Drawing, a: Point, second: Point, third: Point, front: bool, shift: 
     const right: i32 = @intCast(@min(bounds.right, @divFloor(@max(pa[0], pb[0], pc[0]), 256) + 1));
     const top: i32 = @intCast(@min(bounds.top, @divFloor(@max(pa[1], pb[1], pc[1]), 256) + 1));
     if (left >= right or bottom >= top) return;
+    d.pixels += @as(u64, @intCast(right - left)) * @as(u64, @intCast(top - bottom));
+    const box: Rect = .{ .left = left, .bottom = bottom, .right = right, .top = top };
+    d.grid = d.grid.with(.of(box));
+    try d.pieces.append(d.arena, .{
+        .points = .{ a, b, c },
+        .corners = .{ pa, pb, pc },
+        .area = area,
+        .bounds = box,
+        .front = front,
+        .shift = shift,
+        .sprite = d.sprite,
+        .provoking = d.provoking,
+    });
+}
+
+fn fill(worker: *Worker, machine: *Machine, piece: *const Piece, corner: [2]i32) void {
+    const d = worker.d;
+    const a, const b, const c = piece.points;
+    const pa, const pb, const pc = piece.corners;
+    const left = @max(piece.bounds.left, corner[0]);
+    const right = @min(piece.bounds.right, corner[0] + tile);
+    const bottom = @max(piece.bounds.bottom, corner[1]);
+    const top = @min(piece.bounds.top, corner[1] + tile);
     const edges = [3]Edge{ .init(pb, pc), .init(pc, pa), .init(pa, pb) };
-    const whole: V = @splat(@floatFromInt(area));
+    const whole: V = @splat(@floatFromInt(piece.area));
     const p = d.program;
     const stage = &p.stages[1];
-    const regs = p.regs[1];
+    const regs = machine.regs;
     const s = &d.state;
     const tests_depth = isOn(s.depth_test) and d.depth.len > 0;
     const early = tests_depth and !isOn(s.stencil_test) and !stage.discards and !stage.writes_depth;
-    regs[stage.facing] = @splat(if (front) 1 else 0);
+    regs[stage.facing] = @splat(if (piece.front) 1 else 0);
 
     var y = bottom & ~@as(i32, 3);
     while (y < top) : (y += 4) {
@@ -548,29 +695,29 @@ fn fill(d: *Drawing, a: Point, second: Point, third: Point, front: bool, shift: 
             if (!@reduce(.Or, cover)) continue;
             const wb = weights[1];
             const wc = weights[2];
-            var z = @max(@as(V, @splat(0)), @min(@as(V, @splat(1)), @as(V, @splat(a.z + shift)) + wb * @as(V, @splat(b.z - a.z)) + wc * @as(V, @splat(c.z - a.z))));
+            var z = @max(@as(V, @splat(0)), @min(@as(V, @splat(1)), @as(V, @splat(a.z + piece.shift)) + wb * @as(V, @splat(b.z - a.z)) + wc * @as(V, @splat(c.z - a.z))));
             if (early) {
                 cover = both(cover, compare(int(s.depth_func), z, d.depthsAt(x, y, cover)));
                 if (!@reduce(.Or, cover)) continue;
             }
             const w = @as(V, @splat(a.w)) + wb * @as(V, @splat(b.w - a.w)) + wc * @as(V, @splat(c.w - a.w));
-            for (p.varyings.items, a.values, b.values, c.values, d.provoking[0..p.varyings.items.len]) |r, va, vb, vc, raw| {
-                regs[r.to] = if (r.is_flat) @splat(raw) else (@as(V, @splat(va)) + wb * @as(V, @splat(vb - va)) + wc * @as(V, @splat(vc - va))) / w;
+            for (p.varyings.items, a.values, b.values, c.values, 0..) |r, va, vb, vc, i| {
+                regs[r.to] = if (r.is_flat) @splat(piece.provoking[i]) else (@as(V, @splat(va)) + wb * @as(V, @splat(vb - va)) + wc * @as(V, @splat(vc - va))) / w;
             }
             const cx = @as(V, @floatFromInt(px)) + @as(V, @splat(0.5));
             const cy = @as(V, @floatFromInt(py)) + @as(V, @splat(0.5));
             regs[stage.coordinates..][0..4].* = .{ cx, cy, z, w };
-            if (d.sprite) |q| {
+            if (piece.sprite) |q| {
                 regs[stage.point] = (cx - @as(V, @splat(q[0]))) / @as(V, @splat(q[2]));
                 regs[stage.point + 1] = @as(V, @splat(1)) - (cy - @as(V, @splat(q[1]))) / @as(V, @splat(q[2]));
             }
             for (p.outputs.items) |o| @memset(regs[o.reg..][0..o.type.size()], @splat(0));
             if (stage.writes_depth) regs[stage.fragment_depth] = z;
-            d.fragment.run(stage.code.items);
+            machine.run(stage.code.items);
             if (stage.writes_depth) z = @max(@as(V, @splat(0)), @min(@as(V, @splat(1)), regs[stage.fragment_depth]));
-            cover = both(cover, d.fragment.kept);
+            cover = both(cover, machine.kept);
             if (!@reduce(.Or, cover)) continue;
-            d.write(x, y, cover, z, front, tests_depth);
+            worker.passed += d.write(regs, x, y, cover, z, piece.front, tests_depth);
         }
     }
 }
@@ -645,12 +792,11 @@ fn blended(s: *const State, source: Color, target: Color, fixed: Color) Color {
     return mixed;
 }
 
-fn paint(d: *Drawing, t: Target, o: Program.Output, part: usize, on: [lanes]bool, x: i32, y: i32) void {
+fn paint(d: *const Drawing, regs: []const V, t: Target, o: Program.Output, part: usize, on: [lanes]bool, x: i32, y: i32) void {
     const s = &d.state;
     const zero: Color = @splat(0);
     const one: Color = @splat(1);
     const scale: Color = @splat(255);
-    const regs = d.program.regs[1];
     const is_whole = o.type.base != .float;
     if (is_whole != (t.format == .whole)) return;
     var channels: [4][lanes]f32 = .{ @splat(0), @splat(0), @splat(0), @splat(1) };
@@ -690,7 +836,8 @@ fn paint(d: *Drawing, t: Target, o: Program.Output, part: usize, on: [lanes]bool
     }
 }
 
-fn write(d: *Drawing, x: i32, y: i32, cover: Mask, z: V, front: bool, tests_depth: bool) void {
+fn write(d: *const Drawing, regs: []const V, x: i32, y: i32, cover: Mask, z: V, front: bool, tests_depth: bool) u32 {
+    var passed: u32 = 0;
     const s = &d.state;
     const depths = std.mem.bytesAsSlice(f32, d.depth);
     var on: [lanes]bool = cover;
@@ -715,7 +862,8 @@ fn write(d: *Drawing, x: i32, y: i32, cover: Mask, z: V, front: bool, tests_dept
         if (!passes) continue;
         if (tests_depth and isOn(s.depth_mask)) depths[to] = deep[i];
         covered.* = true;
-        d.passed += 1;
+        passed += 1;
     }
-    for (d.program.outputs.items) |o| for (0..@max(1, o.type.len)) |part| if (d.targets[o.location + part]) |t| d.paint(t, o, part, on, x, y);
+    for (d.program.outputs.items) |o| for (0..@max(1, o.type.len)) |part| if (d.targets[o.location + part]) |t| d.paint(regs, t, o, part, on, x, y);
+    return passed;
 }

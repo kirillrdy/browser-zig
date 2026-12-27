@@ -1173,6 +1173,35 @@ test "WebGL draws like other browsers" {
     try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("webgl.txt"));
 }
 
+test "WebGL draws the same on many threads as on one" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 100, 100);
+    _ = try h.eval(
+        \\const canvas = document.createElement("canvas"); canvas.width = canvas.height = 256;
+        \\const gl = canvas.getContext("webgl2", { antialias: false });
+        \\const p = gl.createProgram();
+        \\const vs = `#version 300 es
+        \\in vec4 p; out vec3 v; flat out int n; void main() { v = p.xyz * p.w; n = gl_VertexID; gl_Position = p; }`;
+        \\const fs = `#version 300 es
+        \\precision highp float; in vec3 v; flat in int n; out vec4 o;
+        \\void main() { if (sin(v.x * 40.) > .9) discard; o = vec4(fract(v * 3.) + fwidth(v), float(n % 7) / 7.); }`;
+        \\for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); gl.attachShader(p, x); }
+        \\gl.linkProgram(p); gl.useProgram(p);
+        \\let seed = 7; const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+        \\const data = Float32Array.from({ length: 3600 }, (_, i) => i % 4 === 3 ? 1 + random() : random() * 3 - 1.5);
+        \\gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        \\gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
+        \\gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.enable(gl.DEPTH_TEST);
+        \\const pixels = () => { const out = new Uint8Array(262144); gl.readPixels(0, 0, 256, 256, gl.RGBA, gl.UNSIGNED_BYTE, out); return out; };
+        \\gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 900); const all = pixels();
+        \\gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.SCISSOR_TEST);
+        \\for (let i = 0; i < 256; i++) { gl.scissor(i % 16 * 16, (i >> 4) * 16, 16, 16); for (let k = 0; k < 900; k += 30) gl.drawArrays(gl.TRIANGLES, k, 30); }
+        \\const parts = pixels();
+    );
+    try h.expect("all.every((x, i) => x === parts[i]) + ' ' + (new Set(all).size > 200) + ' ' + gl.getError()", "true true 0");
+}
+
 test "WebGL 2 draws like other browsers" {
     const h = try Harness.init();
     defer h.deinit();

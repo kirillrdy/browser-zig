@@ -15,6 +15,7 @@ pub const Block = struct { name: []const u8, size: u32, stages: [2]bool };
 arena: std.heap.ArenaAllocator,
 stages: [2]Compiler = undefined,
 regs: [2][]V = undefined,
+copies: [2][]V = .{ &.{}, &.{} },
 uniforms: std.ArrayList(Uniform) = .empty,
 attributes: std.ArrayList(Attribute) = .empty,
 varyings: std.ArrayList(Varying) = .empty,
@@ -115,6 +116,12 @@ fn addBlock(p: *Program, g: Compiler.Global, regs: [2]?u16) Allocator.Error!void
             .stages = .{ regs[0] != null, regs[1] != null },
         });
     }
+}
+
+pub fn copiesOf(p: *Program, stage: usize, count: usize) Allocator.Error![]V {
+    const wanted = p.regs[stage].len * count;
+    if (p.copies[stage].len < wanted) p.copies[stage] = try p.arena.allocator().alloc(V, wanted);
+    return p.copies[stage];
 }
 
 fn link(p: *Program, sources: [2][]const u8, may_be_modern: bool, captures: []const []const u8) error{ OutOfMemory, BadShader }!void {
