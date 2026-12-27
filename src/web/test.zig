@@ -55,7 +55,7 @@ pub const Harness = struct {
         return error.NeverLoaded;
     }
 
-    fn load(h: *Harness, to: Engine.Destination) !void {
+    pub fn load(h: *Harness, to: Engine.Destination) !void {
         const page = try h.engine.prepare(to, .{ .width = 400, .height = 300 });
         h.engine.show(page);
         for (0..1000) |_| {
@@ -1235,21 +1235,21 @@ fn answerFile(request: *std.http.Server.Request, count: *u32) !void {
     try request.respond(body, .{ .keep_alive = false, .extra_headers = &headers });
 }
 
-const Site = struct {
+pub const Site = struct {
     server: std.Io.net.Server,
     serving: std.Io.Future(void),
 
-    fn start(s: *Site) !void {
+    pub fn start(s: *Site) !void {
         s.server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
         s.serving = try io.concurrent(serveFiles, .{&s.server});
     }
 
-    fn stop(s: *Site) void {
+    pub fn stop(s: *Site) void {
         s.serving.cancel(io);
         s.server.deinit(io);
     }
 
-    fn url(s: *const Site, path: []const u8) ![]const u8 {
+    pub fn url(s: *const Site, path: []const u8) ![]const u8 {
         return std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}{s}", .{ s.server.socket.address.getPort(), path });
     }
 };
@@ -1500,14 +1500,15 @@ test "workers behave like in other browsers" {
     defer gpa.free(wanted);
     try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
 
-    const before = h.engine.pages.items.len;
-    try std.testing.expect(before > 3);
+    try std.testing.expect(h.engine.threads.children.items.len > 0);
     try h.load(.{ .url = "data:text/html,<p>x" });
-    for (0..5) |_| {
+    for (0..2000) |_| {
         h.engine.vm.collect();
         try h.settle();
+        if (h.engine.threads.children.items.len == 0) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
     }
-    for (h.engine.pages.items) |p| try std.testing.expect(!p.is_worker or p.detached);
+    try std.testing.expectEqual(0, h.engine.threads.children.items.len);
 }
 
 test "web fonts load and behave like in other browsers" {
@@ -1873,4 +1874,19 @@ test "clicking a label reaches a custom control and nested rules style it" {
     try h.expect("log.join()+new URLSearchParams(new FormData(f))+getComputedStyle(x).color", "xtrueq=vrgb(1, 2, 3)");
     try h.click("y");
     try h.expect("log.join()", "");
+}
+
+test "a frame from another site cannot reach into the page, nor the page into it" {
+    var site: Site = undefined;
+    try site.start();
+    defer site.stop();
+    const h = try Harness.init();
+    defer h.deinit();
+    const url = try site.url("/frames/");
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    try h.waitFor("String(log.at(-1))");
+    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/workers/frames/expected.txt", gpa, .limited(1 << 16));
+    defer gpa.free(wanted);
+    try h.expect("log.join('\\n')", std.mem.trimEnd(u8, wanted, "\n"));
 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
+const Budget = @import("../js/Budget.zig");
 const Heap = @import("../js/Heap.zig");
 const Vm = @import("../js/Vm.zig");
 const Value = @import("../js/value.zig").Value;
@@ -94,6 +95,7 @@ pub const Memory = struct {
     region: []align(std.heap.page_size_min) u8,
     pages: u32 = 0,
     max: ?u32,
+    budget: ?*Budget,
     buffer: ?*Object = null,
     object: ?*Object = null,
 
@@ -102,7 +104,7 @@ pub const Memory = struct {
         const region = std.posix.mmap(null, @as(usize, most) * page_size, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0) catch return error.OutOfMemory;
         errdefer std.posix.munmap(region);
         const m = try h.create(Memory);
-        m.* = .{ .region = region, .max = limits.max };
+        m.* = .{ .region = region, .max = limits.max, .budget = h.budget };
         errdefer m.region.len = 0;
         if (m.grow(h, limits.min) == null) return error.OutOfMemory;
         return m;
@@ -115,7 +117,9 @@ pub const Memory = struct {
     }
 
     pub fn finalize(m: *Memory, _: Allocator) void {
-        if (m.region.len > 0) std.posix.munmap(m.region);
+        if (m.region.len == 0) return;
+        if (m.budget) |b| b.give(m.bytes().len);
+        std.posix.munmap(m.region);
     }
 
     pub fn bytes(m: *const Memory) []align(std.heap.page_size_min) u8 {
@@ -129,6 +133,7 @@ pub const Memory = struct {
         if (more > 0) {
             const added = m.region[@as(usize, before) * page_size ..][0 .. @as(usize, more) * page_size];
             if (linux.errno(linux.mprotect(added.ptr, added.len, .{ .READ = true, .WRITE = true })) != .SUCCESS) return null;
+            if (m.budget) |b| if (!b.take(added.len)) return null;
             h.external(added.len);
         }
         m.pages = @intCast(after);

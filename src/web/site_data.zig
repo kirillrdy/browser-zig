@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Cookies = @import("../Cookies.zig");
 const Page = @import("../Page.zig");
 const Store = @import("../storage/Store.zig");
 const js = @import("../js/js.zig");
@@ -7,6 +8,10 @@ const collections = @import("../js/collections.zig");
 const b = @import("bind.zig");
 const Engine = @import("Engine.zig");
 const serialize = @import("serialize.zig");
+const tabs = @import("tabs.zig");
+const threads = @import("threads/threads.zig");
+const Databases = @import("threads/Databases.zig");
+const Mailbox = @import("threads/Mailbox.zig");
 const url_parser = @import("url.zig");
 const Vm = b.Vm;
 const Value = b.Value;
@@ -46,8 +51,14 @@ pub const State = struct {
         return true;
     }
 
-    pub fn deinit(s: *State, gpa: Allocator) void {
+    pub fn finish(s: *State) void {
         s.flush() catch {};
+        s.store.drain();
+    }
+
+    pub fn deinit(s: *State, gpa: Allocator) void {
+        s.finish();
+        for (s.store.finished.items) |r| if (r.to) |to| mailboxOf(to).release();
         s.store.deinit();
         for (s.local.keys(), s.local.values()) |k, *c| {
             c.reset(gpa);
@@ -76,10 +87,21 @@ pub const State = struct {
         if (s.store.root == null) return;
         const results = try s.store.take(e.gpa);
         defer e.gpa.free(results);
-        for (results) |r| for (s.saves.items, 0..) |x, i| if (x.ticket == r.ticket) {
-            try e.queueCallback(x.page, x.callback, .boolean(r.ok));
+        for (results) |r| {
+            const to = r.to orelse {
+                try s.settle(e, r.ticket, r.ok);
+                continue;
+            };
+            mailboxOf(to).post(.{ .saved = .{ .ticket = r.ticket, .ok = r.ok } });
+            mailboxOf(to).release();
+        }
+    }
+
+    pub fn settle(s: *State, e: *Engine, ticket: u32, ok: bool) Allocator.Error!void {
+        for (s.saves.items, 0..) |x, i| if (x.ticket == ticket) {
+            try e.queueCallback(x.page, x.callback, .boolean(ok));
             _ = s.saves.swapRemove(i);
-            break;
+            return;
         };
     }
 
@@ -116,6 +138,14 @@ pub const State = struct {
     }
 };
 
+fn mailboxOf(to: *anyopaque) *Mailbox {
+    return @ptrCast(@alignCast(to));
+}
+
+fn storeOf(vm: *Vm) *Store {
+    return &b.engineOf(vm).threads.shared.root.data.store;
+}
+
 fn isOpaque(origin: []const u8) bool {
     return std.mem.eql(u8, origin, "null");
 }
@@ -127,11 +157,11 @@ pub fn originOf(a: Allocator, url: []const u8) Allocator.Error![]const u8 {
 
 fn siteOf(vm: *Vm) Error!*Store.Site {
     const origin = try originOf(b.scratch(vm), b.pageOf(vm).ownUrl());
-    return b.engineOf(vm).data.store.siteOf(origin, isOpaque(origin));
+    return storeOf(vm).siteOf(origin, isOpaque(origin));
 }
 
 fn logOf(vm: *Vm, c: *const Call) Error!*Store.Log {
-    return b.engineOf(vm).data.store.logOf(try siteOf(vm), try b.string(vm, c.arg(0)));
+    return storeOf(vm).logOf(try siteOf(vm), try b.string(vm, c.arg(0)));
 }
 
 fn keyOf(vm: *Vm, v: Value) Error![]const u8 {
@@ -146,7 +176,7 @@ fn prefixOf(vm: *Vm, v: Value) Error![]const u8 {
 }
 
 pub fn fillLocal(vm: *Vm, origin: []const u8, map: *b.Object) Error!void {
-    const store = &b.engineOf(vm).data.store;
+    const store = storeOf(vm);
     const a = b.scratch(vm);
     const log = try store.logOf(try store.siteOf(origin, isOpaque(origin)), "local");
     const m = map.cell(collections.MapData);
@@ -182,7 +212,7 @@ fn localSet(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn siteKeys(vm: *Vm, c: *const Call) Error!Value {
-    const store = &b.engineOf(vm).data.store;
+    const store = storeOf(vm);
     const a = b.scratch(vm);
     const prefix = try prefixOf(vm, c.arg(1));
     const list = try vm.newArray(&.{});
@@ -194,19 +224,21 @@ fn siteKeys(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn siteRead(vm: *Vm, c: *const Call) Error!Value {
-    const store = &b.engineOf(vm).data.store;
+    const store = storeOf(vm);
     const gpa = vm.gpa;
     const bytes = try store.read(try logOf(vm, c), gpa, try keyOf(vm, c.arg(1))) orelse return .undefined;
     defer gpa.free(bytes);
     return try serialize.decode(vm, bytes) orelse .undefined;
 }
 
-const Written = enum(i32) { refused, saved, pending };
+const Written = enum(i32) { refused, saved, pending, stale };
 
 fn siteWrite(vm: *Vm, c: *const Call) Error!Value {
     const e = b.engineOf(vm);
     const log = try logOf(vm, c);
-    if (try vm.toUint32(c.arg(4)) != log.generation) return .int(@backingInt(Written.refused));
+    const generation = try vm.toUint32(c.arg(4));
+    const stores = try threads.numbers(vm, c.arg(5));
+    const name = try threads.databaseNameOf(vm, c.arg(0));
     var arena: std.heap.ArenaAllocator = .init(vm.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -227,16 +259,25 @@ fn siteWrite(vm: *Vm, c: *const Call) Error!Value {
             else => .{
                 .key = text.items,
                 .value = try serialize.encode(vm, a, value),
-                .padding = e.data.store.padding(try sealedUrl(vm, value)),
+                .padding = storeOf(vm).padding(try sealedUrl(vm, value)),
             },
         });
     }
-    const status = e.data.store.append(log, ops.items, c.arg(2).truthy()) catch |err| switch (err) {
+    try e.data.saves.ensureUnusedCapacity(e.gpa, 1);
+    const databases = &e.threads.shared.databases;
+    const guard = if (c.arg(6) == .undefined) null else databases.hold(name, try vm.toUint32(c.arg(6))) orelse return .int(@backingInt(Written.stale));
+    const to = if (e.threads.own) |t| t.mailbox.retain() else null;
+    const result = storeOf(vm).appendWith(log, ops.items, .{ .must_sync = c.arg(2).truthy(), .generation = generation, .to = to });
+    if (to) |x| if (result) |status| {
+        if (status == .saved) x.release();
+    } else |_| x.release();
+    if (guard) |g| try Databases.letGo(g, !std.meta.isError(result)) else if (stores.len > 0) try databases.change(name, stores);
+    const status = result catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.QuotaExceeded => return .int(@backingInt(Written.refused)),
+        error.QuotaExceeded, error.Stale => return .int(@backingInt(Written.refused)),
     };
     if (status == .saved) return .int(@backingInt(Written.saved));
-    try e.data.saves.append(e.gpa, .{ .ticket = status.pending, .page = b.pageOf(vm), .callback = c.arg(3) });
+    e.data.saves.appendAssumeCapacity(.{ .ticket = status.pending, .page = b.pageOf(vm), .callback = c.arg(3) });
     return .int(@backingInt(Written.pending));
 }
 
@@ -246,36 +287,83 @@ fn sealedUrl(vm: *Vm, v: Value) Error![]const u8 {
 }
 
 fn siteGeneration(vm: *Vm, c: *const Call) Error!Value {
-    return .from((try logOf(vm, c)).generation);
+    return .from(storeOf(vm).generationOf(try logOf(vm, c)));
 }
 
 fn siteNames(vm: *Vm, _: *const Call) Error!Value {
     const list = try vm.newArray(&.{});
-    for (try b.engineOf(vm).data.store.databases(try siteOf(vm), b.scratch(vm))) |name| try list.push(&vm.heap, try b.text(vm, name));
+    for (try storeOf(vm).databases(try siteOf(vm), b.scratch(vm))) |name| try list.push(&vm.heap, try b.text(vm, name));
     return .object(list);
 }
 
 fn siteUsage(vm: *Vm, _: *const Call) Error!Value {
-    const store = &b.engineOf(vm).data.store;
+    const store = storeOf(vm);
     const u = store.usage(try siteOf(vm));
     return .object(try vm.newArray(&.{ .from(u.databases), .from(u.caches), .from(u.workers), .from(store.limits.site) }));
 }
 
-pub fn clear(e: *Engine, origin: []const u8) Error!void {
+pub fn clearFor(e: *Engine, origin: []const u8, has_storage: bool) Error!void {
+    e.expireResources(origin);
+    if (!has_storage) return;
+    if (e.threads.own == null) {
+        const store = &e.data.store;
+        if (e.data.local.getPtr(origin)) |c| c.reset(e.gpa);
+        try store.clear(try store.siteOf(origin, isOpaque(origin)));
+        e.threads.shared.databases.dropConnections(try std.mem.concat(e.scratch.allocator(), u8, &.{ origin, "\x00" }));
+        try e.threads.shared.tellCleared(origin);
+    }
+    try dropMirrors(e, origin);
+}
+
+fn dropMirrors(e: *Engine, origin: []const u8) Error!void {
     const a = e.scratch.allocator();
-    const store = &e.data.store;
-    if (e.data.local.getPtr(origin)) |c| c.reset(e.gpa);
-    try store.clear(try store.siteOf(origin, isOpaque(origin)));
     for ([_][]const u8{ "local:", "session:", "databases:", "caches:" }) |area| {
         const map = e.storages.get(try std.mem.concat(a, u8, &.{ area, origin })) orelse continue;
         map.asObject().cell(collections.MapData).clear();
         for ([_][]const u8{ "used", "next" }) |name| try e.vm.putNamed(map.asObject(), name, .undefined);
     }
+    tabs.clearSessions(e, origin);
+    if (e.threads.own != null) return;
     for (e.pages.items) |p| {
         if (p.detached or (!p.is_worker and p.loader.phase == .waiting) or !std.mem.eql(u8, try originOf(a, p.ownUrl()), origin)) continue;
         _ = try e.callback(try e.vm.getNamed(p.prelude, "expire"), .undefined, &.{});
         break;
     }
+}
+
+pub fn siteName(a: Allocator, page: *const Page) Allocator.Error!?[]const u8 {
+    const u = try url_parser.parse(a, page.ownUrl(), null) orelse return null;
+    const is_web = std.mem.eql(u8, u.scheme, "http:") or std.mem.eql(u8, u.scheme, "https:");
+    return if (is_web) Cookies.siteOf(u.host) else null;
+}
+
+pub fn clearSite(e: *Engine, page: *Page) Error!void {
+    const a = e.scratch.allocator();
+    const site = try siteName(a, page) orelse return;
+    const own = (try url_parser.parse(a, page.ownUrl(), null)).?;
+    e.cookies.clearSite(&own);
+    var origins: std.StringArrayHashMapUnmanaged(void) = .empty;
+    try origins.put(a, try own.origin(a), {});
+    for ([_][]const u8{ "http://", "https://" }) |scheme| for ([_][]const u8{ own.host, site, try std.mem.concat(a, u8, &.{ "www.", site }) }) |host| {
+        try origins.put(a, try std.mem.concat(a, u8, &.{ scheme, host }), {});
+    };
+    for (e.data.used.keys()) |x| try addOrigin(a, &origins, x, site);
+    for (e.pages.items) |p| try addOrigin(a, &origins, p.ownUrl(), site);
+    var stored = e.storages.keyIterator();
+    while (stored.next()) |k| try addOrigin(a, &origins, k.*[(std.mem.findScalar(u8, k.*, ':') orelse continue) + 1 ..], site);
+    for (e.tabs.list.items) |t| {
+        var sessions = t.sessions.keyIterator();
+        while (sessions.next()) |k| try addOrigin(a, &origins, k.*, site);
+    }
+    for (origins.keys()) |origin| {
+        clearFor(e, origin, true) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (e.client.cache) |c| c.clearOrigin(origin);
+    }
+}
+
+fn addOrigin(a: Allocator, origins: *std.StringArrayHashMapUnmanaged(void), url: []const u8, site: []const u8) Allocator.Error!void {
+    const u = try url_parser.parse(a, url, null) orelse return;
+    if (u.host.len > 0 and std.mem.eql(u8, Cookies.siteOf(u.host), site)) try origins.put(a, try u.origin(a), {});
 }
 
 pub const functions = [_]@import("window.zig").NativeEntry{

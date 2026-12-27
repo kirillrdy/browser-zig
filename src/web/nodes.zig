@@ -9,6 +9,7 @@ const selector = @import("../css/selector.zig");
 const TreeBuilder = @import("../html/TreeBuilder.zig");
 const b = @import("bind.zig");
 const events = @import("events.zig");
+const tabs = @import("tabs.zig");
 const tree = @import("tree.zig");
 const url_parser = @import("url.zig");
 const Cookies = @import("../Cookies.zig");
@@ -673,7 +674,7 @@ fn documentText(vm: *Vm, c: *const Call) Error!Value {
         .characterSet, .charset, .inputEncoding => b.atom(vm, "UTF-8"),
         .contentType => b.atom(vm, "text/html"),
         .compatMode => b.atom(vm, if (n.document.quirks) "BackCompat" else "CSS1Compat"),
-        .visibilityState => b.atom(vm, "visible"),
+        .visibilityState => b.atom(vm, if (tabs.isHidden(page)) "hidden" else "visible"),
         .referrer, .dir => vm.name(.empty),
         .designMode => b.atom(vm, "off"),
         .domain => {
@@ -683,6 +684,10 @@ fn documentText(vm: *Vm, c: *const Call) Error!Value {
         },
         .lastModified => b.atom(vm, "01/01/2026 00:00:00"),
     };
+}
+
+fn isHidden(vm: *Vm, c: *const Call) Error!Value {
+    return .boolean(tabs.isHidden(b.pageOfNode(try b.thisNode(vm, c))) != (c.native().magic == 1));
 }
 
 fn listOf(vm: *Vm, c: *const Call) Error!Value {
@@ -923,7 +928,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     for ([_][]const u8{ "forms", "images", "links", "scripts", "anchors" }, 0..) |n, i| try accessor(vm, page, .Document, n, listOf, null, @intCast(i));
     try accessor(vm, page, .Document, "title", getTitle, setTitle, 0);
     try accessor(vm, page, .Document, "cookie", getCookie, setCookie, 0);
-    try accessor(vm, page, .Document, "hidden", helpers.returnFalse, null, 0);
+    try accessor(vm, page, .Document, "hidden", isHidden, null, 0);
     try accessor(vm, page, .Document, "implementation", implementation, null, 0);
     try method(vm, page, .DOMImplementation, "createHTMLDocument", createHTMLDocument, 0, 0);
     try method(vm, page, .DOMImplementation, "hasFeature", helpers.returnTrue, 0, 0);
@@ -936,7 +941,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try method(vm, page, .Document, "importNode", importNode, 1, 0);
     try method(vm, page, .Document, "adoptNode", adoptNode, 1, 0);
     try method(vm, page, .Document, "getElementsByName", getElementsBy, 1, @backingInt(By.name));
-    try method(vm, page, .Document, "hasFocus", helpers.returnTrue, 0, 0);
+    try method(vm, page, .Document, "hasFocus", isHidden, 0, 1);
     try method(vm, page, .Document, "write", write, 1, 0);
     try method(vm, page, .Document, "writeln", write, 1, 1);
     for ([_][]const u8{ "open", "close" }) |n| try method(vm, page, .Document, n, helpers.returnUndefined, 0, 0);

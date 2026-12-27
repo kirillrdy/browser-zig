@@ -24,7 +24,8 @@ next_ticket: u32 = 1,
 secret: u64 = 0,
 
 pub const Limits = struct { site: u64 = 1 << 30, total: u64 = 4 << 30, queue: usize = 64 << 20 };
-pub const Result = struct { ticket: u32, ok: bool };
+pub const Result = struct { ticket: u32, ok: bool, to: ?*anyopaque = null };
+pub const Options = struct { must_sync: bool = false, generation: ?u32 = null, to: ?*anyopaque = null };
 pub const Usage = struct { databases: u64 = 0, caches: u64 = 0, workers: u64 = 0, local: u64 = 0 };
 pub const Status = union(enum) { saved, pending: u32 };
 
@@ -78,6 +79,7 @@ const Batch = struct {
     before: std.ArrayList(Before) = .empty,
     ticket: u32,
     must_sync: bool,
+    to: ?*anyopaque,
 
     const Before = struct { key: []const u8, entry: ?Entry };
 };
@@ -234,7 +236,7 @@ pub fn logOf(s: *Store, site: *Site, area: []const u8) Allocator.Error!*Log {
     defer s.gpa.free(name);
     const log = try s.gpa.create(Log);
     errdefer s.gpa.destroy(log);
-    log.* = .{ .site = site, .area = try s.gpa.dupe(u8, area), .path = undefined, .keeps_values = std.mem.eql(u8, area, "caches") };
+    log.* = .{ .site = site, .area = try s.gpa.dupe(u8, area), .path = undefined, .keeps_values = std.mem.eql(u8, area, "caches") or std.mem.startsWith(u8, area, "db:") };
     errdefer s.gpa.free(log.area);
     log.path = try std.mem.concat(s.gpa, u8, &.{ &site.name, "/", name });
     errdefer s.gpa.free(log.path);
@@ -421,12 +423,26 @@ fn partOf(u: *Usage, name: []const u8) *u64 {
     return if (std.mem.eql(u8, name, "local")) &u.local else &u.databases;
 }
 
+pub fn generationOf(s: *Store, log: *const Log) u32 {
+    s.mutex.lockUncancelable(s.io);
+    defer s.mutex.unlock(s.io);
+    return log.generation;
+}
+
 pub fn append(s: *Store, log: *Log, ops: []const Op, must_sync: bool) error{ OutOfMemory, QuotaExceeded }!Status {
+    return s.appendWith(log, ops, .{ .must_sync = must_sync }) catch |err| switch (err) {
+        error.Stale => unreachable,
+        else => |x| x,
+    };
+}
+
+pub fn appendWith(s: *Store, log: *Log, ops: []const Op, options: Options) error{ OutOfMemory, QuotaExceeded, Stale }!Status {
     const bytes = journal.encode(s.gpa, ops) catch |err| return if (err == error.TooLarge) error.QuotaExceeded else error.OutOfMemory;
     var owns_bytes = true;
     defer if (owns_bytes) s.gpa.free(bytes);
     s.mutex.lockUncancelable(s.io);
     defer s.mutex.unlock(s.io);
+    if (options.generation) |x| if (x != log.generation) return error.Stale;
     const site = log.site;
     var added: u64 = 0;
     for (ops) |op| if (op.kind == .put) {
@@ -438,7 +454,7 @@ pub fn append(s: *Store, log: *Log, ops: []const Op, must_sync: bool) error{ Out
     s.claim(site);
 
     const batch = try s.gpa.create(Batch);
-    batch.* = .{ .log = log, .bytes = bytes, .ticket = 0, .must_sync = must_sync };
+    batch.* = .{ .log = log, .bytes = bytes, .ticket = 0, .must_sync = options.must_sync, .to = options.to };
     var is_kept = false;
     defer if (!is_kept) s.destroyBatch(batch);
     owns_bytes = false;
@@ -512,8 +528,8 @@ pub fn drain(s: *Store) void {
 }
 
 pub fn clear(s: *Store, site: *Site) Allocator.Error!void {
-    var areas: std.ArrayList([]const u8) = .empty;
-    defer areas.deinit(s.gpa);
+    var cleared: std.ArrayList(*Log) = .empty;
+    defer cleared.deinit(s.gpa);
     {
         s.mutex.lockUncancelable(s.io);
         defer s.mutex.unlock(s.io);
@@ -523,12 +539,13 @@ pub fn clear(s: *Store, site: *Site) Allocator.Error!void {
             s.gpa.free(x.key_ptr.*);
         }
         site.closed.clearRetainingCapacity();
-        var logs = site.logs.keyIterator();
-        while (logs.next()) |k| try areas.append(s.gpa, k.*);
+        var logs = site.logs.valueIterator();
+        while (logs.next()) |x| {
+            x.*.generation += 1;
+            try cleared.append(s.gpa, x.*);
+        }
     }
-    for (areas.items) |area| {
-        const log = site.logs.get(area).?;
-        log.generation += 1;
+    for (cleared.items) |log| {
         _ = s.append(log, &.{.{ .kind = .delete_prefix, .key = "" }}, false) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.QuotaExceeded => {},
@@ -554,6 +571,8 @@ pub fn databases(s: *Store, site: *Site, gpa: Allocator) Allocator.Error![][]con
     for (files.items) |name| if (try s.areaOf(site, name, gpa)) |area| {
         _ = try s.logOf(site, area);
     };
+    s.mutex.lockUncancelable(s.io);
+    defer s.mutex.unlock(s.io);
     var logs = site.logs.iterator();
     while (logs.next()) |x| if (std.mem.startsWith(u8, x.key_ptr.*, "db:") and x.value_ptr.*.index.count() > 0) try out.append(gpa, try gpa.dupe(u8, x.key_ptr.*["db:".len..]));
     return out.items;
@@ -613,7 +632,7 @@ fn save(s: *Store, batch: *Batch) void {
         s.restore(batch);
         break :blk false;
     };
-    s.finished.append(s.gpa, .{ .ticket = batch.ticket, .ok = ok }) catch {};
+    s.finished.append(s.gpa, .{ .ticket = batch.ticket, .ok = ok, .to = batch.to }) catch {};
     s.destroyBatch(batch);
     if (log.pending == 0 and log.end > 2 * log.live + slack or log.index.count() == 0 and log.pending == 0) s.compact(log);
     s.changed.broadcast(io);

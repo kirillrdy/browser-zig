@@ -35,7 +35,11 @@ const Tag = enum(u8) {
     error_,
     custom,
     hole,
+    moved,
+    port,
 };
+
+pub const Transfer = struct { buffers: []const Value, ports: []const Value, limit: usize = std.math.maxInt(usize) };
 
 const data_view = 255;
 
@@ -44,6 +48,41 @@ const Encoder = struct {
     a: Allocator,
     out: std.ArrayList(u8) = .empty,
     seen: std.AutoHashMapUnmanaged(*Object, u32) = .empty,
+    transfer: ?Transfer = null,
+
+    fn refuse(e: *Encoder, what: []const u8) Error {
+        return b.throwDom(e.vm, "DataCloneError", "{s} could not be cloned.", .{what});
+    }
+
+    fn raw(e: *Encoder, data: []const u8) Error!void {
+        if (e.transfer) |t| if (data.len > t.limit -| e.out.items.len) return b.throwDom(e.vm, "DataCloneError", "Data cannot be cloned, out of memory.", .{});
+        try e.out.appendSlice(e.a, data);
+    }
+
+    fn isMoved(e: *Encoder, o: *Object) Error!bool {
+        const t = e.transfer orelse return false;
+        for ([_][]const Value{ t.buffers, t.ports }, [_]Tag{ .moved, .port }) |list, kind| for (list, 0..) |v, i| if (v.isObject() and v.asObject() == o) {
+            try e.tag(kind);
+            try e.number(u32, @intCast(i));
+            return true;
+        };
+        return false;
+    }
+
+    fn check(e: *Encoder, o: *Object) Error!void {
+        if (e.transfer == null) return;
+        switch (o.class) {
+            .function, .native_function, .bound_function => return e.refuse("The function"),
+            .symbol => return e.refuse("The symbol"),
+            .platform, .host, .weak_map, .weak_set, .weak_ref, .finalization_registry, .generator, .async_generator, .promise, .proxy, .wasm_module, .wasm_instance, .wasm_memory, .wasm_table, .wasm_global, .module_namespace => return e.refuse("The object"),
+            .array_buffer => {
+                const x = o.cell(typed_array.Buffer);
+                if (x.shared) return e.refuse("The SharedArrayBuffer");
+                if (x.detached) return e.refuse("The detached ArrayBuffer");
+            },
+            else => {},
+        }
+    }
 
     fn tag(e: *Encoder, t: Tag) Error!void {
         try e.out.append(e.a, @backingInt(t));
@@ -60,12 +99,12 @@ const Encoder = struct {
             .narrow => |n| {
                 try e.tag(.narrow);
                 try e.number(u32, @intCast(n.len));
-                try e.out.appendSlice(e.a, n);
+                try e.raw(n);
             },
             .wide => |w| {
                 try e.tag(.wide);
                 try e.number(u32, @intCast(w.len));
-                try e.out.appendSlice(e.a, std.mem.sliceAsBytes(w));
+                try e.raw(std.mem.sliceAsBytes(w));
             },
         }
     }
@@ -89,6 +128,8 @@ const Encoder = struct {
             return;
         }
         if (v.isObject()) return e.object(v.asObject());
+        if (v.isSymbol() and e.transfer != null) return e.refuse("The symbol");
+        if (e.transfer != null) try e.raw("");
         try e.tag(switch (v) {
             .null => .null,
             .true => .true,
@@ -107,6 +148,8 @@ const Encoder = struct {
             return e.number(u32, slot.value_ptr.*);
         }
         slot.value_ptr.* = e.seen.count() - 1;
+        if (try e.isMoved(o)) return;
+        try e.check(o);
         switch (o.class) {
             .array => {
                 try e.tag(.array);
@@ -142,10 +185,10 @@ const Encoder = struct {
                 std.mem.writeInt(u32, e.out.items[at..][0..4], count, .little);
             },
             .array_buffer => {
-                const bytes = typed_array.bytesOf(.object(o)).?;
+                const data = typed_array.bytesOf(.object(o)).?;
                 try e.tag(.buffer);
-                try e.number(u32, std.math.cast(u32, bytes.len) orelse return vm.throwRange("The value is too large to store", .{}));
-                try e.out.appendSlice(e.a, bytes);
+                try e.number(u32, std.math.cast(u32, data.len) orelse return vm.throwRange("The value is too large to store", .{}));
+                try e.raw(data);
             },
             .typed_array, .data_view => {
                 const v = o.cell(typed_array.View);
@@ -210,6 +253,14 @@ pub fn encode(vm: *Vm, a: Allocator, v: Value) Error![]const u8 {
     return e.out.items;
 }
 
+pub fn encodeMessage(vm: *Vm, a: Allocator, v: Value, transfer: Transfer) Error![]const u8 {
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    var e: Encoder = .{ .vm = vm, .a = arena.allocator(), .transfer = transfer };
+    try e.value(v);
+    return a.dupe(u8, e.out.items);
+}
+
 const Failure = Error || error{Malformed};
 
 const Decoder = struct {
@@ -217,6 +268,7 @@ const Decoder = struct {
     bytes: []const u8,
     at: usize = 0,
     objects: std.ArrayList(Value) = .empty,
+    transfer: Transfer = .{ .buffers = &.{}, .ports = &.{} },
 
     fn take(d: *Decoder, n: usize) error{Malformed}![]const u8 {
         if (n > d.bytes.len - d.at) return error.Malformed;
@@ -290,6 +342,11 @@ const Decoder = struct {
                 const source = try d.string();
                 const flags = try d.string();
                 return d.fill(i, .object(try regexp.create(vm, source, flags)));
+            },
+            .moved, .port => {
+                const list = if (tag == .moved) d.transfer.buffers else d.transfer.ports;
+                const i = try d.number(u32);
+                return d.keep(if (i < list.len) list[i] else return error.Malformed);
             },
             .array => return d.array(),
             .object => {
@@ -414,7 +471,11 @@ fn kindOf(vm: *Vm, name: *String) Allocator.Error!Vm.ErrorKind {
 }
 
 pub fn decode(vm: *Vm, bytes: []const u8) Error!?Value {
-    var d: Decoder = .{ .vm = vm, .bytes = bytes };
+    return decodeMessage(vm, bytes, .{ .buffers = &.{}, .ports = &.{} });
+}
+
+pub fn decodeMessage(vm: *Vm, bytes: []const u8, transfer: Transfer) Error!?Value {
+    var d: Decoder = .{ .vm = vm, .bytes = bytes, .transfer = transfer };
     defer d.objects.deinit(vm.gpa);
     try vm.guard(&d.objects);
     defer vm.unguard();

@@ -94,7 +94,8 @@ fn start(vm: *Vm) bool {
         return false;
     };
     vm.jit.memory = m;
-    vm.jit.stack_limit = vm.stack.len - 64;
+    @atomicStore(usize, &vm.jit.stack_limit, vm.stack.len - 64, .seq_cst);
+    if (@atomicLoad(bool, &vm.interrupt, .seq_cst)) @atomicStore(usize, &vm.jit.stack_limit, 0, .seq_cst);
     vm.jit.shared = stubs.generate(vm, m) catch return false;
     return true;
 }

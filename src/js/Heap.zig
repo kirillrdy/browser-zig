@@ -1,11 +1,15 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Budget = @import("Budget.zig");
 const Value = @import("value.zig").Value;
 const cell_types = @import("cells.zig").types;
 
 const Heap = @This();
 
 gpa: Allocator,
+marking: Allocator,
+budget: ?*Budget = null,
+least_threshold: usize = usual_threshold,
 blocks: std.AutoArrayHashMapUnmanaged(usize, void) = .empty,
 spare: std.ArrayList(*Block) = .empty,
 open: [class_count]?*Block = @splat(null),
@@ -13,7 +17,7 @@ free_lists: [class_count]?*FreeCell = @splat(null),
 low: usize = std.math.maxInt(usize),
 high: usize = 0,
 allocated: usize = 0,
-threshold: usize = least_threshold,
+threshold: usize = usual_threshold,
 gray: std.ArrayList(*anyopaque) = .empty,
 ephemerons: std.ArrayList(*anyopaque) = .empty,
 live_external: usize = 0,
@@ -33,8 +37,7 @@ const Header = packed struct(u64) {
 const FreeCell = struct { next: ?*FreeCell };
 
 const block_size = 256 << 10;
-const least_threshold = 128 << 20;
-const max_spare = least_threshold / block_size;
+pub const usual_threshold = 128 << 20;
 const cell_unit = 16;
 const class_count = 1024 / cell_unit + 1;
 pub const max_cell = 1024 - @sizeOf(Header);
@@ -78,8 +81,8 @@ pub fn deinit(h: *Heap) void {
     for (h.spare.items) |block| h.gpa.free(block.memory());
     h.spare.deinit(h.gpa);
     h.blocks.deinit(h.gpa);
-    h.gray.deinit(h.gpa);
-    h.ephemerons.deinit(h.gpa);
+    h.gray.deinit(h.marking);
+    h.ephemerons.deinit(h.marking);
 }
 
 pub fn create(h: *Heap, T: type) Allocator.Error!*T {
@@ -165,7 +168,7 @@ pub fn markCell(h: *Heap, ptr: *const anyopaque) void {
     const header = headerOf(ptr);
     if (header.marked) return;
     header.marked = true;
-    h.gray.append(h.gpa, @constCast(ptr)) catch @panic("out of memory during garbage collection");
+    h.gray.append(h.marking, @constCast(ptr)) catch @panic("out of memory during garbage collection");
 }
 
 pub fn markOptional(h: *Heap, ptr: anytype) void {
@@ -242,7 +245,7 @@ pub fn sweep(h: *Heap) void {
             h.free_lists[class] = before;
             h.blocks.swapRemoveAt(i);
             if (h.open[class] == block) h.open[class] = null;
-            if (h.spare.items.len < max_spare) {
+            if (h.spare.items.len < h.least_threshold / block_size) {
                 if (h.spare.append(h.gpa, block)) continue else |_| {}
             }
             h.gpa.free(block.memory());
@@ -254,7 +257,7 @@ pub fn sweep(h: *Heap) void {
     const kept_external = h.live_external;
     h.live_external = 0;
     h.allocated = live + kept_external;
-    h.threshold = if (h.stress) 0 else @max(least_threshold, h.allocated * 2);
+    h.threshold = if (h.stress) 0 else @max(h.least_threshold, h.allocated * 2);
 }
 
 pub fn countExternal(h: *Heap, bytes: usize) void {

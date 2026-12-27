@@ -417,7 +417,11 @@ pub const Object = struct {
     }
 
     pub fn canBeDense(o: *const Object, index: u32) bool {
-        return index <= o.element_count or index < 64 or index < o.element_count *| 4 +| 1024;
+        if (index <= o.element_count +| 1024) return true;
+        if (index >= o.element_count *| 4 +| 1024) return false;
+        var used: usize = 0;
+        for (o.elements[0..o.element_count]) |v| used += @intFromBool(v != .empty);
+        return used * 8 >= index;
     }
 
     pub fn setElement(o: *Object, h: *Heap, index: u32, value: Value) Allocator.Error!void {

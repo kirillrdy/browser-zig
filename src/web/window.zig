@@ -13,6 +13,9 @@ const nodes = @import("nodes.zig");
 const range = @import("range.zig");
 const url_parser = @import("url.zig");
 const site_data = @import("site_data.zig");
+const links = @import("window_links.zig");
+const Message = @import("threads/Message.zig");
+const tabs = @import("tabs.zig");
 const webgl = @import("webgl.zig");
 const workers = @import("workers.zig");
 const parser = @import("../css/parser.zig");
@@ -136,14 +139,15 @@ fn number(vm: *Vm, c: *const Call) Error!Value {
         .scrollX, .pageXOffset => .number(page.scroll[0]),
         .scrollY, .pageYOffset => .number(page.scroll[1]),
         .screenX, .screenY, .screenLeft, .screenTop => .int(0),
-        .devicePixelRatio => .number(page.engine.pixel_ratio),
+        .devicePixelRatio => .number(tabs.pixelRatio(page)),
         .length => .int(@intCast(page.children.items.len)),
     };
 }
 
-const Relation = enum(u32) { window, self, frames, parent, top, opener, frameElement, document };
+const Relation = enum(u32) { window, self, frames, parent, top, frameElement, document };
 
 fn relation(vm: *Vm, c: *const Call) Error!Value {
+    const viewer = b.pageOf(vm);
     var page = thisPage(vm, c);
     switch (@as(Relation, @fromBackingInt(c.native().magic))) {
         .window, .self, .frames => {},
@@ -151,11 +155,10 @@ fn relation(vm: *Vm, c: *const Call) Error!Value {
         .top => while (page.parent) |p| {
             page = p;
         },
-        .opener => return .null,
-        .frameElement => return b.wrapOptional(page.frame_element),
+        .frameElement => return if (page.parent != null and try links.mayTouch(viewer, page.parent.?)) b.wrapOptional(page.frame_element) else .null,
         .document => return b.wrap(page.document.root),
     }
-    return .object(page.window.?);
+    return links.windowOf(viewer, page);
 }
 
 fn setNumber(vm: *Vm, c: *const Call) Error!Value {
@@ -326,7 +329,7 @@ fn registerBlob(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn revokeBlob(vm: *Vm, c: *const Call) Error!Value {
-    b.engineOf(vm).revokeBlob(try b.string(vm, c.arg(0)));
+    b.engineOf(vm).threads.shared.revokeBlob(try b.string(vm, c.arg(0)));
     return .undefined;
 }
 
@@ -482,15 +485,48 @@ fn setNeedsFrame(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn postTarget(vm: *Vm, c: *const Call) Error!Value {
-    const page = thisPage(vm, c);
+    return post(vm, thisPage(vm, c), c);
+}
+
+pub fn post(vm: *Vm, page: *Page, c: *const Call) Error!Value {
     const sender: *Page = if (vm.depth > 0) @ptrCast(@alignCast(vm.frames[vm.depth - 1].closure.realm.host.?)) else b.pageOf(vm);
-    const receive = try vm.getNamed(page.prelude, "receive");
-    const clone = try vm.getNamed(page.prelude, "clone");
-    const data = try vm.call(clone, .undefined, &.{c.arg(0)});
-    const origin = if (try url_parser.parse(b.scratch(vm), sender.url, null)) |u| try u.origin(b.scratch(vm)) else "null";
-    const packet = try vm.newArray(&.{ data, try b.text(vm, origin), .object(sender.window.?), if (c.args.len > 2) c.arg(2) else if (c.arg(1).isObject()) try b.member(vm, c.arg(1), "transfer") else .undefined });
-    try page.engine.queueCallback(page, receive, .object(packet));
+    const wanted = if (c.arg(1).isObject()) try b.member(vm, c.arg(1), "targetOrigin") else c.arg(1);
+    const is_wanted = try mayReceive(vm, sender, page, if (wanted == .undefined) "/" else try b.string(vm, wanted));
+    const transfer = if (c.args.len > 2) c.arg(2) else if (c.arg(1).isObject()) try b.member(vm, c.arg(1), "transfer") else .undefined;
+    if (!try links.mayTouch(sender, page)) return postAcross(vm, sender, page, c.arg(0), transfer, is_wanted);
+    const data = try vm.call(try vm.getNamed(page.prelude, "clone"), .undefined, &.{c.arg(0)});
+    if (is_wanted) try deliver(vm, sender, page, data, transfer);
     return .undefined;
+}
+
+fn postAcross(vm: *Vm, sender: *Page, page: *Page, data: Value, transfer: Value, is_wanted: bool) Error!Value {
+    const saved = vm.realm;
+    defer vm.realm = saved;
+    vm.realm = sender.realm;
+    const lists = try vm.call(try vm.getNamed(sender.prelude, "transfers"), .undefined, &.{transfer});
+    var message = try Message.pack(vm, data, try vm.get(lists, .int(0)), try vm.get(lists, .int(1)));
+    defer message.deinit(page.engine.threads.shared.gpa);
+    if (!is_wanted or page.detached) return .undefined;
+    vm.realm = page.realm;
+    const arrived = message.unpack(vm) catch |err| return if (err == error.JsException) .undefined else err;
+    const parts = arrived orelse return .undefined;
+    try deliver(vm, sender, page, try vm.get(parts, .int(0)), try vm.get(parts, .int(1)));
+    return .undefined;
+}
+
+fn deliver(vm: *Vm, sender: *Page, page: *Page, data: Value, ports: Value) Error!void {
+    const origin = if (try url_parser.parse(b.scratch(vm), sender.ownUrl(), null)) |u| try u.origin(b.scratch(vm)) else "null";
+    const packet = try vm.newArray(&.{ data, try b.text(vm, origin), try links.windowOf(page, sender), ports });
+    try page.engine.queueCallback(page, try vm.getNamed(page.prelude, "receive"), .object(packet));
+}
+
+fn mayReceive(vm: *Vm, sender: *Page, page: *Page, wanted: []const u8) Error!bool {
+    if (std.mem.eql(u8, wanted, "*")) return true;
+    if (std.mem.eql(u8, wanted, "/")) return links.mayTouch(sender, page);
+    const a = b.scratch(vm);
+    const u = try url_parser.parse(a, wanted, null) orelse return b.throwDom(vm, "SyntaxError", "Failed to execute 'postMessage' on 'Window': Invalid target origin '{s}' in a call to 'postMessage'.", .{wanted});
+    const origin = try u.origin(a);
+    return !std.mem.eql(u8, origin, "null") and std.mem.eql(u8, origin, try site_data.originOf(a, page.ownUrl()));
 }
 
 fn isLive(_: *Vm, c: *const Call) Error!Value {
@@ -499,15 +535,23 @@ fn isLive(_: *Vm, c: *const Call) Error!Value {
 }
 
 fn getStorage(vm: *Vm, c: *const Call) Error!Value {
+    const map = try storageOf(vm, c);
+    if (map.asObject().shape.prototype == null) try map.asObject().setPrototypeRaw(&vm.heap, vm.realm.get(.map_prototype));
+    return map;
+}
+
+fn storageOf(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOf(vm);
     const origin = try site_data.originOf(b.scratch(vm), page.ownUrl());
+    const owner = if (std.mem.eql(u8, origin, "null")) try std.fmt.allocPrint(b.scratch(vm), "null#{d}", .{links.creatorOf(page).id}) else origin;
+    if (c.native().magic == 1) if (try tabs.sessionOf(page, owner)) |map| return map;
     const key = try std.fmt.allocPrint(b.scratch(vm), "{s}{s}", .{ switch (c.native().magic) {
         0 => "local:",
         1 => "session:",
         2 => "databases:",
         3 => "registrations:",
         else => "caches:",
-    }, origin });
+    }, owner });
     const is_new = !page.engine.storages.contains(key);
     const map = try page.engine.storage(vm, key);
     if (is_new and c.native().magic == 0) try site_data.fillLocal(vm, origin, map.asObject());
@@ -562,9 +606,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
         .{ "print", .{}, helpers.returnUndefined },
         .{ "focus", .{}, helpers.returnUndefined },
         .{ "blur", .{}, helpers.returnUndefined },
-        .{ "close", .{}, helpers.returnUndefined },
         .{ "stop", .{}, helpers.returnUndefined },
-        .{ "open", .{ .magic = 2 }, dialog },
         .{ "postMessage", .{ .length = 1 }, postTarget },
     });
     for (std.enums.values(Number)) |n| {
@@ -648,6 +690,7 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "media", .{}, @import("media.zig").create },
     });
     try installAll(vm, o, &workers.functions);
+    try installAll(vm, o, &@import("threads/threads.zig").functions);
     try installAll(vm, o, &@import("sockets.zig").functions);
     try installAll(vm, o, &site_data.functions);
     try installAll(vm, o, &@import("fonts.zig").functions);

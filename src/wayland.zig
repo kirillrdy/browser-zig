@@ -102,7 +102,10 @@ pub const Window = struct {
         }) catch return error.NoWaylandDisplay;
         const address = Io.net.UnixAddress.init(path) catch return error.NoWaylandDisplay;
         const stream = address.connect(io) catch return error.NoWaylandDisplay;
+        return openOn(gpa, io, stream, width, height);
+    }
 
+    pub fn openOn(gpa: Allocator, io: Io, stream: Io.net.Stream, width: u32, height: u32) !*Window {
         const w = try gpa.create(Window);
         w.* = .{ .gpa = gpa, .io = io, .stream = stream, .width = width, .height = height };
         errdefer w.close();

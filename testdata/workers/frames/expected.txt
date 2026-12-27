@@ -1,0 +1,41 @@
+ready true,true
+outside ,SecurityError,SecurityError,SecurityError,1,true,true,false
+near near,true,true,true,near variable
+document SecurityError
+title SecurityError
+topDocument SecurityError
+element null
+variable SecurityError
+write SecurityError
+remove SecurityError
+storage SecurityError
+evaluate SecurityError
+builder SecurityError
+escape undefined
+closer undefined
+href SecurityError
+text SecurityError
+proto null
+chain SecurityError
+define SecurityError
+sibling SecurityError
+siblingWindow SecurityError
+timer SecurityError
+listener SecurityError
+call TypeError?
+style own
+same true
+count 1
+closed false
+then undefined
+error undefined
+forged TypeError
+answer true true 1+2 5 undefined undefined undefined undefined apart
+moved 0
+through the port
+secret outer secret
+blank true,true
+data null,SecurityError,
+moved here near,near variable
+moved away ,SecurityError
+done

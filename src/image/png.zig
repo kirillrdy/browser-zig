@@ -380,7 +380,7 @@ fn convert(h: Header, row: []const u8, i: usize, palette: *const [256][4]u8, tra
     });
 }
 
-fn premultiply(c: [4]u8) u32 {
+pub fn premultiply(c: [4]u8) u32 {
     const a: u32 = c[3];
     var out = a << 24;
     for ([_]u5{ 16, 8, 0 }, c[0..3]) |shift, v| out |= (v * a + 127) / 255 << shift;

@@ -5,6 +5,7 @@ const Cascade = @import("../css/cascade.zig");
 const js = @import("../js/js.zig");
 const b = @import("bind.zig");
 const events = @import("events.zig");
+const tabs = @import("tabs.zig");
 const tree = @import("tree.zig");
 const url_parser = @import("url.zig");
 const validation = @import("validation.zig");
@@ -140,15 +141,15 @@ pub fn submit(form: *Node, submitter: ?*Node) Error!void {
     const data = try submission.encode(vm, entries, if (is_multipart) .multipart else .url, boundary);
     const action = attributeOf(form, submitter, "action", "formaction") orelse "";
     const url = (try url_parser.parse(a, if (action.len == 0) page.url else action, page.base_url)) orelse return;
-    const target = page.targetOf(form);
-    if (is_post) return target.navigateFrom(page, try url.format(a), .{
+    const target = attributeOf(form, submitter, "target", "formtarget");
+    if (is_post) return tabs.follow(page, form, target, try url.format(a), .{
         .body = data,
         .content_type = if (is_multipart) try std.fmt.allocPrint(a, "multipart/form-data; boundary={s}", .{boundary}) else "application/x-www-form-urlencoded",
-    }, false);
+    });
     var with_query = url;
     with_query.fragment = "";
     with_query.query = try std.fmt.allocPrint(a, "?{s}", .{data});
-    try target.navigateFrom(page, try with_query.format(a), null, false);
+    try tabs.follow(page, form, target, try with_query.format(a), null);
 }
 
 fn attributeOf(form: *const Node, submitter: ?*const Node, name: []const u8, own_name: []const u8) ?[]const u8 {

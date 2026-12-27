@@ -1,0 +1,23 @@
+<!doctype html><title>outer</title><script>
+var secret = "outer secret"; const log = [], heard = [];
+let wake; const next = () => new Promise((r) => { if (heard.length) r(heard.shift()); else wake = r; });
+onmessage = (e) => { if (wake) { const w = wake; wake = null; w(e); } else heard.push(e); };
+const attempt = (f) => { try { const v = f(); return v === null ? "null" : typeof v === "object" ? "object" : String(v); } catch (e) { return e.name; } };
+const add = (src) => new Promise((r) => { const f = document.createElement("iframe"); f.onload = () => r(f); f.src = src; document.documentElement.append(f); });
+const other = "http://localhost:" + location.port;
+(async () => {
+  const f = await add(other + "/frames/inner.html"), near = await add("near.html"), w = f.contentWindow;
+  log.push("ready " + [(await next()).source === w, w === f.contentWindow]);
+  log.push("outside " + [f.contentDocument, attempt(() => w.document), attempt(() => w.secret), attempt(() => w.location.href), w.length, w.parent === window, w.top === window, w.closed]);
+  log.push("near " + [near.contentDocument.title, near.contentWindow.document === near.contentDocument, near.contentWindow.parent === window, near.contentWindow.frameElement === near, near.contentWindow.mine]);
+  const c = new MessageChannel(), buffer = new ArrayBuffer(8), through = new Promise((r) => (c.port1.onmessage = (e) => r(e.data)));
+  w.postMessage("not for you", "http://example.com"); w.postMessage({ list: [1, 2], map: new Map([["k", 5]]), buffer }, "*", [c.port2, buffer]);
+  let e = await next(); if (e.data === "forged") { log.push("forged arrived"); e = await next(); }
+  log.push(...e.data.out, "answer " + e.data.answer, "moved " + buffer.byteLength, await through, "secret " + secret);
+  const blank = await add("about:blank"); log.push("blank " + [blank.contentDocument !== null, blank.contentWindow.parent === window]);
+  const data = await add("data:text/html,<script>parent.postMessage([origin, (() => { try { return parent.document.title } catch (e) { return e.name } })()].join(), '*')<" + "/script>"); log.push("data " + [(await next()).data, data.contentDocument]);
+  const moved = new Promise((r) => (f.onload = r)); w.location = location.origin + "/frames/near.html"; await moved; log.push("moved here " + [f.contentDocument?.title, f.contentWindow.mine]);
+  const away = new Promise((r) => (near.onload = r)); near.contentWindow.location.href = "/app/go"; await away; log.push("moved away " + [near.contentDocument, attempt(() => near.contentWindow.mine)]);
+  log.push("done");
+})().catch((e) => log.push("failed " + e, "done"));
+</script>

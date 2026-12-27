@@ -9,7 +9,9 @@ const Engine = @import("Engine.zig");
 const loading = @import("loading.zig");
 const site_data = @import("site_data.zig");
 const serialize = @import("serialize.zig");
+const tabs = @import("tabs.zig");
 const url_parser = @import("url.zig");
+const Thread = @import("threads/Thread.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Call = b.Call;
@@ -43,15 +45,24 @@ pub fn match(e: *const Engine, url: []const u8) ?*Page {
 }
 
 pub fn handlerFor(e: *Engine, options: net.Request, page: *const Page) Allocator.Error!?*Page {
-    if ((page.is_worker and page.owner == null) or !isRemote(options.url)) return null;
+    if (page.is_worker or !isRemote(options.url)) return null;
     if (page.bypasses_cache and page.loader.phase != .complete) return null;
     if (isNavigation(options)) try restore(e, options.url);
     const worker = (if (isNavigation(options)) match(e, options.url) else page.controller) orelse return null;
-    if (worker.is_ending) return null;
-    if (worker.is_starting) return worker;
-    const kind: Value = .string(try e.vm.intern("fetch"));
-    for (worker.listeners.items.items) |l| if (l.type == kind) return worker;
+    return if (try isAnswering(e, worker)) worker else null;
+}
+
+pub fn listenerAt(e: *Engine, id: u32) Allocator.Error!?*Page {
+    for (e.active.items) |w| if (w.page.id == id) return if (!w.page.detached and try isAnswering(e, w.page)) w.page else null;
     return null;
+}
+
+fn isAnswering(e: *Engine, worker: *const Page) Allocator.Error!bool {
+    if (worker.is_ending) return false;
+    if (worker.is_starting) return true;
+    const kind: Value = .string(try e.vm.intern("fetch"));
+    for (worker.listeners.items.items) |l| if (l.type == kind) return true;
+    return false;
 }
 
 fn restore(e: *Engine, url: []const u8) Allocator.Error!void {
@@ -69,13 +80,14 @@ fn restore(e: *Engine, url: []const u8) Allocator.Error!void {
 }
 
 fn revive(e: *Engine, scope: []const u8, url: []const u8) Error!void {
-    const page = try Page.createWorker(e, url, null);
+    const page = try Page.createWorker(e, url);
     page.is_starting = true;
     const kept = try e.gpa.dupe(u8, scope);
     e.active.append(e.gpa, .{ .scope = kept, .page = page }) catch |err| {
         e.gpa.free(kept);
         return err;
     };
+    try e.threads.shared.publishScopes(e.active.items);
     _ = try e.callback(try e.vm.getNamed(page.prelude, "revive"), .undefined, &.{try b.text(e.vm, scope)});
 }
 
@@ -146,6 +158,7 @@ pub fn forget(e: *Engine, page: *Page) Allocator.Error!void {
     while (i < e.active.items.len) {
         if (e.active.items[i].page == page) e.gpa.free(e.active.orderedRemove(i).scope) else i += 1;
     }
+    if (page.is_worker and page.context == null) try e.threads.shared.publishScopes(e.active.items);
     if (!page.is_worker) return;
     for (e.pages.items) |p| if (p.controller == page) {
         p.controller = null;
@@ -249,22 +262,6 @@ pub fn left(page: *Page) Error!void {
     try send(page.engine, w, "released", .empty);
 }
 
-pub fn end(owner: *Page) Allocator.Error!void {
-    const e = owner.engine;
-    for (e.pages.items) |p| if (p.owner == owner) {
-        p.owner = null;
-        if (p.detached or p.is_ending) continue;
-        p.is_ending = true;
-        try e.ending.append(e.gpa, p);
-    };
-}
-
-pub fn failed(page: *Page, message: []const u8) Error!void {
-    const owner = page.owner orelse return;
-    const vm = page.engine.vm;
-    try send(page.engine, owner, "workerFailed", .object(try vm.newArray(&.{ .int(@intCast(page.id)), try b.text(vm, message), try b.text(vm, page.url) })));
-}
-
 fn pageAt(vm: *Vm, c: *const Call, i: usize) Error!?*Page {
     const id = try vm.toUint32(c.arg(i));
     for (b.engineOf(vm).pages.items) |p| if (p.id == id and !p.detached) return p;
@@ -273,10 +270,6 @@ fn pageAt(vm: *Vm, c: *const Call, i: usize) Error!?*Page {
 
 fn pageId(vm: *Vm, _: *const Call) Error!Value {
     return .int(@intCast(b.pageOf(vm).id));
-}
-
-fn ownerId(vm: *Vm, _: *const Call) Error!Value {
-    return .int(if (b.pageOf(vm).owner) |o| @intCast(o.id) else 0);
 }
 
 fn controller(vm: *Vm, _: *const Call) Error!Value {
@@ -297,9 +290,7 @@ fn setController(vm: *Vm, c: *const Call) Error!Value {
 fn spawn(vm: *Vm, c: *const Call) Error!Value {
     const e = b.engineOf(vm);
     const url = try b.string(vm, c.arg(0));
-    const owner = if (c.arg(2) == .true) b.pageOf(vm) else null;
-    if (owner) |o| if (o.detached or !net.mayAccess(o.ownUrl(), url)) return .int(0);
-    const page = try Page.createWorker(e, url, owner);
+    const page = try Page.createWorker(e, url);
     try send(e, page, "boot", c.arg(1));
     return .int(@intCast(page.id));
 }
@@ -331,6 +322,7 @@ fn activate(vm: *Vm, c: *const Call) Error!Value {
         errdefer e.gpa.free(kept);
         try e.active.append(e.gpa, .{ .scope = kept, .page = page });
     }
+    try e.threads.shared.publishScopes(e.active.items);
     return .undefined;
 }
 
@@ -346,6 +338,7 @@ fn clients(vm: *Vm, _: *const Call) Error!Value {
             try b.text(vm, p.url),
             .boolean(p.parent != null),
             .int(if (p.controller) |w| @intCast(w.id) else 0),
+            .boolean(tabs.isHidden(p)),
         })));
     }
     return .object(list);
@@ -426,13 +419,14 @@ fn fetchNow(vm: *Vm, c: *const Call) Error!Value {
     var arena: std.heap.ArenaAllocator = .init(e.gpa);
     defer arena.deinit();
     const url = try b.string(vm, c.arg(0));
-    if (e.blobs.get(url)) |blob| return bytesAndType(vm, blob.bytes, blob.content_type);
+    if (try e.threads.shared.readBlob(arena.allocator(), url)) |blob| return bytesAndType(vm, blob.body, blob.content_type);
     if (std.ascii.startsWithIgnoreCase(url, "blob:") or !net.mayAccess(page.ownUrl(), url)) return .null;
     var request: net.Request = .{ .url = url, .initiator = page.ownUrl(), .is_third_party = try page.isThirdParty(), .destination = .script };
     request.partition = try Engine.partitionOf(arena.allocator(), page, request);
     if (c.args.len > 1) request.cache = std.meta.stringToEnum(net.Cache.Mode, try underscored(vm, c.arg(1))) orelse .default;
-    const response = net.send(arena.allocator(), e.client, &e.cookies, request) catch |err| switch (err) {
+    const response = Thread.sendNow(e, arena.allocator(), request) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Terminated => return error.Terminated,
         else => return .null,
     };
     if (isRemote(url) and (response.status < 200 or response.status > 299)) return .null;
@@ -454,7 +448,6 @@ fn bytesAndType(vm: *Vm, bytes: []const u8, content_type: []const u8) Error!Valu
 pub const functions = [_]@import("window.zig").NativeEntry{
     .{ "pageId", .{}, pageId },
     .{ "controller", .{}, controller },
-    .{ "ownerId", .{}, ownerId },
     .{ "setController", .{}, setController },
     .{ "spawn", .{}, spawn },
     .{ "send", .{}, sendTo },

@@ -1024,6 +1024,9 @@ const run_flag: u32 = 1 << 30;
 pub const Scratch = struct {
     stack: std.ArrayList(Entry) = .empty,
     registers: std.ArrayList(u32) = .empty,
+    stopped: *const bool = &never,
+
+    const never = false;
 
     pub fn deinit(s: *Scratch, gpa: Allocator) void {
         s.stack.deinit(gpa);
@@ -1031,7 +1034,7 @@ pub const Scratch = struct {
     }
 };
 
-pub const ExecError = error{ OutOfMemory, TooComplex };
+pub const ExecError = error{ OutOfMemory, TooComplex, Terminated };
 
 pub fn exec(p: *const Pattern, gpa: Allocator, scratch: *Scratch, text: String.Slice, start: usize, sticky: bool) ExecError!?[]const u32 {
     scratch.stack.clearRetainingCapacity();
@@ -1050,11 +1053,12 @@ fn Matcher(comptime C: type) type {
         stack: *std.ArrayList(Entry),
         registers: []u32,
         full: bool,
+        stopped: *const bool,
 
         const M = @This();
 
         fn exec(p: *const Pattern, gpa: Allocator, scratch: *Scratch, text: []const C, start: usize, sticky: bool) ExecError!?[]const u32 {
-            var m: M = .{ .p = p, .text = text, .gpa = gpa, .stack = &scratch.stack, .registers = scratch.registers.items, .full = p.flags.full() and C == u16 };
+            var m: M = .{ .p = p, .text = text, .gpa = gpa, .stack = &scratch.stack, .registers = scratch.registers.items, .full = p.flags.full() and C == u16, .stopped = scratch.stopped };
             var i = start;
             while (true) {
                 if (!sticky) i = m.candidate(i) orelse return null;
@@ -1319,6 +1323,7 @@ fn Matcher(comptime C: type) type {
                     .set_not, .fail => false,
                 };
                 if (ok) continue;
+                if (@atomicLoad(bool, m.stopped, .monotonic)) return error.Terminated;
                 while (true) {
                     if (m.stack.items.len == base) return null;
                     const e = &m.stack.items[m.stack.items.len - 1];

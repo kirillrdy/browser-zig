@@ -112,6 +112,7 @@ pub fn suspendFrame(vm: *Vm, frame: *Frame, suspension: Generator.Suspension, de
 
 fn continueFrame(vm: *Vm, g: *Generator, mode: Frame.ResumeMode, value: Value) Error!Value {
     try vm.checkNative();
+    try vm.poll();
     if (vm.heap.shouldCollect()) {
         const kept = vm.persistent.items.len;
         try vm.persistent.append(vm.gpa, value);

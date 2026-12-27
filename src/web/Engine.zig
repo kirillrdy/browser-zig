@@ -26,6 +26,10 @@ const url_parser = @import("url.zig");
 const sockets = @import("sockets.zig");
 const workers = @import("workers.zig");
 const site_data = @import("site_data.zig");
+const contexts = @import("tabs.zig");
+const threading = @import("threads/threads.zig");
+const Ask = @import("threads/Ask.zig");
+const Thread = @import("threads/Thread.zig");
 
 const Engine = @This();
 
@@ -55,8 +59,6 @@ loads: std.ArrayList(*Resource) = .empty,
 resources: std.StringHashMapUnmanaged(*Resource) = .empty,
 stage: Animation.Stage,
 requests: std.ArrayList(*ScriptRequest) = .empty,
-blobs: std.StringHashMapUnmanaged(Blob) = .empty,
-next_blob: u32 = 1,
 storages: std.StringHashMapUnmanaged(Value) = .empty,
 rejections: std.ArrayList(Value) = .empty,
 user_agent: css_parser.Stylesheet,
@@ -87,6 +89,8 @@ next_intercept: u32 = 0,
 vault: Value = .undefined,
 channels: sockets.List = .{},
 data: site_data.State,
+tabs: contexts.State = .{},
+threads: threading.State = undefined,
 
 pub const Navigation = union(enum) { push: Destination, replace: Destination, reload, traverse: i32 };
 
@@ -104,8 +108,6 @@ pub const Destination = struct {
         return .{ .url = clean, .method = "POST", .body = post.body, .headers = headers, .initiator = d.initiator, .by_user = d.by_user, .cache = d.cache };
     }
 };
-
-const Blob = struct { bytes: []const u8, content_type: []const u8 };
 
 const Timer = struct {
     id: i32,
@@ -156,6 +158,7 @@ pub const Resource = struct {
     client: ?u32 = null,
     from_worker: bool = false,
     is_opaque: bool = false,
+    ask: ?*Ask = null,
 
     pub fn ok(r: *const Resource) bool {
         const response = r.response orelse return false;
@@ -183,7 +186,7 @@ pub const Resource = struct {
     }
 
     fn load(r: *Resource) void {
-        r.response = net.send(r.arena.allocator(), r.engine.client, &r.engine.cookies, r.request) catch |err| blk: {
+        r.response = net.send(r.arena.allocator(), r.engine.client, r.engine.jar(), r.request) catch |err| blk: {
             r.failure = err;
             break :blk null;
         };
@@ -214,6 +217,7 @@ pub const Resource = struct {
 
     fn destroy(r: *Resource) void {
         const gpa = r.engine.gpa;
+        if (r.ask) |x| x.decline();
         if (r.image) |i| if (i.animation) |x| r.engine.stage.forget(x);
         r.waiters.deinit(gpa);
         r.arena.deinit();
@@ -244,8 +248,35 @@ const ua_css = @embedFile("../css/ua.css");
 const quirks_css = "table { text-align: left; font-weight: normal; font-style: normal; white-space: normal; line-height: normal }";
 
 pub fn create(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?std.posix.fd_t) !*Engine {
+    const e = try createWith(gpa, io, client, lib, wake, .{});
+    const a = e.permanent.allocator();
+    e.user_agent = try css_parser.parseStylesheet(a, ua_css);
+    e.quirky_user_agent = try css_parser.parseStylesheet(a, ua_css ++ quirks_css);
+    e.vm.timezone = localTimezone(e);
+    e.vm.timezone_name = localTimezoneName(e);
+    try threading.start(e);
+    return e;
+}
+
+pub fn createForWorker(t: *Thread) !*Engine {
+    const root = t.shared.root;
+    const e = try createWith(t.budget.allocator(), root.io, root.client, root.lib, t.mailbox.wake, t.options());
+    e.user_agent = root.user_agent;
+    e.quirky_user_agent = root.quirky_user_agent;
+    e.vm.timezone = root.vm.timezone;
+    e.vm.timezone_name = root.vm.timezone_name;
+    e.quiet = t.context.quiet;
+    e.pixel_ratio = root.pixel_ratio;
+    root.io.random(std.mem.asBytes(&e.vm.random.s));
+    threading.join(e, t);
+    return e;
+}
+
+fn createWith(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?std.posix.fd_t, options: Vm.Options) !*Engine {
     const e = try gpa.create(Engine);
-    const vm = try Vm.create(gpa);
+    errdefer gpa.destroy(e);
+    const vm = try Vm.createWith(gpa, options);
+    errdefer vm.destroy();
     e.* = .{
         .gpa = gpa,
         .io = io,
@@ -263,9 +294,6 @@ pub fn create(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?s
         .cookies = .{ .gpa = gpa, .io = io },
         .data = .{ .store = .{ .gpa = gpa, .io = io, .wake = wake } },
     };
-    const a = e.permanent.allocator();
-    e.user_agent = try css_parser.parseStylesheet(a, ua_css);
-    e.quirky_user_agent = try css_parser.parseStylesheet(a, ua_css ++ quirks_css);
     vm.enterNative();
     for (&e.private) |*s| {
         const symbol = try vm.heap.create(js.Symbol);
@@ -283,9 +311,19 @@ pub fn create(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?s
         .import_meta = importMeta,
         .now_ms = wallClock,
     };
-    vm.timezone = localTimezone(e);
-    vm.timezone_name = localTimezoneName(e);
     return e;
+}
+
+pub fn jar(e: *Engine) *Cookies {
+    return &e.threads.shared.root.cookies;
+}
+
+pub fn nextPage(e: *Engine) u32 {
+    return @atomicRmw(u32, &e.threads.shared.root.next_page, .Add, 1, .monotonic);
+}
+
+pub fn hasBusyWorkers(e: *const Engine) bool {
+    return threading.hasBusy(e);
 }
 
 fn localTimezone(e: *Engine) ?std.tz.Tz {
@@ -311,6 +349,7 @@ fn localTimezoneName(e: *Engine) []const u8 {
 
 pub fn destroy(e: *Engine) void {
     const gpa = e.gpa;
+    threading.stopAll(e);
     sockets.deinit(e);
     for (e.loads.items) |r| {
         if (r.future) |*f| f.cancel(e.io);
@@ -331,22 +370,22 @@ pub fn destroy(e: *Engine) void {
         x.resource.release();
     }
     e.intercepted.deinit(gpa);
+    var asked = e.threads.asks.valueIterator();
+    while (asked.next()) |x| {
+        x.*.refs -= @intCast(x.*.waiters.items.len);
+        x.*.waiters.clearRetainingCapacity();
+        x.*.release();
+    }
     for (e.active.items) |w| gpa.free(w.scope);
     e.active.deinit(gpa);
     e.ending.deinit(gpa);
     for (e.tasks.items) |t| if (t.work == .notify) t.work.notify.resource.release();
+    contexts.deinit(e);
     e.clearCache();
     for (e.requests.items) |r| {
         gpa.free(r.origin);
         gpa.destroy(r);
     }
-    var blobs = e.blobs.iterator();
-    while (blobs.next()) |b| {
-        gpa.free(b.key_ptr.*);
-        gpa.free(b.value_ptr.bytes);
-        gpa.free(b.value_ptr.content_type);
-    }
-    e.blobs.deinit(gpa);
     e.selectors.deinit(e.permanent.allocator());
     e.property_names.deinit(e.gpa);
     e.pages.deinit(gpa);
@@ -363,6 +402,7 @@ pub fn destroy(e: *Engine) void {
     e.cookies.deinit();
     e.stage.deinit();
     e.data.deinit(gpa);
+    threading.deinit(e);
     gpa.destroy(e);
 }
 
@@ -391,6 +431,7 @@ fn traceAll(context: *anyopaque, h: *Heap) void {
     h.markAll(e.rejections.items);
     h.mark(e.vault);
     sockets.trace(e, h);
+    contexts.trace(e, h);
     e.data.trace(h);
     var stores = e.storages.valueIterator();
     while (stores.next()) |v| h.mark(v.*);
@@ -514,7 +555,7 @@ pub fn report(e: *Engine, exception: Value) Error!void {
             .{ "error", exception },
         } });
         if (!fine) return;
-        try workers.failed(page, message);
+        if (page.context != null) try threading.fail(page, message);
     };
     e.print("error", try std.fmt.allocPrint(e.scratch.allocator(), "Uncaught {s}", .{text}));
     e.last_error = e.now();
@@ -535,6 +576,7 @@ fn importMeta(_: *anyopaque, vm: *Vm, module: *js.Module) Error!Value {
 pub fn addTimer(e: *Engine, page: *Page, f: Value, args: Value, delay: f64, repeat: bool) Allocator.Error!i32 {
     const id = e.next_timer;
     e.next_timer += 1;
+    if (page.detached) return id;
     const wait = if (e.nesting >= 5) @max(4, delay) else delay;
     try e.timers.append(e.gpa, .{ .id = id, .page = page, .callback = f, .args = args, .at = e.now() + wait, .delay = delay, .repeat = repeat, .nesting = e.nesting + 1 });
     return id;
@@ -557,8 +599,20 @@ pub fn queue(e: *Engine, page: *Page, run: *const fn (*Page) Error!void) Allocat
 
 fn topOf(page: *const Page) *const Page {
     var p = page;
-    while (p.owner orelse p.parent) |x| p = x;
+    while (p.parent) |x| p = x;
     return p;
+}
+
+pub fn topSiteOf(a: Allocator, page: *const Page) Allocator.Error!?[]const u8 {
+    const top = topOf(page);
+    return if (top.context) |x| x.top_site else siteOf(a, top);
+}
+
+pub fn cacheModeFor(page: *const Page) net.Cache.Mode {
+    const top = topOf(page);
+    if (top.context) |x| return if (top.is_starting) x.cache else .default;
+    if (top.loader.phase == .complete) return .default;
+    return if (top.bypasses_cache) .reload else if (top.prefers_cache) .force_cache else .default;
 }
 
 fn siteOf(a: Allocator, page: *const Page) Allocator.Error!?[]const u8 {
@@ -568,7 +622,7 @@ fn siteOf(a: Allocator, page: *const Page) Allocator.Error!?[]const u8 {
 
 pub fn partitionOf(a: Allocator, page: *const Page, options: net.Request) Allocator.Error!?net.Partition {
     if (options.is_navigation and options.destination == .document) return .{};
-    const top = try siteOf(a, topOf(page)) orelse return null;
+    const top = try topSiteOf(a, page) orelse return null;
     if (options.mode == .navigate) return .{ .top = top, .is_frame = true };
     return .{ .top = top, .frame = try siteOf(a, page) orelse return null };
 }
@@ -587,15 +641,17 @@ fn keyFor(e: *Engine, page: *const Page, url: []const u8, is_own: bool) Allocato
     const a = e.scratch.allocator();
     if (is_own) return std.fmt.allocPrint(a, "{d} {s}", .{ page.id, url });
     const top = topOf(page);
-    if (try siteOf(a, top)) |site| return std.fmt.allocPrint(a, "{s} {s} {s}", .{ site, try siteOf(a, page) orelse "-", url });
+    if (try topSiteOf(a, page)) |site| return std.fmt.allocPrint(a, "{s} {s} {s}", .{ site, try siteOf(a, page) orelse "-", url });
     return std.fmt.allocPrint(a, "#{d} {s}", .{ top.id, url });
 }
 
 pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) Allocator.Error!*Resource {
     const top = topOf(waiter.page);
     const worker = try workers.handlerFor(e, options, waiter.page);
+    const controller = if (waiter.page.context) |x| x.controller else 0;
+    const is_asked = controller != 0 and workers.isRemote(options.url);
     const stored = waiter.page.sources.get(options.url);
-    const is_own = worker != null or (waiter.page.is_worker and waiter.page.owner == null);
+    const is_own = worker != null or is_asked or (waiter.page.is_worker and waiter.page.context == null);
     const key = if (use_cache) try e.keyFor(waiter.page, options.url, is_own) else "";
     if (use_cache) if (e.resources.get(key)) |r| {
         if (is_own or e.isUsable(r, top)) {
@@ -613,7 +669,7 @@ pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) 
     r.request.url = try a.dupe(u8, options.url);
     r.key = try a.dupe(u8, key);
     r.request.partition = try partitionOf(a, waiter.page, options);
-    if (options.cache == .default and top.loader.phase != .complete) r.request.cache = if (top.bypasses_cache) .reload else if (top.prefers_cache) .force_cache else .default;
+    if (options.cache == .default) r.request.cache = cacheModeFor(waiter.page);
     r.owner = if (is_own) waiter.page else null;
     r.client = waiter.page.id;
     r.request.method = try a.dupe(u8, options.method);
@@ -632,15 +688,16 @@ pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) 
     }
     const url = r.request.url;
     if (std.mem.startsWith(u8, url, "blob:")) {
-        if (e.blobs.get(url)) |b| {
-            r.response = .{ .url = url, .body = try a.dupe(u8, b.bytes), .content_type = try a.dupe(u8, b.content_type) };
-        } else r.failure = error.FileNotFound;
+        r.response = try e.threads.shared.readBlob(a, url);
+        if (r.response == null) r.failure = error.FileNotFound;
         r.finished = true;
     } else if (stored) |response| {
         r.response = response;
         r.finished = true;
     } else if (worker) |w| {
         try workers.intercept(e, w, r);
+    } else if (is_asked) {
+        try Ask.send(e, r, controller);
     } else if (workers.isRemote(url)) {
         try e.download(r);
     } else {
@@ -652,6 +709,10 @@ pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) 
 }
 
 pub fn download(e: *Engine, r: *Resource) Allocator.Error!void {
+    if (r.ask) |ask| {
+        r.ask = null;
+        return ask.declineWith(r);
+    }
     r.future = e.io.concurrent(Resource.loadInBackground, .{r}) catch null;
     if (r.future != null) return e.loads.append(e.gpa, r);
     r.load();
@@ -660,9 +721,18 @@ pub fn download(e: *Engine, r: *Resource) Allocator.Error!void {
 
 pub fn complete(e: *Engine, r: *Resource) Allocator.Error!void {
     r.finished = true;
+    if (r.ask) |ask| {
+        r.ask = null;
+        return ask.answer(r);
+    }
     if (r.response) |response| for (response.cleared) |c| {
         const origin = try site_data.originOf(e.scratch.allocator(), c.url);
-        if (c.storage) site_data.clear(e, origin) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (e.threads.own == null) site_data.clearFor(e, origin, c.storage) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+        } else {
+            const kept = try e.threads.shared.gpa.dupe(u8, origin);
+            e.threads.shared.root.threads.mailbox.post(.{ .cleared = .{ .origin = kept, .storage = c.storage } });
+        }
         e.expireResources(origin);
     };
     for (r.waiters.items) |w| try e.tasks.append(e.gpa, .{ .page = w.page, .work = .{ .notify = .{ .waiter = w, .resource = r } } });
@@ -692,7 +762,7 @@ fn finishLoads(e: *Engine) Allocator.Error!void {
     }
 }
 
-fn expireResources(e: *Engine, origin: []const u8) void {
+pub fn expireResources(e: *Engine, origin: []const u8) void {
     var it = e.resources.valueIterator();
     while (it.next()) |x| if (x.*.response) |*response| {
         if (std.mem.startsWith(u8, response.url, origin)) response.fresh_until = 0;
@@ -706,6 +776,17 @@ pub fn clearCache(e: *Engine) void {
         r.*.release();
     }
     e.resources.clearRetainingCapacity();
+}
+
+pub fn trimCache(e: *Engine) void {
+    var it = e.resources.iterator();
+    while (it.next()) |entry| {
+        const r = entry.value_ptr.*;
+        if (r.refs != 1 or !r.finished) continue;
+        e.resources.removeByPtr(entry.key_ptr);
+        r.cached = false;
+        r.release();
+    }
 }
 
 fn dropResources(e: *Engine, page: *Page) void {
@@ -741,6 +822,9 @@ pub fn forget(e: *Engine, page: *Page) void {
     }
     for (e.loads.items) |r| r.dropWaiters(page);
     for (e.intercepted.items) |x| x.resource.dropWaiters(page);
+    var asked = e.threads.asks.valueIterator();
+    while (asked.next()) |x| x.*.dropWaiters(page);
+    threading.forget(e, page);
     workers.forget(e, page) catch {};
     sockets.forget(e, page);
     e.data.forget(page);
@@ -762,7 +846,7 @@ pub fn request(e: *Engine, page: *Page, options: net.Request, f: Value) Error!vo
     s.* = .{ .engine = e, .page = page, .callback = f, .credentials = options.credentials, .mode = options.mode, .origin = try e.gpa.dupe(u8, own_origin) };
     try e.requests.append(e.gpa, s);
     var actual = options;
-    if (!net.mayAccess(page.url, options.url) or (cross and (options.mode == .same_origin or (options.mode == .no_cors and !net.isSimple(options)) or options.mode == .navigate)) or (options.mode == .navigate and !net.isSimple(options))) actual.url = "blob:refused";
+    if (!net.mayAccess(page.ownUrl(), options.url) or (cross and (options.mode == .same_origin or (options.mode == .no_cors and !net.isSimple(options)) or options.mode == .navigate)) or (options.mode == .navigate and !net.isSimple(options))) actual.url = "blob:refused";
     _ = try e.fetch(actual, .{ .page = page, .context = s, .notify = answerRequest }, false);
 }
 
@@ -821,17 +905,7 @@ fn answerRequest(context: *anyopaque, r: *Resource) Error!void {
 pub fn registerBlob(e: *Engine, bytes: []const u8, content_type: []const u8, page_url: []const u8) Error![]const u8 {
     const a = e.scratch.allocator();
     const origin = if (try url_parser.parse(a, page_url, null)) |u| try u.origin(a) else "null";
-    const url = try std.fmt.allocPrint(e.gpa, "blob:{s}/{x:0>8}-0000-4000-8000-000000000000", .{ origin, e.next_blob });
-    e.next_blob += 1;
-    try e.blobs.put(e.gpa, url, .{ .bytes = try e.gpa.dupe(u8, bytes), .content_type = try e.gpa.dupe(u8, content_type) });
-    return url;
-}
-
-pub fn revokeBlob(e: *Engine, url: []const u8) void {
-    const entry = e.blobs.fetchRemove(url) orelse return;
-    e.gpa.free(entry.key);
-    e.gpa.free(entry.value.bytes);
-    e.gpa.free(entry.value.content_type);
+    return e.threads.shared.addBlob(a, e, origin, bytes, content_type);
 }
 
 pub fn storage(e: *Engine, vm: *Vm, key: []const u8) Error!Value {
@@ -842,7 +916,7 @@ pub fn storage(e: *Engine, vm: *Vm, key: []const u8) Error!Value {
     return v;
 }
 
-fn reap(e: *Engine) void {
+pub fn reap(e: *Engine) void {
     while (e.ending.pop()) |page| page.detach();
     for (e.dead.items) |page| {
         e.forget(page);
@@ -860,6 +934,8 @@ pub fn turn(e: *Engine) Error!void {
     e.reap();
     try e.finishLoads();
     try sockets.update(e);
+    contexts.update(e);
+    try threading.update(e);
     const start = e.now();
     var budget = e.tasks.items.len;
     while (budget > 0 and e.tasks.items.len > 0 and e.now() - start < 8) : (budget -= 1) {
@@ -872,7 +948,7 @@ pub fn turn(e: *Engine) Error!void {
         page.has_new_frame = true;
     };
     try e.data.turn(e);
-    if (e.rejections.items.len > 0) if (e.top) |page| {
+    if (e.rejections.items.len > 0) if (e.top orelse if (e.pages.items.len > 0) e.pages.items[0] else null) |page| {
         e.enter(page);
         try e.checkpoint();
     };
@@ -905,10 +981,16 @@ fn runTask(e: *Engine, t: Task) Error!void {
     try e.checkpoint();
 }
 
-fn earliest(e: *const Engine) ?usize {
-    var best: ?usize = null;
-    for (e.timers.items, 0..) |t, i| {
-        if (best == null or t.at < e.timers.items[best.?].at) best = i;
+fn dueAt(t: *const Timer) f64 {
+    return if (contexts.isThrottled(t.page)) @ceil(t.at / 1000) * 1000 else t.at;
+}
+
+fn earliest(e: *const Engine) ?struct { usize, f64 } {
+    var best: ?struct { usize, f64 } = null;
+    for (e.timers.items, 0..) |*t, i| {
+        const at = dueAt(t);
+        if (best) |x| if (at > x[1] or (at == x[1] and t.at >= e.timers.items[x[0]].at)) continue;
+        best = .{ i, at };
     }
     return best;
 }
@@ -918,16 +1000,16 @@ fn runTimers(e: *Engine) Error!void {
     const last = e.next_timer;
     var count: usize = 0;
     while (count < 200) : (count += 1) {
-        const i = e.earliest() orelse return;
+        const i, const due = e.earliest() orelse return;
         const t = e.timers.items[i];
-        if (t.at > limit or t.id >= last) return;
+        if (due > limit or t.id >= last) return;
         e.enter(t.page);
         e.nesting = t.nesting;
         defer e.nesting = 0;
         if (t.repeat) {
             const wait = if (t.nesting >= 5) @max(4, t.delay) else @max(1, t.delay);
             const slot = &e.timers.items[i];
-            slot.at = @max(limit, t.at) + wait;
+            slot.at = (if (due > t.at and limit - due < 500) due else @max(limit, t.at)) + wait;
             slot.nesting += 1;
         } else _ = e.timers.orderedRemove(i);
         if (t.page.is_ending) continue;
@@ -955,21 +1037,21 @@ fn frame(e: *Engine) Error!void {
     const list = try e.gpa.dupe(*Page, e.pages.items);
     defer e.gpa.free(list);
     for (list) |p| {
-        if (p.detached) continue;
+        if (p.detached or contexts.isHidden(p)) continue;
         e.enter(p);
         try p.runFrameCallbacks();
     }
     for (list) |p| {
         if (p.detached) continue;
         e.enter(p);
-        try p.updateRendering();
+        if (contexts.isHidden(p)) try p.updateTitle() else try p.updateRendering();
     }
 }
 
 pub fn timeout(e: *const Engine) ?f64 {
-    if (e.tasks.items.len > 0 or e.dead.items.len > 0 or e.ending.items.len > 0 or e.rejections.items.len > 0 or e.data.hasChanges()) return 0;
+    if (e.tasks.items.len > 0 or e.dead.items.len > 0 or e.ending.items.len > 0 or e.rejections.items.len > 0 or e.data.hasChanges() or !e.threads.mailbox.isEmpty()) return 0;
     var at: ?f64 = null;
-    if (e.earliest()) |i| at = e.timers.items[i].at;
+    if (e.earliest()) |x| at = x[1];
     if (e.wantsFrame()) at = @min(at orelse e.next_frame, e.next_frame);
     if (media.nextUpdate(e)) |t| at = @min(at orelse t, t);
     if (e.stage.next()) |t| at = @min(at orelse t, t);

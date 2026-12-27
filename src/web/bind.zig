@@ -5,6 +5,7 @@ const dom = @import("../dom.zig");
 const Page = @import("../Page.zig");
 const Engine = @import("Engine.zig");
 const events = @import("events.zig");
+const links = @import("window_links.zig");
 pub const Vm = js.Vm;
 pub const Value = js.Value;
 pub const Object = js.Object;
@@ -61,6 +62,7 @@ pub fn hostPointer(v: Value, class: *const HostClass) ?*anyopaque {
     if (!v.isObject()) return null;
     const o = v.asObject();
     if (o.class != .platform and o.class != .host) return null;
+    if (class == &window_class and o.data.host.class == &links.link_class) return links.reach(o);
     if (o.data.host.class != class) return null;
     return o.data.host.ptr;
 }

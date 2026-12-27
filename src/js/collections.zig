@@ -36,7 +36,7 @@ pub const MapData = struct {
     pub fn trace(m: *MapData, h: *Heap) void {
         h.countExternal(m.entries.capacity * @sizeOf(Entry) + m.index.capacity() * 13);
         if (m.weak) {
-            h.ephemerons.append(h.gpa, m) catch @panic("out of memory during garbage collection");
+            h.ephemerons.append(h.marking, m) catch @panic("out of memory during garbage collection");
             return;
         }
         for (m.entries.items) |e| {

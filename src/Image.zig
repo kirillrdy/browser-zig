@@ -11,6 +11,7 @@ const net = @import("net.zig");
 const Animation = @import("image/Animation.zig");
 const avif = @import("image/avif.zig");
 const gif = @import("image/gif.zig");
+const ico = @import("image/ico.zig");
 const jpeg = @import("image/jpeg.zig");
 const png = @import("image/png.zig");
 const svg = @import("image/svg.zig");
@@ -28,13 +29,14 @@ animation: ?*Animation = null,
 
 pub const Vector = struct { root: *Node };
 
-const Format = enum { png, gif, jpeg, webp, avif };
+const Format = enum { png, gif, jpeg, webp, avif, ico };
 
 fn formatOf(data: []const u8) ?Format {
     if (std.mem.startsWith(u8, data, png.signature)) return .png;
     if (std.mem.startsWith(u8, data, gif.signature)) return .gif;
     if (std.mem.startsWith(u8, data, jpeg.signature)) return .jpeg;
     if (avif.isAvif(data)) return .avif;
+    if (std.mem.startsWith(u8, data, ico.signature)) return .ico;
     return if (webp.isWebp(data)) .webp else null;
 }
 
@@ -47,6 +49,7 @@ fn decodeBitmap(gpa: Allocator, arena: Allocator, io: std.Io, data: []const u8, 
         .gif => gif.decode(own, data),
         .jpeg => jpeg.decode(own, data),
         .webp => webp.decode(own, data),
+        .ico => ico.decode(own, data),
         .avif => avif.decode(std.heap.smp_allocator, own, io, data),
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     const bitmap: png.Bitmap = .{ .width = decoded.width, .height = decoded.height, .pixels = try arena.dupe(u32, decoded.pixels) };
@@ -57,7 +60,7 @@ fn decodeBitmap(gpa: Allocator, arena: Allocator, io: std.Io, data: []const u8, 
         .png => try png.animation(arena, data),
         .gif => try gif.animation(arena, data),
         .webp => try webp.animation(arena, data),
-        .jpeg, .avif => null,
+        .jpeg, .avif, .ico => null,
     };
     var image: Image = .{ .content = .{ .bitmap = levels }, .natural = .{ .width = width, .height = height, .ratio = width / height } };
     if (moving) |found| {

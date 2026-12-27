@@ -176,7 +176,7 @@ fn preload(page: *Page, html: []const u8) Error!void {
             if (attributeOf(t, "disabled") != null) continue;
         } else continue;
         const url = net.resolve(a, base, std.mem.trim(u8, reference, " \t\r\n")) catch continue;
-        if (!std.ascii.startsWithIgnoreCase(url, "http") or !net.mayAccess(page.url, url)) continue;
+        if (!std.ascii.startsWithIgnoreCase(url, "http") or !net.mayAccess(page.ownUrl(), url)) continue;
         const is_module = std.ascii.eqlIgnoreCase(attributeOf(t, if (is_script) "type" else "rel") orelse "", if (is_script) "module" else "modulepreload");
         _ = try page.engine.fetch(.{
             .url = url,
@@ -351,7 +351,7 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
     const defers = from_parser and !s.is_async and (is_module or (source != null and node.attr("defer") != null));
     if (source) |reference| {
         const url = net.resolve(a, page.base_url, std.mem.trim(u8, reference, " \t\r\n")) catch "";
-        if (url.len == 0 or !net.mayAccess(page.url, url)) {
+        if (url.len == 0 or !net.mayAccess(page.ownUrl(), url)) {
             s.state = .failed;
             s.url = reference;
         } else {
@@ -683,7 +683,7 @@ fn startSheet(page: *Page, node: *Node, from_parser: bool) Error!void {
     const state = try node.ensureState();
     state.sheet = null;
     const url = net.resolve(a, page.base_url, node.attr("href") orelse return) catch return;
-    if (!net.mayAccess(page.url, url)) return;
+    if (!net.mayAccess(page.ownUrl(), url)) return;
     const sheet = try newSheet(page, node);
     sheet.media = try page.keep(node.attr("media") orelse "");
     const load = try a.create(SheetLoad);
@@ -723,7 +723,7 @@ pub fn loadImports(sheet: *Sheet, parsed: *const css_parser.Stylesheet) Allocato
     const base = sheet.base_url orelse page.base_url;
     for (parsed.imports) |i| {
         const url = net.resolve(a, base, i.url) catch continue;
-        if (!net.mayAccess(page.url, url)) continue;
+        if (!net.mayAccess(page.ownUrl(), url)) continue;
         const s = try newSheet(page, null);
         s.media = i.media;
         try sheet.imported.append(a, s);
@@ -835,7 +835,7 @@ fn pictureFor(page: *Page, url: []const u8) Allocator.Error!*Picture {
     p.* = .{ .page = page, .url = try a.dupe(u8, url), .blocks_load = false };
     try l.images.put(a, p.url, p);
     try page.images.map.put(a, p.url, null);
-    if (!net.mayAccess(page.url, url)) {
+    if (!net.mayAccess(page.ownUrl(), url)) {
         p.done = true;
         return p;
     }
@@ -982,7 +982,7 @@ pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void 
             const reference = node.attr("src") orelse "";
             if (reference.len > 0) {
                 const url = net.resolve(page.arena.allocator(), page.base_url, reference) catch return;
-                if (!net.mayAccess(page.url, url)) return;
+                if (!net.mayAccess(page.ownUrl(), url)) return;
                 return navigateFrame(page, node, .{ .url = url });
             }
             if (node.attr("srcdoc")) |html| {
@@ -1042,7 +1042,7 @@ pub fn attributeChanged(page: *Page, node: *Node, name: []const u8, value: ?[]co
         .iframe => if (node.isConnected() and value != null) {
             if (eql(u8, name, "src")) {
                 const url = net.resolve(page.arena.allocator(), page.base_url, if (value.?.len == 0) "about:blank" else value.?) catch return;
-                if (!net.mayAccess(page.url, url)) return;
+                if (!net.mayAccess(page.ownUrl(), url)) return;
                 try navigateFrame(page, node, .{ .url = url });
             } else if (eql(u8, name, "srcdoc")) {
                 const child = try replaceFrame(page, node);

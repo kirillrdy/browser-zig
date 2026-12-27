@@ -21,15 +21,18 @@ fn indexKey(vm: *Vm, i: usize) Error!Value {
 
 fn at(vm: *Vm, o: *Object, i: usize) Error!Value {
     if (i < o.element_count and o.class == .array and o.elements[i] != .empty) return o.elements[i];
+    try vm.poll();
     return vm.getFrom(o, try indexKey(vm, i), .object(o));
 }
 
 fn has(vm: *Vm, o: *Object, i: usize) Error!bool {
     if (i < o.element_count and o.class == .array and o.elements[i] != .empty) return true;
+    try vm.poll();
     return vm.hasProperty(o, try indexKey(vm, i));
 }
 
 fn put(vm: *Vm, o: *Object, i: usize, v: Value) Error!void {
+    try vm.poll();
     return vm.setProperty(.object(o), try indexKey(vm, i), v, true);
 }
 
@@ -38,6 +41,7 @@ fn putLength(vm: *Vm, o: *Object, n: usize) Error!void {
 }
 
 fn remove(vm: *Vm, o: *Object, i: usize) Error!void {
+    try vm.poll();
     const key = try indexKey(vm, i);
     if (!try vm.deleteOwn(o, key)) return vm.throwKey("Cannot delete property '{s}'", key);
 }
@@ -684,7 +688,10 @@ fn sort(vm: *Vm, c: *const Call) Error!Value {
     }
     for (list.items(), 0..) |v, i| try put(vm, o, i, v);
     var i: usize = list.length;
-    while (i < n) : (i += 1) if (try vm.hasOwn(o, try indexKey(vm, i))) try remove(vm, o, i);
+    while (i < n) : (i += 1) {
+        try vm.poll();
+        if (try vm.hasOwn(o, try indexKey(vm, i))) try remove(vm, o, i);
+    }
     return .object(o);
 }
 

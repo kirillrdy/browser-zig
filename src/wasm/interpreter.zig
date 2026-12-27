@@ -90,20 +90,20 @@ fn run(vm: *Vm, entry: *Function, base: [*]u64) Error!void {
             continue :sw ip[0].op;
         },
         .jump => {
-            ip = jump(ip);
+            ip = try jump(vm, ip);
             continue :sw ip[0].op;
         },
         .jump_if => {
-            ip = if (low(slots[ip[0].a]) != 0) jump(ip) else ip + 1;
+            ip = if (low(slots[ip[0].a]) != 0) try jump(vm, ip) else ip + 1;
             continue :sw ip[0].op;
         },
         .jump_unless => {
-            ip = if (low(slots[ip[0].a]) == 0) jump(ip) else ip + 1;
+            ip = if (low(slots[ip[0].a]) == 0) try jump(vm, ip) else ip + 1;
             continue :sw ip[0].op;
         },
         .jump_table => {
             ip += 1 + @as(usize, @min(low(slots[ip[0].a]), ip[0].x));
-            ip = jump(ip);
+            ip = try jump(vm, ip);
             continue :sw ip[0].op;
         },
         .ret => {
@@ -127,6 +127,7 @@ fn run(vm: *Vm, entry: *Function, base: [*]u64) Error!void {
             continue :sw ip[0].op;
         },
         .call => {
+            try vm.poll();
             if (depth == state.frames.len) return error.StackOverflow;
             state.frames[depth] = .{ .next = ip + 1, .slots = slots, .body = body, .instance = instance };
             depth += 1;
@@ -151,6 +152,7 @@ fn run(vm: *Vm, entry: *Function, base: [*]u64) Error!void {
             continue :sw .invoke;
         },
         .invoke => {
+            try vm.poll();
             const arguments = slots + ip[0].a;
             switch (callee.kind) {
                 .wasm => |w| {
@@ -323,7 +325,7 @@ fn run(vm: *Vm, entry: *Function, base: [*]u64) Error!void {
                         } else unreachable,
                         .jump, .jump_constant => if (comptime n.isIntCompare()) {
                             const y = if (form == .jump) slots[ip[0].b] else if (s.operand == .i32) ip[0].y else extend(ip[0].y);
-                            ip = if (try numeric.binary(n, slots[ip[0].a], y) != 0) jump(ip) else ip + 1;
+                            ip = if (try numeric.binary(n, slots[ip[0].a], y) != 0) try jump(vm, ip) else ip + 1;
                             continue :sw ip[0].op;
                         } else unreachable,
                     }
@@ -339,8 +341,9 @@ inline fn extend(v: u32) u64 {
     return @bitCast(@as(i64, @as(i32, @bitCast(v))));
 }
 
-inline fn jump(ip: [*]const Instruction) [*]const Instruction {
+inline fn jump(vm: *const Vm, ip: [*]const Instruction) error{Terminated}![*]const Instruction {
     const distance: isize = @as(i32, @bitCast(ip[0].x));
+    try vm.poll();
     return @ptrFromInt(@intFromPtr(ip) +% @as(usize, @bitCast(distance * @sizeOf(Instruction))));
 }
 

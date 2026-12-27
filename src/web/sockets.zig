@@ -17,6 +17,7 @@ const Call = b.Call;
 const Error = b.Error;
 
 const max_channels = 255;
+const max_everywhere = 1024;
 const connect_wait_ms = 240_000;
 const default_retry_ms = 3000;
 const max_retry_ms = 24 * 60 * 60 * 1000;
@@ -93,11 +94,13 @@ const Channel = struct {
         }
     }
 
-    fn destroy(c: *Channel, gpa: Allocator) void {
+    fn destroy(c: *Channel, e: *Engine) void {
+        const gpa = e.gpa;
+        _ = e.threads.shared.sockets.fetchSub(1, .monotonic);
         c.cancel();
         switch (c.link) {
             inline else => |*l| {
-                dropEvents(gpa, &l.events, c.next_event);
+                dropEvents(e.client.gpa, &l.events, c.next_event);
                 l.net.destroy();
             },
         }
@@ -143,7 +146,7 @@ pub fn deinit(e: *Engine) void {
     for (list) |c| if (c.page != null) c.leave();
     const end = e.now() + goodbye_ms;
     for (list) |c| while (!c.isDone() and e.now() < end) e.io.sleep(.fromMilliseconds(2), .awake) catch break;
-    for (list) |c| c.destroy(e.gpa);
+    for (list) |c| c.destroy(e);
     e.channels.list.deinit(e.gpa);
 }
 
@@ -192,7 +195,7 @@ fn reap(e: *Engine) void {
             continue;
         }
         _ = e.channels.list.orderedRemove(i);
-        c.destroy(e.gpa);
+        c.destroy(e);
     }
 }
 
@@ -202,16 +205,16 @@ fn step(e: *Engine, c: *Channel) Error!bool {
     e.enter(page);
     const is_done = c.isDone();
     if (!c.is_aborted) switch (c.link) {
-        .socket => |*l| if (nextEvent(c, e.gpa, l)) |event| {
+        .socket => |*l| if (nextEvent(c, e.client.gpa, l)) |event| {
             var owned = event;
-            defer owned.deinit(e.gpa);
+            defer owned.deinit(e.client.gpa);
             try socketEvent(e, page, c, &owned);
             try e.checkpoint();
             return true;
         },
-        .stream => |*l| if (nextEvent(c, e.gpa, l)) |event| {
+        .stream => |*l| if (nextEvent(c, e.client.gpa, l)) |event| {
             var owned = event;
-            defer owned.deinit(e.gpa);
+            defer owned.deinit(e.client.gpa);
             try streamEvent(e, page, c, &owned);
             try e.checkpoint();
             return true;
@@ -310,7 +313,7 @@ fn giveUp(e: *Engine, page: *Page, c: *Channel) Error!void {
 fn reconnect(e: *Engine, page: *Page, c: *Channel) Error!void {
     const l = &c.link.stream;
     c.cancel();
-    const next = try EventStream.create(e.client, &e.cookies, e.wake, l.net.request, l.net.last_id);
+    const next = try EventStream.create(e.client, e.jar(), e.wake, l.net.request, l.net.last_id);
     l.net.destroy();
     l.net = next;
     l.is_accepted = false;
@@ -326,9 +329,10 @@ fn originOf(a: Allocator, url: []const u8) Allocator.Error![]const u8 {
     return u.origin(a);
 }
 
-fn isFromSecurePage(a: Allocator, page: *const Page) Allocator.Error!bool {
+pub fn isFromSecurePage(a: Allocator, page: *const Page) Allocator.Error!bool {
     var it: ?*const Page = page;
-    while (it) |p| : (it = p.owner orelse p.parent) {
+    while (it) |p| : (it = p.parent) {
+        if (p.context) |x| if (x.is_from_secure_page) return true;
         if (std.mem.startsWith(u8, try originOf(a, p.ownUrl()), "https:")) return true;
     }
     return false;
@@ -359,8 +363,9 @@ fn add(e: *Engine, page: *Page, target: Value, receive: Value, url: *const url_p
     const a = c.arena.allocator();
     c.server = try url.origin(a);
     c.origin = try a.dupe(u8, origin);
-    if (e.channels.list.items.len >= max_channels) c.is_aborted = true;
+    if (e.channels.list.items.len >= max_channels or e.threads.shared.sockets.load(.monotonic) >= max_everywhere) c.is_aborted = true;
     try e.channels.list.append(e.gpa, c);
+    _ = e.threads.shared.sockets.fetchAdd(1, .monotonic);
     e.channels.next_id += 1;
     return c;
 }
@@ -389,7 +394,7 @@ fn openSocket(vm: *Vm, c: *const Call) Error!Value {
     const own = try url_parser.parse(a, page.ownUrl(), null);
     const is_same_site = if (own) |*o| Cookies.isSameSite(o, &url) and !try page.isThirdParty() else false;
     if (page.detached) return .object(try vm.newArray(&.{ .int(0), try b.text(vm, href) }));
-    const socket = try WebSocket.create(e.client, &e.cookies, e.wake, .{ .url = try url.format(a), .origin = try originOf(a, page.ownUrl()), .protocols = protocols, .is_same_site = is_same_site });
+    const socket = try WebSocket.create(e.client, e.jar(), e.wake, .{ .url = try url.format(a), .origin = try originOf(a, page.ownUrl()), .protocols = protocols, .is_same_site = is_same_site });
     errdefer socket.destroy();
     const channel = try add(e, page, c.arg(0), c.arg(3), &url, origin, .{ .socket = .{ .net = socket } });
     if (isBadPort(&url)) channel.is_aborted = true;
@@ -417,7 +422,7 @@ fn openStream(vm: *Vm, c: *const Call) Error!Value {
     if (page.detached) return .object(try vm.newArray(&.{ .int(0), try b.text(vm, href) }));
     const credentials: net.Credentials = if (c.arg(2) == .true) .include else .same_origin;
     const clean, _ = net.splitFragment(href);
-    const stream = try EventStream.create(e.client, &e.cookies, e.wake, .{
+    const stream = try EventStream.create(e.client, e.jar(), e.wake, .{
         .url = clean,
         .initiator = page.ownUrl(),
         .is_third_party = try page.isThirdParty(),

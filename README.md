@@ -25,9 +25,12 @@ Optimized builds take minutes rather than seconds.
 - **[Speedometer 3.1](https://browserbench.org/Speedometer3.1/)**, all 20 default suites, scoring 25.2 (`-Doptimize=fast`)
 - **WebAssembly**, enough for the documentation that `zig std` serves
 - **YouTube**, decoding VP9 and Opus itself, for about the first minute of a video: after that its servers stop sending
+- **Web workers**, each on its own thread, such as the ones that check code in [Monaco](https://microsoft.github.io/monaco-editor/)
 - **Signing in** to sites that use forms and cookies, but not to Google, which refuses this browser
 - **Keeping data** across restarts: cookies, local storage, IndexedDB, caches, service workers and an HTTP cache.
   `--profile FOLDER` keeps them elsewhere; `--screenshot` keeps nothing without it
+- **Tabs**, with the shortcuts of other browsers. Several addresses on the command line open several tabs. All tabs
+  share one thread, so a busy page can hold up the others. `Ctrl+Shift+Delete` clears the data of the current site
 
 ## Testing
 
@@ -40,9 +43,9 @@ pixels wide, and check it against one from Chromium:
 
 ## Not there yet
 
-- Tabs, a page to clear site data, keyboard layouts other than US
+- Keyboard layouts other than US, moving tabs by dragging, writing into a window from `window.open` with `document.write`
 - An optimising JavaScript compiler, most of `Intl`, WebAssembly SIMD and threads
-- Shared workers, multi-column layout
+- Shared workers, memory shared between workers (`SharedArrayBuffer`, `Atomics`), multi-column layout
 - `::part()`, `round()` in CSS, and `TextDecoder` for Chinese, Japanese and Korean encodings
 - Moving or layered AVIF images, colour profiles, HDR, fullscreen video, and video or audio other than 8-bit VP9, progressive 8-bit H.264,
   Opus and AAC-LC in WebM or MP4

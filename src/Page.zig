@@ -24,8 +24,11 @@ const forms = @import("web/forms.zig");
 const geometry = @import("web/geometry.zig");
 const interfaces = @import("web/interfaces.zig");
 const loading = @import("web/loading.zig");
+const links = @import("web/window_links.zig");
 const media = @import("web/media.zig");
 const range = @import("web/range.zig");
+const tabs = @import("web/tabs.zig");
+const threads = @import("web/threads/threads.zig");
 const tree_ops = @import("web/tree.zig");
 const url_parser = @import("web/url.zig");
 const workers = @import("web/workers.zig");
@@ -36,6 +39,7 @@ const Page = @This();
 pub const Entry = struct { url: []const u8, state: Value, scroll: [2]f32 = .{ 0, 0 } };
 pub const FrameCallback = struct { id: i32, callback: Value };
 pub const Rect = geometry.Rect;
+pub const OpenerPolicy = enum { none, allows_popups, same_origin };
 
 gpa: Allocator,
 engine: *Engine,
@@ -52,7 +56,7 @@ is_starting: bool = false,
 bypasses_cache: bool = false,
 prefers_cache: bool = false,
 sources: std.StringHashMapUnmanaged(net.Response) = .empty,
-owner: ?*Page = null,
+context: ?*const @import("web/threads/Thread.zig").Context = null,
 origin_url: ?[]const u8 = null,
 fonts: @import("font/WebFonts.zig") = undefined,
 fonts_queued: bool = false,
@@ -68,6 +72,11 @@ title: []const u8 = "",
 viewport: css.Viewport,
 started: f64,
 detached: bool = false,
+tab: u32 = 0,
+is_hidden: bool = false,
+is_throttled: bool = false,
+name: ?[]const u8 = null,
+opener_policy: OpenerPolicy = .none,
 
 listeners: events.Listeners = .{},
 listened: std.ArrayList(*events.Listeners) = .empty,
@@ -125,18 +134,25 @@ pub fn create(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.View
     return createAs(engine, parent, frame, viewport, false);
 }
 
-pub fn createWorker(engine: *Engine, url: []const u8, owner: ?*Page) Error!*Page {
+pub fn createWorker(engine: *Engine, url: []const u8) Error!*Page {
+    return createWorkerAs(engine, url, null);
+}
+
+pub fn createDedicated(engine: *Engine, context: *const @import("web/threads/Thread.zig").Context) Error!*Page {
+    const page = try createWorkerAs(engine, context.url, context);
+    page.is_starting = true;
+    return page;
+}
+
+fn createWorkerAs(engine: *Engine, url: []const u8, context: ?*const @import("web/threads/Thread.zig").Context) Error!*Page {
     const page = try createAs(engine, null, null, .{ .width = 0, .height = 0 }, true);
     page.url = try page.keep(url);
     page.base_url = page.url;
-    if (owner) |o| {
-        page.owner = o;
-        if (std.ascii.startsWithIgnoreCase(url, "blob:")) page.origin_url = try page.keep(o.ownUrl());
-        page.controller = workers.match(engine, url) orelse if (page.origin_url != null) o.controller else null;
-    }
+    page.context = context;
+    if (context) |x| page.origin_url = x.origin_url;
     const vm = engine.vm;
     const is_trusted = try workers.isTrusted(engine.scratch.allocator(), page.ownUrl());
-    _ = try vm.call(try vm.getNamed(page.prelude, "becomeWorker"), .undefined, &.{ .boolean(owner != null), .boolean(is_trusted) });
+    _ = try vm.call(try vm.getNamed(page.prelude, "becomeWorker"), .undefined, &.{ .boolean(context != null), .boolean(is_trusted) });
     return page;
 }
 
@@ -153,7 +169,7 @@ fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewpo
         .layout_arena = .init(gpa),
         .scratch = .init(gpa),
         .realm = undefined,
-        .id = engine.next_page,
+        .id = engine.nextPage(),
         .is_worker = is_worker,
         .document = undefined,
         .parent = parent,
@@ -162,7 +178,6 @@ fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewpo
         .started = engine.now(),
         .cascade = undefined,
     };
-    engine.next_page += 1;
     page.cascade = .init(page.style_arena.allocator());
     page.cascade.rules_arena = page.rules_arena.allocator();
     page.fonts = .{ .arena = page.arena.allocator(), .lib = engine.lib, .context = page, .wants = @import("web/fonts.zig").wanted };
@@ -194,6 +209,7 @@ fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewpo
     };
     const setup = try vm.runCode(code, page.realm.this);
     page.prelude = try vm.call(setup, .undefined, &.{.object(try window_bindings.hostObject(vm))});
+    if (!is_worker) try tabs.install(vm, page);
     if (parent) |p| try p.children.append(gpa, page);
     return page;
 }
@@ -215,6 +231,7 @@ pub fn deinit(page: *Page) void {
     for (page.players.items) |m| m.deinit();
     for (page.listened.items) |l| l.items.deinit(gpa);
     page.listeners.items.deinit(gpa);
+    if (page.name) |n| gpa.free(n);
     page.loader.deinit(page);
     page.children.deinit(gpa);
     page.frame_callbacks.deinit(gpa);
@@ -243,7 +260,7 @@ pub fn detach(page: *Page) void {
     page.frame_callbacks.clearRetainingCapacity();
     for (page.players.items) |m| m.stop();
     workers.left(page) catch {};
-    workers.end(page) catch {};
+    threads.endOf(page.engine, page);
     page.engine.forget(page);
 }
 
@@ -320,7 +337,7 @@ pub fn ownUrl(page: *const Page) []const u8 {
 }
 
 pub fn isThirdParty(page: *const Page) Allocator.Error!bool {
-    if (page.owner) |o| return o.isThirdParty();
+    if (page.context) |x| return x.is_third_party;
     if (page.parent == null) return false;
     const a = page.engine.scratch.allocator();
     const own = try url_parser.parse(a, page.ownUrl(), null) orelse return true;
@@ -382,6 +399,7 @@ pub fn receive(page: *Page, r: *Engine.Resource, requested: []const u8) Error!vo
     };
     r.refs += 1;
     try page.loader.held.append(page.gpa, r);
+    if (page.parent == null) page.opener_policy = try tabs.policyOf(response.headers, response.url, a);
     const text = try net.decodeText(a, response.body, response.content_type);
     const url = if (fragment) |f| try std.fmt.allocPrint(a, "{s}#{s}", .{ response.url, f }) else response.url;
     try page.show(url, try asHtml(a, text, response.content_type));
@@ -598,6 +616,7 @@ pub fn runFrameCallbacks(page: *Page) Error!void {
 }
 
 pub fn wantsFrame(page: *const Page) bool {
+    if (tabs.isHidden(page)) return page.title_changed and page.loader.canRender();
     if (page.frame_callbacks.items.len > 0) return true;
     if (!page.loader.canRender()) return false;
     return page.needs_style or page.needs_layout or page.needs_rules or (page.has_geometry_observers and page.needs_paint);
@@ -611,16 +630,19 @@ pub fn updateRendering(page: *Page) Error!void {
         if (page.detached) return;
         try page.ensureLayout();
     }
-    if (page.title_changed) {
-        page.title_changed = false;
-        const text = try page.document.title(page.engine.scratch.allocator());
-        page.title = try page.keep(text orelse page.url);
-    }
+    try page.updateTitle();
     try page.revealTarget();
     var top = page;
     while (top.parent) |p| top = p;
     if (top != page and page.needs_paint) top.needs_paint = true;
     if (page.parent != null) page.needs_paint = false;
+}
+
+pub fn updateTitle(page: *Page) Error!void {
+    if (!page.title_changed or !page.loader.canRender()) return;
+    page.title_changed = false;
+    const text = try page.document.title(page.engine.scratch.allocator());
+    page.title = try page.keep(text orelse page.url);
 }
 
 fn revealTarget(page: *Page) Error!void {
@@ -787,17 +809,7 @@ fn fireSelectionChange(page: *Page) Error!void {
 pub fn followLink(page: *Page, node: *Node) Error!void {
     const href = node.attr("href") orelse return;
     const url = (try url_parser.parse(page.engine.scratch.allocator(), href, page.base_url)) orelse return;
-    try page.targetOf(node).navigateFrom(page, try url.format(page.engine.scratch.allocator()), null, false);
-}
-
-pub fn targetOf(page: *Page, node: *const Node) *Page {
-    const name = node.attr("target") orelse return page;
-    if (std.ascii.eqlIgnoreCase(name, "_parent")) return page.parent orelse page;
-    var target = page;
-    if (std.ascii.eqlIgnoreCase(name, "_top") or std.ascii.eqlIgnoreCase(name, "_blank")) while (target.parent) |p| {
-        target = p;
-    };
-    return target;
+    try tabs.follow(page, node, node.attr("target"), try url.format(page.engine.scratch.allocator()), null);
 }
 
 pub fn navigate(page: *Page, reference: []const u8, replace: bool) Error!void {
@@ -811,6 +823,10 @@ pub fn navigateFrom(page: *Page, from: *const Page, reference: []const u8, post:
     if (std.mem.eql(u8, parsed.scheme, "javascript:")) {
         const code = parsed.path;
         const vm = page.engine.vm;
+        if (!try links.mayTouch(from, page)) return;
+        const saved = vm.realm;
+        vm.realm = page.realm;
+        defer vm.realm = saved;
         _ = vm.evaluate(try unescape(a, code), page.url) catch |err| switch (err) {
             error.JsException => try page.engine.report(vm.exception),
             else => return err,
@@ -830,16 +846,16 @@ pub fn navigateFrom(page: *Page, from: *const Page, reference: []const u8, post:
         page.needs_style = true;
         return;
     }
-    if (!net.mayAccess(page.url, url)) return;
+    if (!net.mayAccess(from.ownUrl(), url)) return;
     if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = url, .post = post, .initiator = from.ownUrl(), .by_user = page.engine.isActivated() });
-    const kept = page.engine.permanent.allocator();
+    const kept = tabs.navigationArena(page);
     const to: Engine.Destination = .{
         .url = try kept.dupe(u8, url),
         .post = if (post) |p| .{ .body = try kept.dupe(u8, p.body), .content_type = try kept.dupe(u8, p.content_type) } else null,
         .initiator = try kept.dupe(u8, from.ownUrl()),
         .by_user = page.engine.isActivated(),
     };
-    page.engine.navigation = if (replace) .{ .replace = to } else .{ .push = to };
+    tabs.request(page, if (replace) .{ .replace = to } else .{ .push = to });
 }
 
 fn unescape(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
@@ -869,7 +885,7 @@ fn hashEvent(vm: *js.Vm, c: *const js.Vm.Call) Error!Value {
 pub fn reload(page: *Page) Error!void {
     if (page.is_worker) return;
     if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = page.url, .cache = .no_cache });
-    page.engine.navigation = .reload;
+    tabs.request(page, .reload);
 }
 
 pub fn pushEntry(page: *Page, url: []const u8, state: Value, replace: bool) Error!void {
@@ -897,10 +913,7 @@ pub fn traverse(page: *Page, delta: i32) Error!void {
     if (delta == 0) return page.reload();
     const target = @as(i64, @intCast(page.entry)) + delta;
     if (target < 0 or target >= page.entries.items.len) {
-        var top = page;
-        while (top.parent) |p| top = p;
-        page.engine.navigation = .{ .traverse = delta };
-        return;
+        return tabs.request(page, .{ .traverse = delta });
     }
     page.entries.items[page.entry].scroll = page.scroll;
     page.entry = @intCast(target);

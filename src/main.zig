@@ -11,7 +11,7 @@ const Player = @import("media/Player.zig");
 const Painter = @import("paint.zig").Painter;
 const Profile = @import("Profile.zig");
 
-const usage = "Usage: browser [--profile FOLDER] [--screenshot FILE] [url or file]\n";
+const usage = "Usage: browser [--profile FOLDER] [--screenshot FILE] [url or file]...\n";
 
 const width = 1000;
 const height = 800;
@@ -20,7 +20,8 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
 
-    var input: []const u8 = "about:home";
+    var inputs: std.ArrayList([]const u8) = .empty;
+    defer inputs.deinit(gpa);
     var screenshot_path: ?[]const u8 = null;
     var profile_path: ?[]const u8 = null;
     var args = init.minimal.args.iterate();
@@ -33,11 +34,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.startsWith(u8, arg, "--")) {
             std.process.fatal("unknown option {s}\n{s}", .{ arg, usage });
         } else {
-            input = arg;
+            try inputs.append(gpa, arg);
         }
     }
-    const url = try net.fromUserInput(gpa, io, input);
-    defer gpa.free(url);
+    if (inputs.items.len == 0) try inputs.append(gpa, "about:home");
 
     var client: net.Pool = .init(gpa, io);
     defer client.deinit();
@@ -52,10 +52,12 @@ pub fn main(init: std.process.Init) !void {
     defer lib.deinit();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
+    const urls = inputs.items;
+    for (urls) |*url| url.* = try net.fromUserInput(arena.allocator(), io, url.*);
     const profile: Profile = if (profile_path) |p| try .at(arena.allocator(), p) else if (screenshot_path != null) .{} else try .ofUser(arena.allocator(), init.environ_map);
     client.cache = profile.openCache(gpa, io);
     defer if (client.cache) |c| c.close();
-    if (screenshot_path) |path| return screenshot(gpa, io, &client, lib, profile, url, path);
+    if (screenshot_path) |path| return screenshot(gpa, io, &client, lib, profile, urls[urls.len - 1], path);
 
     const window = wayland.Window.open(gpa, io, init.environ_map, width, height) catch |err| switch (err) {
         error.NoWaylandDisplay => std.process.fatal("cannot connect to a Wayland compositor; use --screenshot to render without one", .{}),
@@ -64,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
     defer window.close();
     var path_buffer: [Io.net.UnixAddress.max_len]u8 = undefined;
     const sound = Player.Sound.find(io, init.environ_map, &path_buffer);
-    try Browser.run(gpa, io, &client, lib, window, if (sound) |*s| s else null, profile, url);
+    try Browser.run(gpa, io, &client, lib, window, if (sound) |*s| s else null, profile, urls);
 }
 
 fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, profile: Profile, url: []const u8, path: []const u8) !void {
@@ -83,7 +85,7 @@ fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, 
             settled = at;
             const waited = engine.now() - at;
             const idle = engine.timeout() == null or waited > 1000;
-            if (idle and engine.loads.items.len == 0 and engine.data.saves.items.len == 0 or waited > 10_000) break;
+            if (idle and engine.loads.items.len == 0 and engine.data.saves.items.len == 0 and !engine.hasBusyWorkers() or waited > 10_000) break;
         }
         const wait = @min(5, @ceil(engine.timeout() orelse 5));
         if (wait > 0) try io.sleep(.fromMilliseconds(@intFromFloat(wait)), .awake);
@@ -134,6 +136,7 @@ test {
     _ = @import("css/cascade.zig");
     _ = @import("image/avif.zig");
     _ = @import("image/gif.zig");
+    _ = @import("image/ico.zig");
     _ = @import("image/jpeg.zig");
     _ = @import("media/Player.zig");
     _ = @import("media/Track.zig");
@@ -155,6 +158,7 @@ test {
     _ = @import("web/url.zig");
     _ = @import("web/test.zig");
     _ = @import("web/text_test.zig");
+    _ = @import("web/threads/threads_test.zig");
     _ = @import("Rasterizer.zig");
     _ = @import("EdgeClipper.zig");
     _ = @import("Stroker.zig");
@@ -185,5 +189,10 @@ test {
     _ = @import("Cookies.zig");
     _ = @import("Page.zig");
     _ = @import("Browser.zig");
+    _ = @import("browser_test.zig");
+    _ = @import("Tab.zig");
+    _ = @import("TabStrip.zig");
+    _ = @import("TextField.zig");
+    _ = @import("web/tabs.zig");
     _ = @import("keys.zig");
 }

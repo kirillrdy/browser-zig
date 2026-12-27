@@ -142,6 +142,7 @@ fn compileMethod(vm: *Vm, c: *const Call) Error!Value {
 pub fn matchRaw(vm: *Vm, o: *Object, text: String.Slice, start: usize, sticky: bool) Error!?[]const u32 {
     return o.cell(RegExp).program.pattern.exec(vm.gpa, &vm.regexp_scratch, text, start, sticky) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.Terminated => error.Terminated,
         error.TooComplex => vm.throwRange("Regular expression too complex", .{}),
     };
 }

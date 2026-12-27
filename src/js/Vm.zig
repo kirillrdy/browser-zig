@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Budget = @import("Budget.zig");
 const Heap = @import("Heap.zig");
 const Value = @import("value.zig").Value;
 const string = @import("string.zig");
@@ -139,13 +140,26 @@ pub const WellKnown = enum {
 };
 const symbol_count = @typeInfo(WellKnown).@"enum".field_names.len;
 
-const stack_size = 1 << 20;
 pub const max_depth = 12000;
 
+pub const Options = struct {
+    stack_size: usize = 1 << 20,
+    least_threshold: usize = Heap.usual_threshold,
+    marking: ?Allocator = null,
+    budget: ?*Budget = null,
+};
+
 pub fn create(gpa: Allocator) Allocator.Error!*Vm {
+    return createWith(gpa, .{});
+}
+
+pub fn createWith(gpa: Allocator, options: Options) Allocator.Error!*Vm {
     const vm = try gpa.create(Vm);
-    vm.* = .{ .gpa = gpa, .heap = .{ .gpa = gpa }, .stack = &.{}, .frames = &.{}, .wasm = .{ .types = .{ .gpa = gpa } } };
-    vm.stack = try gpa.alloc(Value, stack_size);
+    errdefer gpa.destroy(vm);
+    const heap: Heap = .{ .gpa = gpa, .marking = options.marking orelse gpa, .least_threshold = options.least_threshold, .threshold = options.least_threshold, .budget = options.budget };
+    vm.* = .{ .gpa = gpa, .heap = heap, .stack = &.{}, .frames = &.{}, .wasm = .{ .types = .{ .gpa = gpa } } };
+    errdefer vm.release();
+    vm.stack = try gpa.alloc(Value, options.stack_size);
     @memset(vm.stack, .undefined);
     vm.frames = try gpa.alloc(Frame, max_depth + 16);
     inline for (@typeInfo(Name).@"enum".field_names, 0..) |field, i| {
@@ -157,12 +171,19 @@ pub fn create(gpa: Allocator) Allocator.Error!*Vm {
         vm.symbols[i] = s;
     }
     for (0..256) |c| vm.single_characters[c] = try vm.internLatin1(&.{@intCast(c)});
+    vm.regexp_scratch.stopped = &vm.interrupt;
     vm.enterNative();
     vm.ready = true;
     return vm;
 }
 
 pub fn destroy(vm: *Vm) void {
+    const gpa = vm.gpa;
+    vm.release();
+    gpa.destroy(vm);
+}
+
+fn release(vm: *Vm) void {
     const gpa = vm.gpa;
     vm.heap.deinit();
     vm.jit.deinit(gpa);
@@ -179,7 +200,22 @@ pub fn destroy(vm: *Vm) void {
     vm.persistent.deinit(gpa);
     gpa.free(vm.stack);
     gpa.free(vm.frames);
-    gpa.destroy(vm);
+}
+
+pub fn stop(vm: *Vm) void {
+    @atomicStore(bool, &vm.interrupt, true, .seq_cst);
+    @atomicStore(usize, &vm.jit.stack_limit, 0, .seq_cst);
+}
+
+pub inline fn isStopped(vm: *const Vm) bool {
+    return @atomicLoad(bool, &vm.interrupt, .monotonic);
+}
+
+pub inline fn poll(vm: *const Vm) error{Terminated}!void {
+    if (vm.isStopped()) {
+        @branchHint(.cold);
+        return error.Terminated;
+    }
 }
 
 pub fn enterNative(vm: *Vm) void {
@@ -1087,6 +1123,7 @@ pub fn defineOwn(vm: *Vm, o: *Object, key: Value, d: Descriptor) Error!bool {
         }
     }
     if (o.class == .string and (key.isInt() or key == vm.name(.length)) and o.shape.find(key) == null and !(key.isInt() and key.asInt() < o.element_count)) return true;
+    if (o.class == .host and o.shape.find(key) == null and !(key.isInt() and key.asInt() < o.element_count)) return false;
     var flags = current.flags;
     if (d.enumerable) |e| flags.enumerable = e;
     if (d.configurable) |x| flags.configurable = x;
@@ -1541,6 +1578,7 @@ pub fn prototypeFor(vm: *Vm, new_target: Value, fallback: Realm.Intrinsic) Error
 pub fn pushFrame(vm: *Vm, callee: *Object, this: Value, new_target: Value, args: []const Value, is_entry: bool) Error!void {
     const closure = callee.cell(Closure);
     const code = closure.code;
+    try vm.poll();
     if (vm.heap.shouldCollect()) {
         _ = std.mem.doNotOptimizeAway(this);
         std.mem.doNotOptimizeAway(callee);
@@ -1694,6 +1732,7 @@ pub fn runJobs(vm: *Vm) Error!void {
     while (vm.job_index < vm.jobs.items.len) {
         const job = vm.jobs.items[vm.job_index];
         vm.job_index += 1;
+        try vm.poll();
         job.run(vm) catch |err| switch (err) {
             error.JsException => {},
             else => return err,

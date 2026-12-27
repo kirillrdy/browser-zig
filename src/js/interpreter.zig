@@ -577,8 +577,8 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
             .jump => {
                 const offset = i.bc();
                 pc = @intCast(@as(i64, @intCast(pc)) + offset);
-                if (offset < 0 and (vm.heap.shouldCollect() or vm.interrupt)) {
-                    if (vm.interrupt) return error.Terminated;
+                if (offset < 0 and (vm.heap.shouldCollect() or vm.isStopped())) {
+                    try vm.poll();
                     vm.collect();
                 }
                 if (!single and jit.enabled and offset < 0 and jit.warm(vm, code, 1)) {

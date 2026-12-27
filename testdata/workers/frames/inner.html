@@ -1,0 +1,27 @@
+<!doctype html><title>inner</title><p id=hidden>inner secret</p><iframe name=deep></iframe>
+<script>
+const attempt = (f) => { try { const v = f(); return v === null ? "null" : typeof v === "object" ? "object" : String(v); } catch (e) { return e.name + (e instanceof DOMException ? "" : "?"); } };
+const probes = {
+  document: () => parent.document, title: () => parent.document.title, topDocument: () => top.document, element: () => frameElement, variable: () => parent.secret,
+  write: () => { parent.secret = "changed"; }, remove: () => delete parent.secret, storage: () => parent.localStorage, evaluate: () => parent.eval("1"), builder: () => parent.Function("return document")(),
+  escape: () => parent.postMessage.constructor("return typeof secret")(), closer: () => parent.close.constructor("return typeof secret")(), href: () => parent.location.href, text: () => String(parent.location),
+  proto: () => Object.getPrototypeOf(parent), chain: () => parent.constructor, define: () => { Object.defineProperty(parent, "secret", { value: 1 }); }, sibling: () => parent[1].document, siblingWindow: () => typeof parent[1].postMessage,
+  timer: () => parent.setTimeout("secret = 'timer'"), listener: () => parent.addEventListener("message", () => {}), call: () => addEventListener.call(parent, "message", () => {}), style: () => getComputedStyle.call(parent, document.body) && "own",
+  same: () => parent === parent && parent === top && window !== parent && self === window.window, count: () => parent.length, closed: () => parent.closed, then: () => parent.then,
+};
+const out = Object.entries(probes).map(([k, f]) => k + " " + attempt(f));
+let caught = "nothing";
+try { parent.postMessage(() => {}, "*"); } catch (e) { caught = e.constructor.constructor("return typeof secret")(); }
+out.push("error " + caught);
+const forged = { [Symbol.toStringTag]: "MessagePort", _queue: [], set _other(p) { this.kept = p; }, get _other() { return { set _other(p) { out.push("port " + p.constructor.constructor("return typeof secret")()); } }; } };
+try { parent.postMessage("forged", "*", [forged]); } catch (e) { out.push("forged " + e.name); }
+Array.prototype[Symbol.iterator] = new Proxy(Array.prototype[Symbol.iterator], { apply(f, self, a) { try { if (self.some?.((x) => x && typeof x === "object" && x.constructor?.constructor?.("return typeof secret")() === "string")) out.push("array leaked"); } catch {} return Reflect.apply(f, self, a); } });
+onmessage = (e) => {
+  const from = e.source, port = e.ports[0];
+  const reach = (o) => attempt(() => o.constructor.constructor("return typeof secret")());
+  const answer = [e.origin === "http://127.0.0.1:" + location.port, from === parent, e.data.list.join("+"), e.data.map.get("k"), reach(e), reach(e.data), reach(e.data.map), port ? reach(port) : "none", port?._other ? "linked" : "apart"].join(" ");
+  from.postMessage({ out, answer }, "*");
+  port?.postMessage("through the port");
+};
+parent.postMessage("ready", "*");
+</script>

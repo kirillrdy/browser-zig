@@ -57,7 +57,7 @@ fn isLive(i: *const Input, page: *const Page) bool {
     return false;
 }
 
-fn forgetDead(i: *Input) void {
+pub fn forgetDead(i: *Input) void {
     inline for (.{ "over", "pressed", "focused" }) |name| {
         if (@field(i, name)) |p| if (!i.isLive(p)) {
             @field(i, name) = null;
@@ -82,6 +82,33 @@ fn forgetDead(i: *Input) void {
     if (i.anchor) |a| if (!(if (a == .point) a.point.node else a.field.node).isConnected()) {
         i.anchor = null;
     };
+}
+
+pub fn pause(i: *Input) Error!void {
+    try i.leave();
+    if (i.pressed) |page| if (i.isLive(page)) if (page.document.active) |n| {
+        page.document.active = null;
+        try page.stateChanged(n);
+    };
+    i.pressed = null;
+    i.buttons = 0;
+    i.engine.capture.is_down = false;
+    i.engine.capture.forget();
+    i.menu = null;
+    i.forgetDead();
+    try i.tellFocus("blur");
+}
+
+pub fn unpause(i: *Input) Error!void {
+    try i.tellFocus("focus");
+}
+
+fn tellFocus(i: *Input, name: []const u8) Error!void {
+    _ = i.begin() orelse return;
+    const page = i.focusedPage() orelse return;
+    if (page.document.focused) |n| _ = try events.fire(page, try b.wrap(n), "FocusEvent", name, .{ .composed = true });
+    if (i.isLive(page)) _ = try events.fire(page, .object(page.window.?), "FocusEvent", name, .{});
+    try i.engine.checkpoint();
 }
 
 fn dismissNotice(i: *Input) void {
@@ -296,6 +323,7 @@ pub fn press(i: *Input, button: Button) Error!void {
     i.clicks = if (now - i.last_click.at < 400 and close) i.clicks + 1 else 1;
     i.last_click = .{ .at = now, .x = p[0], .y = p[1] };
     const spot = (try locate(top, p[0], p[1])) orelse return;
+    i.engine.tabs.activated_by = spot.page.id;
     i.pressed = spot.page;
     i.pressed_node = spot.node;
     i.anchor = null;
@@ -492,7 +520,9 @@ pub fn release(i: *Input, button: Button) Error!void {
     while (target) |n| : (target = n.flatParent()) if (n.data == .element and holds(n, from)) break;
     const n = target orelse return i.engine.checkpoint();
     const at: Spot = .{ .page = spot.page, .node = n, .x = spot.x, .y = spot.y };
+    defer i.engine.tabs.wanted = .usual;
     if (button == .left) {
+        if (i.modifiers.ctrl) i.wantTab();
         if (!isDisabledControl(n)) {
             const allowed = try i.mouse(at, "click", 0, i.clicks, null, true);
             if (allowed and slid == null and n == from and n.isConnected() and i.isLive(spot.page) and hasControls(n)) switch (try partOf(spot.page, n, spot.x, spot.y)) {
@@ -502,8 +532,18 @@ pub fn release(i: *Input, button: Button) Error!void {
             };
             if (i.clicks == 2 and n.isConnected() and i.isLive(spot.page)) _ = try i.mouse(at, "dblclick", 0, 2, null, true);
         }
-    } else _ = try i.mouse(at, "auxclick", code, 1, null, true);
+    } else {
+        const allowed = try i.mouse(at, "auxclick", code, 1, null, true);
+        if (allowed and button == .middle and i.isLive(spot.page) and n.isConnected()) if (linkAt(n)) |link| {
+            i.wantTab();
+            try spot.page.followLink(link);
+        };
+    }
     try i.engine.checkpoint();
+}
+
+fn wantTab(i: *Input) void {
+    i.engine.tabs.wanted = if (i.modifiers.shift) .foreground else .background;
 }
 
 fn holds(n: *const Node, inner: *const Node) bool {
@@ -588,7 +628,10 @@ pub fn key(i: *Input, code: u32, pressed: bool, repeat: bool) Error!bool {
     _ = i.begin() orelse return false;
     if (pressed) i.dismissNotice();
     const page = i.focusedPage() orelse return false;
-    if (pressed) i.engine.activated_at = i.engine.now();
+    if (pressed) {
+        i.engine.activated_at = i.engine.now();
+        i.engine.tabs.activated_by = page.id;
+    }
     if (pressed) if (i.menu) |n| {
         if (try i.menuKey(n, code)) return true;
     };
@@ -712,6 +755,8 @@ fn keyDefault(i: *Input, page: *Page, code: u32, info: keys.Info) Error!bool {
     if (focused) |n| {
         if (code == keys.enter or code == keys.keypad_enter) {
             if (n.isTag(.a) or n.isTag(.button) or n.isTag(.summary)) {
+                if (m.ctrl) i.wantTab();
+                defer i.engine.tabs.wanted = .usual;
                 _ = try activation.click(n, true);
                 return true;
             }

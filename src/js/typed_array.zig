@@ -240,6 +240,14 @@ fn allocate(vm: *Vm, length: usize, max: ?usize, prototype: *Object, shared: boo
     return vm.newCellObject(prototype, .array_buffer, b);
 }
 
+pub fn adoptBuffer(vm: *Vm, memory: []align(8) u8, length: usize, max_length: ?usize) Error!*Object {
+    errdefer vm.gpa.free(memory);
+    const b = try vm.heap.create(Buffer);
+    b.* = .{ .memory = memory, .length = length, .max_length = max_length };
+    vm.heap.external(memory.len);
+    return vm.newCellObject(vm.realm.get(.array_buffer_prototype), .array_buffer, b);
+}
+
 pub fn borrowedBuffer(vm: *Vm, memory: []align(8) u8, owner: *anyopaque) Error!*Object {
     const b = try vm.heap.create(Buffer);
     b.* = .{ .memory = memory, .length = memory.len, .owner = owner };

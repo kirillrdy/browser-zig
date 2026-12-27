@@ -14,6 +14,7 @@ const url_parser = @import("url.zig");
 const activation = @import("activation.zig");
 const pointer = @import("pointer.zig");
 const events = @import("events.zig");
+const links = @import("window_links.zig");
 const tree = @import("tree.zig");
 const forms = @import("forms.zig");
 const nodes = @import("nodes.zig");
@@ -762,8 +763,9 @@ fn anchorPart(vm: *Vm, c: *const Call) Error!Value {
 fn contentDocument(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     const page: *Page = @ptrCast(@alignCast((n.state orelse return .null).frame orelse return .null));
-    if (c.native().magic == 1) return .object(page.window.?);
-    return b.wrap(page.document.root);
+    const viewer = b.pageOf(vm);
+    if (c.native().magic == 1) return links.windowOf(viewer, page);
+    return if (try links.mayTouch(viewer, page)) b.wrap(page.document.root) else .null;
 }
 
 fn templateContent(vm: *Vm, c: *const Call) Error!Value {

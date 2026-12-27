@@ -443,8 +443,15 @@
     }
   }
   tag(Response);
-  const { seal, unseal, isSealed, stamp, stampOf, hasStamp } = host.vault(() => {
-    let seal, unseal, isSealed, stamp, stampOf, hasStamp;
+  const { seal, unseal, isSealed, stamp, stampOf, hasStamp, portId, setPortId } = host.vault(() => {
+    let seal, unseal, isSealed, stamp, stampOf, hasStamp, portId, setPortId;
+    class PortId extends (function (o) { return o; }) {
+      #id;
+      static {
+        portId = (o) => (#id in o ? o.#id : 0);
+        setPortId = (o, id) => { if (!(#id in o)) new PortId(o); o.#id = id; };
+      }
+    }
     class Stamp extends (function (o) { return o; }) {
       #content;
       constructor(o, content) { super(o); this.#content = content; }
@@ -462,7 +469,7 @@
         isSealed = (s) => #content in s;
       }
     }
-    return { seal, unseal, isSealed, stamp, stampOf, hasStamp };
+    return { seal, unseal, isSealed, stamp, stampOf, hasStamp, portId, setPortId };
   });
   const pack = (o) => {
     if (isSealed(o)) return ["Sealed", unseal(o)];
@@ -564,31 +571,56 @@
   tag(XMLHttpRequest);
 
   const portsOf = (options) => [...(Array.isArray(options) ? options : options?.transfer ?? [])].filter((p) => Object.prototype.toString.call(p) === "[object MessagePort]");
+  const buffersOf = (options) => [...(Array.isArray(options) ? options : options?.transfer ?? [])].filter((v) => isA(v, "ArrayBuffer"));
+  const farPorts = new Map();
   class MessagePort extends EventTarget {
     _other = null; _started = false; _queue = []; _moved = null; #handler = null;
-    postMessage(data, options) { if (this._other) host.task(deliver, [this, clone(data, options), portsOf(options)]); }
-    start() { if (this._started) return; this._started = true; const q = this._queue; this._queue = []; for (const m of q) host.task(() => this._receive(...m)); }
-    close() { this._other = null; }
+    postMessage(data, options) {
+      const ports = portsOf(options), id = portId(this);
+      if (ports.includes(this)) throw new DOMException("Failed to execute 'postMessage' on 'MessagePort': Port at index 0 contains the source port.", "DataCloneError");
+      if (id) return host.portSend(id, data, buffersOf(options), ports);
+      const copy = clone(data, options), to = this._other;
+      if (to) to._accept(copy, ports);
+    }
+    start() {
+      if (this._started) return;
+      this._started = true;
+      if (portId(this)) host.portStart(portId(this)); else for (const _ of this._queue) host.task(() => this._next());
+    }
+    close() { const id = portId(this); if (id) { host.portClose(id); farPorts.delete(id); setPortId(this, 0); } this._other = null; }
     get onmessage() { return this.#handler; }
     set onmessage(f) { this.#handler = f; this.start(); }
-    _receive(data, ports) {
-      if (this._moved) return this._moved._receive(data, ports);
-      if (!this._started) { this._queue.push([data, ports]); return; }
-      if (!host.isLive(window)) return;
-      const e = new MessageEvent("message", { data: clone(data), ports: ports.map(adopt) });
+    _accept(data, ports) { this._queue.push([data, ports]); if (this._started) host.task(() => this._next()); }
+    _next() { const m = this._queue.shift(); if (m && host.isLive(window)) this._dispatch(clone(m[0]), m[1].map(adopt)); }
+    _attach(id) { setPortId(this, id); host.portMove(id); farPorts.set(id, this); this._other = null; if (this._started) host.portStart(id); }
+    _dispatch(data, ports) {
+      const e = new MessageEvent("message", { data, ports });
       if (typeof this.#handler === "function") this.#handler.call(this, e);
       this.dispatchEvent(e);
     }
   }
-  const deliver = ([from, data, ports]) => from._other?._receive(data, ports);
   const adopt = (port) => {
     while (port._moved) port = port._moved;
     if (port instanceof MessagePort) return port;
-    const own = new MessagePort();
-    own._other = port._other; own._queue = port._queue; port._moved = own;
+    const own = new MessagePort(), id = portId(port);
+    if (id) { setPortId(port, 0); own._attach(id); }
+    own._other = port._other; own._queue = port._queue; port._queue = []; port._moved = own;
     if (own._other) own._other._other = own;
     return own;
   };
+  const portLeaves = (port) => {
+    while (port._moved) port = port._moved;
+    const id = portId(port), other = port._other;
+    if (id) { setPortId(port, 0); farPorts.delete(id); return id; }
+    const pair = host.portPair(), near = pair[0], far = pair[1], queue = port._queue;
+    if (other) other._attach(far);
+    port._other = null; port._queue = [];
+    for (let i = 0; i < queue.length; i++) host.portSend(far, queue[i][0], [], queue[i][1]);
+    if (!other) host.portClose(far);
+    return near;
+  };
+  const portArrives = (id) => { const port = new MessagePort(); port._attach(id); return port; };
+  const portReady = (id) => { const m = host.portTake(id), port = farPorts.get(id); if (m && port) port._dispatch(m[0], m[1]); };
   tag(MessagePort);
   class MessageChannel {
     port1 = new MessagePort(); port2 = new MessagePort();
@@ -602,15 +634,18 @@
       super(); this.name = String(name);
       this.#entry = { name: this.name, isLive: () => host.isLive(window), receive: (data) => host.task(() => { if (channels().has(this.#entry)) this.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: window.origin })); }) };
       channels().add(this.#entry);
+      host.channelOpen(this.name);
     }
     postMessage(data) {
       const all = channels();
       if (!all.has(this.#entry)) throw new DOMException("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", "InvalidStateError");
       data = clone(data);
       for (const c of [...all]) if (!c.isLive()) all.delete(c); else if (c !== this.#entry && c.name === this.name) c.receive(data);
+      host.channelPost(this.name, data);
     }
-    close() { channels().delete(this.#entry); }
+    close() { if (channels().delete(this.#entry)) host.channelClose(this.name); }
   }
+  const broadcastArrived = (name, given) => { const all = channels(); for (const c of [...all]) if (!c.isLive()) all.delete(c); else if (c.name === name) c.receive(given[0]); };
   handler(BroadcastChannel, "message", "messageerror");
   tag(BroadcastChannel);
   const constants = (c, names) => names.forEach((name, value) => { for (const o of [c, c.prototype]) Object.defineProperty(o, name, { value, enumerable: true }); });
@@ -721,10 +756,11 @@
     Object.defineProperty(window, name, { configurable: true, enumerable: true, get() { if (!storage) { const map = host[name](); if (name === "localStorage") saved.add(map); storage = makeStorage(map); } return storage; } });
   }
 
-  const siteWrite = (area, ops, generation) => {
+  const siteWrite = (area, ops, generation, expected) => {
     let settle;
     const done = new Promise((resolve, reject) => (settle = (ok) => { if (ok) resolve(); else reject(new DOMException("The data could not be saved.", "UnknownError")); }));
-    const state = host.siteWrite(area, ops, false, settle, generation);
+    const state = host.siteWrite(area, ops, false, settle, generation, undefined, expected);
+    if (state === 3) return null;
     if (state === 0) throw new DOMException("Quota exceeded.", "QuotaExceededError");
     if (state === 1) settle(true);
     return done;
@@ -2092,6 +2128,7 @@
     setDragImage() {}
   });
 
+  let databaseHooks;
   {
   const slot = Symbol("indexedDB");
   let mayMakeDatabase = false;
@@ -2207,20 +2244,35 @@
 
   const databases = () => host.databases();
   const loadedValue = (r) => { if (r.from) { r.value = host.siteRead(r.from.area, ["r", r.from.id, r.key]); r.from = undefined; } return r.value; };
-  const newDatabase = (name) => { const area = "db:" + name; return { name, area, generation: host.siteGeneration(area), version: 0, nextId: 1, stores: new Map(), connections: [], transactions: [], waiting: [], busy: null }; };
-  const readDatabase = (name) => {
-    const data = newDatabase(name), saved = host.siteRead(data.area, ["m"]);
-    if (!saved) return null;
-    data.version = saved.version; data.nextId = saved.nextId;
-    for (const { indexes, ...x } of saved.stores) {
-      const s = { ...x, area: data.area, next: host.siteRead(data.area, ["g", x.id]) ?? 1, records: [], indexes: new Map(indexes.map((i) => [i.name, { ...i }])), revision: 0 };
-      s.records = host.siteKeys(data.area, ["r", s.id]).map((key) => ({ key, value: undefined, from: s }));
-      data.stores.set(s.name, s);
-    }
-    return data;
+  const newDatabase = (name) => { const area = "db:" + name; return { name, area, generation: 0, seen: undefined, version: 0, nextId: 1, stores: new Map(), connections: [], transactions: [], waiting: [], busy: null }; };
+  const grants = new Map();
+  let nextGrant = 1;
+  const lockIn = (holder, area, isWriting, stores, granted) => {
+    holder.lock = nextGrant++;
+    if (host.databaseLock(area, holder.lock, isWriting, stores)) granted(); else grants.set(holder.lock, granted);
   };
-  const databaseNamed = (name) => { const all = databases(); let data = all.get(name); if (!data && (data = readDatabase(name))) all.set(name, data); return data; };
+  const unlockIn = (holder, area) => { if (!holder.lock) return; grants.delete(holder.lock); host.databaseUnlock(area, holder.lock); holder.lock = 0; };
+  const refreshStore = (s) => {
+    const seen = host.databaseRevision(s.area, s.id);
+    if (s.seen === seen) return;
+    s.seen = seen; s.revision++;
+    s.next = host.siteRead(s.area, ["g", s.id]) ?? 1;
+    s.records = host.siteKeys(s.area, ["r", s.id]).map((key) => ({ key, value: undefined, from: s }));
+  };
+  const refreshDatabase = (data) => {
+    const seen = host.databaseRevision(data.area, 0), generation = host.siteGeneration(data.area);
+    if (data.seen === seen && data.generation === generation) return;
+    const saved = host.siteRead(data.area, ["m"]);
+    data.seen = seen; data.generation = generation; data.version = saved?.version ?? 0; data.nextId = saved?.nextId ?? 1; data.stores = new Map();
+    for (const { indexes, ...x } of saved?.stores ?? []) data.stores.set(x.name, { ...x, area: data.area, next: 1, records: [], indexes: new Map(indexes.map((i) => [i.name, { ...i }])), revision: 0, seen: undefined });
+  };
   const describeDatabase = ({ version, nextId, stores }) => ({ version, nextId, stores: [...stores.values()].map(({ id, name, keyPath, autoIncrement, indexes }) => ({ id, name, keyPath, autoIncrement, indexes: [...indexes.values()].map(({ name, keyPath, unique, multiEntry }) => ({ name, keyPath, unique, multiEntry })) })) });
+  const openConnections = (data) => {
+    const all = data.connections;
+    data.connections = all.filter((c) => c.isLive() && !(c.closing && !data.transactions.some((t) => t.db === c.object && t.state !== "finished" && t.isLive())));
+    for (const c of all) if (!data.connections.includes(c) && c.isLive()) c.disconnect();
+    return data.connections;
+  };
   const isWaiting = (t) => t.state === "waiting" && t.isLive();
   const schedule = (data) => {
     data.transactions = data.transactions.filter((t) => t.state !== "finished" && (t.isLive() || (t.state === "running" && !t.sealed && t.undo(), false)));
@@ -2228,8 +2280,9 @@
     for (const t of data.transactions) {
       const blocked = held.some((o) => (o.mode !== "readonly" || t.mode !== "readonly") && o.scope.some((n) => t.scope.includes(n)));
       held.push(t);
-      if (isWaiting(t) && !blocked) { t.state = "running"; t.wake(); }
+      if (isWaiting(t) && !blocked) { t.state = "asking"; t.acquire(); }
     }
+    openConnections(data);
   };
   const fireAt = (path, type, init) => {
     const e = new Event(type, init);
@@ -2288,6 +2341,11 @@
       db, data, scope, mode, durability, state: "waiting", active: true, committing: false, sealed: false, ops: [], error: null, queue: [], objects: new Map(), object: null,
       isLive: () => host.isLive(window),
       wake: () => host.task(step),
+      acquire: () => lockIn(t, data.area, mode !== "readonly", scope.map((n) => data.stores.get(n)?.id ?? 0), () => {
+        if (t.state !== "asking") return unlockIn(t, data.area);
+        for (const n of scope) if (data.stores.has(n)) refreshStore(data.stores.get(n));
+        t.state = "running"; t.wake();
+      }),
       touch(store) { if (!saved.has(store)) saved.set(store, { records: store.records.slice(), next: store.next, name: store.name, indexes: new Map(store.indexes) }); store.revision++; },
       undo() {
         for (const [store, old] of saved) { Object.assign(store, old); store.revision++; }
@@ -2298,6 +2356,7 @@
         t.error = error; t.active = false;
         t.undo();
         t.state = "finished";
+        unlockIn(t, data.area);
         for (const r of t.queue.splice(0)) host.task(() => { Object.assign(r.request[slot], { done: true, result: undefined, error: new DOMException("The transaction was aborted.", "AbortError") }); fireAt([r.request, t.object, db], "error", { bubbles: true, cancelable: true }); });
         host.task(() => { fireAt([t.object, db], "abort", { bubbles: true }); schedule(data); finished?.(false); });
       },
@@ -2310,14 +2369,17 @@
     };
     if (mode === "versionchange") t.before = { stores: new Map(data.stores), version: data.version };
     t.object = makeIdb(IDBTransaction, t);
-    const complete = () => { t.state = "finished"; host.task(() => { fireAt([t.object], "complete"); schedule(data); finished?.(true); }); };
+    const complete = () => { t.state = "finished"; unlockIn(t, data.area); host.task(() => { fireAt([t.object], "complete"); schedule(data); finished?.(true); }); };
     const commit = () => {
       t.active = false;
       for (const [store, old] of saved) if (store.next !== old.next && data.stores.get(store.name) === store) t.ops.push(1, ["g", store.id], store.next);
       if (mode === "versionchange") t.ops.push(1, ["m"], describeDatabase(data));
       if (!t.ops.length) return complete();
       t.committing = true;
-      const state = host.siteWrite(data.area, t.ops.splice(0), durability === "strict", (ok) => { if (ok) complete(); else t.abort(new DOMException("The transaction could not be saved.", "UnknownError")); }, data.generation);
+      const changed = mode === "versionchange" ? [...data.stores.values()] : [...saved.keys()];
+      const state = host.siteWrite(data.area, t.ops.splice(0), durability === "strict", (ok) => { if (ok) complete(); else t.abort(new DOMException("The transaction could not be saved.", "UnknownError")); }, data.generation, mode === "versionchange" ? [0, ...changed.map((s) => s.id)] : changed.map((s) => s.id));
+      for (const s of changed) s.seen = host.databaseRevision(data.area, s.id);
+      if (mode === "versionchange") data.seen = host.databaseRevision(data.area, 0);
       if (state === 0) t.abort(new DOMException("The transaction was aborted due to exceeding the storage quota.", "QuotaExceededError"));
       else if (state === 1) complete();
       else t.sealed = true;
@@ -2578,7 +2640,7 @@
       name = String(name);
       if (data.stores.has(name)) idbError("ConstraintError", "An object store with the specified name already exists.");
       if (autoIncrement && (keyPath === "" || Array.isArray(keyPath))) idbError("InvalidAccessError", "The autoIncrement option was set but the keyPath option was empty or an array.");
-      const s = { id: data.nextId++, area: data.area, name, keyPath, autoIncrement, next: 1, records: [], indexes: new Map(), revision: 0 };
+      const s = { id: data.nextId++, area: data.area, name, keyPath, autoIncrement, next: 1, records: [], indexes: new Map(), revision: 0, seen: undefined };
       data.stores.set(name, s);
       t.ops.push(1, ["g", s.id], 1);
       return storeObject(t.object, s);
@@ -2591,11 +2653,10 @@
       data.stores.delete(s.name);
       t.ops.push(3, ["r", s.id], 0, 2, ["g", s.id], 0);
     }
-    close() { const s = this[slot]; if (s.closing) return; s.closing = true; wakeDatabase(s.data); }
+    close() { const s = this[slot]; if (s.closing) return; s.closing = true; openConnections(s.data); wakeDatabase(s.data); }
   }
   handler(IDBDatabase, "abort", "close", "error", "versionchange");
   tag(IDBDatabase);
-  const openConnections = (data) => (data.connections = data.connections.filter((c) => c.isLive() && !(c.closing && !data.transactions.some((t) => t.db === c.object && t.state !== "finished" && t.isLive()))));
   const wakeDatabase = (data) => host.task(() => runOpen(data));
   const runOpen = (data) => {
     data.waiting = data.waiting.filter((w) => w.isLive());
@@ -2603,21 +2664,46 @@
     if (!data.busy && data.waiting.length) data.waiting[0].run();
   };
   const enqueueOpen = (data, run) => {
-    const entry = { isLive: () => host.isLive(window), run, asked: false };
+    const entry = {
+      isLive: () => host.isLive(window), asked: false, state: 0, lock: 0,
+      run() {
+        if (entry.state === 2) return run();
+        if (entry.state === 1) return;
+        entry.state = 1;
+        lockIn(entry, data.area, true, [0xffffffff], () => { entry.state = 2; refreshDatabase(data); runOpen(data); });
+      },
+    };
     data.waiting.push(entry);
     host.task(() => runOpen(data));
-    const done = () => { data.waiting = data.waiting.filter((w) => w !== entry); data.busy = null; for (const w of data.waiting) { w.run === run || host.task(() => runOpen(data)); break; } };
+    const done = () => { data.waiting = data.waiting.filter((w) => w !== entry); data.busy = null; unlockIn(entry, data.area); if (data.waiting.length) host.task(() => runOpen(data)); };
     return { entry, done };
   };
   const clearWay = (data, entry, request, newVersion) => {
-    const others = openConnections(data);
-    if (!others.length) return true;
+    const isClear = () => !openConnections(data).length && !host.databaseOthers(data.area);
+    if (isClear()) return true;
     if (!entry.asked) {
+      let isBlocked = false;
       entry.asked = true;
-      for (const c of others) if (!c.closing) c.versionChange(data.version, newVersion);
-      host.task(() => { if (openConnections(data).length) request.dispatchEvent(new IDBVersionChangeEvent("blocked", { oldVersion: data.version, newVersion })); else runOpen(data); });
+      for (const c of data.connections) if (!c.closing) c.versionChange(data.version, newVersion);
+      host.databaseAsk(data.area, data.version, newVersion);
+      entry.check = () => {
+        if (isClear()) return runOpen(data);
+        if (isBlocked || host.databaseUnanswered(data.area)) return;
+        isBlocked = true;
+        request.dispatchEvent(new IDBVersionChangeEvent("blocked", { oldVersion: data.version, newVersion }));
+      };
+      host.task(entry.check);
     }
     return false;
+  };
+  const dataIn = (area) => [...databases().values()].find((d) => d.area === area);
+  databaseHooks = {
+    databaseLocked(id) { const f = grants.get(id); grants.delete(id); f?.(); },
+    databaseUpgrade(area, oldVersion, newVersion) {
+      for (const c of dataIn(area)?.connections ?? []) if (!c.closing) c.versionChange(oldVersion, newVersion);
+      host.task(() => host.databaseTold(area));
+    },
+    databaseFreed(area) { dataIn(area)?.waiting[0]?.check?.(); },
   };
   const settle = (request, result, error, event) => { Object.assign(request[slot], { done: true, result, error }); request.dispatchEvent(event ?? new Event(error ? "error" : "success", error ? { bubbles: true, cancelable: true } : undefined)); };
   const checkOrigin = () => { if (location.origin === "null" && location.protocol !== "file:") idbError("SecurityError", "The database cannot be used from an opaque origin."); };
@@ -2627,23 +2713,26 @@
       checkOrigin();
       name = String(name);
       const all = databases(), request = makeIdb(IDBOpenDBRequest, { source: null, transaction: null, done: false, error: null });
-      const data = databaseNamed(name) ?? newDatabase(name);
+      const data = all.get(name) ?? newDatabase(name);
       all.set(name, data);
       const { entry, done } = enqueueOpen(data, () => {
         const wanted = version ?? (data.version || 1);
         if (wanted < data.version) { done(); return settle(request, undefined, new DOMException(`The requested version (${wanted}) is less than the existing version (${data.version}).`, "VersionError")); }
         if (wanted > data.version && !clearWay(data, entry, request, wanted)) return;
         all.set(name, data);
-        const c = { data, version: wanted, closing: false, upgrade: null, object: null, isLive: () => host.isLive(window), versionChange: (oldVersion, newVersion) => host.task(() => { if (!c.closing) c.object.dispatchEvent(new IDBVersionChangeEvent("versionchange", { oldVersion, newVersion })); }) };
+        const c = { id: nextGrant++, disconnect: () => host.databaseDisconnect(data.area, c.id), data, version: wanted, closing: false, upgrade: null, object: null, isLive: () => host.isLive(window), versionChange: (oldVersion, newVersion) => host.task(() => { if (!c.closing) c.object.dispatchEvent(new IDBVersionChangeEvent("versionchange", { oldVersion, newVersion })); }) };
         const db = (c.object = makeIdb(IDBDatabase, c));
         data.connections.push(c);
+        host.databaseConnect(data.area, c.id);
         if (wanted === data.version) { done(); return settle(request, db, null); }
         const oldVersion = data.version;
+        for (const s of data.stores.values()) refreshStore(s);
         const t = (c.upgrade = beginTransaction(db, data, [], "versionchange", (ok) => {
           request[slot].transaction = null; c.upgrade = null;
           if (ok && !c.closing) { done(); return settle(request, db, null); }
           c.closing = true;
           if (!ok) c.version = oldVersion;
+          openConnections(data);
           if (!data.version) all.delete(name);
           done();
           settle(request, undefined, new DOMException("The connection was closed or the version change was aborted.", "AbortError"));
@@ -2661,7 +2750,8 @@
       checkOrigin();
       name = String(name);
       const all = databases(), request = makeIdb(IDBOpenDBRequest, { source: null, transaction: null, done: false, error: null });
-      const data = databaseNamed(name) ?? newDatabase(name);
+      const data = all.get(name) ?? newDatabase(name);
+      all.set(name, data);
       const { entry, done } = enqueueOpen(data, () => {
         if (!clearWay(data, entry, request, null)) return;
         const oldVersion = data.version;
@@ -2673,14 +2763,16 @@
         };
         if (!oldVersion) return finish();
         data.busy = () => host.isLive(window);
-        if (host.siteWrite(data.area, [3, [], 0], false, finish, data.generation) !== 2) finish();
+        const state = host.siteWrite(data.area, [3, [], 0], false, finish, data.generation, [0]);
+        data.seen = undefined;
+        if (state !== 2) finish();
       });
       return request;
     }
     async databases() {
       checkOrigin();
-      const all = databases(), out = [...all.values()].filter((d) => d.version).map(({ name, version }) => ({ name, version }));
-      for (const name of host.siteNames()) if (!all.has(name)) { const version = host.siteRead("db:" + name, ["m"])?.version; if (version) out.push({ name, version }); }
+      const out = [];
+      for (const name of host.siteNames()) { const version = host.siteRead("db:" + name, ["m"])?.version; if (version) out.push({ name, version }); }
       return out;
     }
     cmp(a, b) { return compareKeys(validKey(a), validKey(b)); }
@@ -3980,13 +4072,18 @@
   };
   const newCache = (id, all) => { const list = []; list.id = id; list.next = 1; list.generation = all.generation; return list; };
   const allCaches = () => {
-    const all = host.cacheStorage();
-    if (all.next !== undefined) return all;
-    all.next = 1; all.generation = host.siteGeneration("caches");
-    const lost = host.siteKeys("caches", ["o"]).flatMap((id) => [3, ["e", id], 0, 3, ["b", id], 0, 2, ["o", id], 0]);
-    if (lost.length) siteWrite("caches", lost, all.generation).catch(() => {});
+    const all = host.cacheStorage(), revision = host.databaseRevision("caches", 0);
+    if (all.next !== undefined && all.revision === revision) return all;
+    const known = new Map([...all.values()].map((list) => [list.id, list]));
+    all.clear();
+    all.next = 1; all.generation = host.siteGeneration("caches"); all.revision = revision;
+    if (host.databaseClaim("caches")) {
+      const lost = host.siteKeys("caches", ["o"]).flatMap((id) => [3, ["e", id], 0, 3, ["b", id], 0, 2, ["o", id], 0]);
+      if (lost.length) siteWrite("caches", lost, all.generation).catch(() => {});
+    }
     for (const id of host.siteKeys("caches", ["c"])) {
-      const list = newCache(id, all);
+      const list = known.get(id) ?? newCache(id, all);
+      list.length = 0; list.generation = all.generation;
       for (const n of host.siteKeys("caches", ["e", id])) { const meta = host.siteRead("caches", ["e", id, n]); list.next = n + 1; if (meta) list.push({ ...meta, id: n }); }
       all.set(host.siteRead("caches", ["c", id]), list);
       all.next = id + 1;
@@ -4009,7 +4106,13 @@
     if (body === undefined) return undefined;
     return entry.has === 2 ? makeResponse({ ...entry.response, hidden: body }, null) : makeResponse(entry.response, body);
   };
+  const change = (list, ops) => {
+    const all = host.cacheStorage(), expected = all.revision, done = siteWrite("caches", ops, list.generation, expected);
+    if (done) all.revision = (expected + 1) >>> 0;
+    return done;
+  };
   const storeEntries = async (list, entries) => {
+    allCaches();
     let next = list.next, kept = [...list];
     const ops = [];
     for (const { meta, body } of entries) {
@@ -4021,17 +4124,19 @@
       ops.push(1, ["e", list.id, id], meta);
       if (meta.has === 2) ops.push(4, ["b", list.id, id], body); else if (meta.has) ops.push(1, ["b", list.id, id], body);
     }
-    const done = siteWrite("caches", ops, list.generation);
+    const done = change(list, ops);
+    if (!done) return storeEntries(list, entries);
     list.next = next;
     list.splice(0, list.length, ...kept);
     await done;
   };
   const cacheable = (request) => { if (!/^https?:/i.test(request.url)) throw new TypeError(`Request scheme '${request.url.split(":")[0]}' is unsupported`); if (request.method !== "GET") throw new TypeError(`Request method '${request.method}' is unsupported`); return request; };
   class Cache {
-    #entries;
-    constructor(key, entries) { guard(key); this.#entries = entries; }
-    async match(request, options) { const r = asRequest(request), e = this.#entries.find((x) => matches(x, r, options)); return e && revive(this.#entries, e); }
-    async matchAll(request, options) { const r = request === undefined ? null : asRequest(request); return this.#entries.filter((x) => !r || matches(x, r, options)).map((x) => revive(this.#entries, x)).filter(Boolean); }
+    #list;
+    constructor(key, entries) { guard(key); this.#list = entries; }
+    get #entries() { allCaches(); return this.#list; }
+    async match(request, options) { const r = asRequest(request), all = this.#entries, e = all.find((x) => matches(x, r, options)); return e && revive(all, e); }
+    async matchAll(request, options) { const r = request === undefined ? null : asRequest(request), all = this.#entries; return all.filter((x) => !r || matches(x, r, options)).map((x) => revive(all, x)).filter(Boolean); }
     async put(request, response) { const r = cacheable(asRequest(request)); if (!(response instanceof Response)) throw new TypeError("Failed to execute 'put' on 'Cache': parameter 2 is not of type 'Response'."); await storeEntries(this.#entries, [await cacheEntry(r, response)]); }
     async add(request) { return this.addAll([request]); }
     async addAll(requests) {
@@ -4042,7 +4147,8 @@
     async delete(request, options) {
       const r = asRequest(request), list = this.#entries, gone = list.filter((e) => matches(e, r, options));
       if (!gone.length) return false;
-      const done = siteWrite("caches", gone.flatMap((e) => [2, ["e", list.id, e.id], 0, 2, ["b", list.id, e.id], 0]), list.generation);
+      const done = change(list, gone.flatMap((e) => [2, ["e", list.id, e.id], 0, 2, ["b", list.id, e.id], 0]));
+      if (!done) return this.delete(r, options);
       list.splice(0, list.length, ...list.filter((e) => !gone.includes(e)));
       await done;
       return true;
@@ -4055,14 +4161,15 @@
     async open(name) {
       const all = allCaches();
       name = String(name);
-      if (!all.has(name)) { const list = newCache(all.next, all), done = siteWrite("caches", [1, ["c", list.id], name], all.generation); all.next++; all.set(name, list); await done; }
+      if (!all.has(name)) { const list = newCache(all.next, all), done = change(all, [1, ["c", list.id], name]); if (!done) return this.open(name); all.next++; all.set(name, list); await done; }
       return new Cache(secret, all.get(name) ?? newCache(all.next++, all));
     }
     async has(name) { return allCaches().has(String(name)); }
     async delete(name) {
       const all = allCaches(), list = all.get(String(name));
       if (!list) return false;
-      const done = siteWrite("caches", [2, ["c", list.id], 0, 1, ["o", list.id], 1], all.generation);
+      const done = change(all, [2, ["c", list.id], 0, 1, ["o", list.id], 1]);
+      if (!done) return this.delete(name);
       all.delete(String(name));
       await done;
       return true;
@@ -4097,12 +4204,12 @@
         if (type === "module" && job.source[0] && !isScript(job.source[1])) job.source = [];
         else if (type === "module" && job.source[0]) job.module = host.registerBlob(job.source[0], "text/javascript");
       }
-      this.#id = host.spawn(job.url, job, true);
-      children.set(this.#id, this);
+      this.#id = host.spawnWorker(job.url, job);
+      if (this.#id) children.set(this.#id, this);
       if (!this.#id) host.task(() => this.dispatchEvent(new Event("error")));
     }
-    postMessage(message, options) { const data = clone(message, options); if (children.has(this.#id)) host.send(this.#id, "dedicatedMessage", [data, portsOf(options)]); }
-    terminate() { children.delete(this.#id); host.terminate(this.#id); }
+    postMessage(message, options) { host.postToWorker(this.#id, message, buffersOf(options), portsOf(options)); }
+    terminate() { children.delete(this.#id); host.stopWorker(this.#id); }
   }
   handler(Worker, "message", "messageerror", "error");
   tag(Worker);
@@ -4113,6 +4220,7 @@
     const waiting = [];
     let isReady = false;
     delete Navigator.prototype.serviceWorker;
+    delete XMLHttpRequest.prototype.responseXML;
     if (!isTrusted) for (const n of ["caches", "Cache", "CacheStorage"]) delete window[n];
     for (const n of ["ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration"]) delete window[n];
     class WorkerGlobalScope extends EventTarget { constructor() { throw new TypeError("Illegal constructor"); } }
@@ -4122,14 +4230,13 @@
     handler(DedicatedWorkerGlobalScope, "message", "messageerror");
     tag(DedicatedWorkerGlobalScope);
     Object.setPrototypeOf(window, DedicatedWorkerGlobalScope.prototype);
-    const receive = ([data, ports]) => EventTarget.prototype.dispatchEvent.call(window, new MessageEvent("message", { data: clone(data), ports: ports.map(adopt) }));
+    const receive = (m) => EventTarget.prototype.dispatchEvent.call(window, new MessageEvent("message", { data: m[0], ports: m[1] }));
     dedicatedMessage = (message) => { if (isReady) receive(message); else waiting.push(message); };
     boot = async (job) => {
-      const tell = (name, a) => host.send(host.ownerId(), name, [host.pageId(), ...a]);
-      const fail = () => { tell("workerFailed", [null]); host.terminate(host.pageId()); };
+      const fail = () => { host.workerFailed(); host.closeWorker(); };
       window.name = job.name;
-      define("postMessage", function postMessage(message, options = undefined) { tell("fromWorker", [clone(message, options), portsOf(options)]); });
-      define("close", function close() { host.terminate(host.pageId()); });
+      define("postMessage", function postMessage(message, options = undefined) { host.postToOwner(message, buffersOf(options), portsOf(options)); });
+      define("close", function close() { host.closeWorker(); });
       define("importScripts", function importScripts(...urls) {
         if (job.type === "module") throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
         for (const url of urls.map(scriptUrl)) {
@@ -4147,6 +4254,7 @@
       if (job.source && !bytes) return fail();
       try { if (job.type === "module") await host.importModule(job.module || job.url); else host.runScript(bytes, job.url); }
       catch (e) { host.report(e); }
+      host.evaluated();
       isReady = true;
       for (const m of waiting.splice(0)) host.task(receive, m);
     };
@@ -4206,7 +4314,9 @@
     }
     tag(Client);
     class WindowClient extends Client {
-      get visibilityState() { return "visible"; }
+      #hidden;
+      constructor(key, info) { super(key, info); this.#hidden = info[4]; }
+      get visibilityState() { return this.#hidden ? "hidden" : "visible"; }
       get focused() { return this.frameType === "top-level"; }
       async focus() { return this; }
       async navigate(url) {
@@ -4395,8 +4505,10 @@
   workerHooks = {
     becomeWorker,
     dedicatedMessage: (m) => dedicatedMessage(m),
-    fromWorker([id, data, ports]) { children.get(id)?.dispatchEvent(new MessageEvent("message", { data: clone(data), ports: ports.map(adopt) })); },
-    workerFailed([id, message, filename]) { children.get(id)?.dispatchEvent(message === null ? new Event("error") : new ErrorEvent("error", { message, filename, cancelable: true })); },
+    fromWorker(id, m) { children.get(id)?.dispatchEvent(new MessageEvent("message", { data: m[0], ports: m[1] })); },
+    workerEnded(id) { children.delete(id); },
+    portLeaves, portArrives, portReady, broadcastArrived,
+    workerFailed(id, message, filename) { children.get(id)?.dispatchEvent(message === null ? new Event("error") : new ErrorEvent("error", { message, filename, cancelable: true })); },
     boot: (job) => boot(job), handleFetch: (a) => handleFetch(a), workerMessage: (a) => workerMessage(a), released: () => released(), visited: () => visited(), revive: (scope) => reviveWorker(scope), expire,
     clientMessage([data, record, origin, ports]) { takeMessage(container, new MessageEvent("message", { data: clone(data), origin, source: workerFor(record), ports: ports.map(adopt) })); },
     controllerChanged() { container.dispatchEvent(new Event("controllerchange")); },
@@ -4517,7 +4629,9 @@
   return {
     ...fontHooks,
     ...workerHooks,
+    ...databaseHooks,
     formEntries,
+    transfers: (options) => [buffersOf(options), portsOf(options)],
     pack, unpack, createWebgl, flushGl, clone, history, loadMedia, updateMedia, controlMedia,
     receive([data, origin, source, ports]) { window.dispatchEvent(new MessageEvent("message", { data, origin, source, ports: portsOf(ports).map(adopt) })); },
     animation(frames, options) {

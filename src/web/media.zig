@@ -319,7 +319,7 @@ fn load(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     const url = try b.string(vm, c.arg(0));
     m.loaded = c.arg(1);
-    if (!@import("../net.zig").mayAccess(m.page.url, url)) {
+    if (!@import("../net.zig").mayAccess(m.page.ownUrl(), url)) {
         try m.page.engine.queueCallback(m.page, m.loaded, .false);
         return .undefined;
     }

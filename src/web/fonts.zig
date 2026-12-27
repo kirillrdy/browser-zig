@@ -60,7 +60,7 @@ fn tryNext(page: *Page, e: *Entry) Error!void {
             },
             .url => |reference| {
                 const url = net.resolve(a, if (e.base.len > 0) e.base else page.base_url, reference) catch continue;
-                if (!net.mayAccess(page.url, url)) continue;
+                if (!net.mayAccess(page.ownUrl(), url)) continue;
                 const load = try a.create(Load);
                 load.* = .{ .page = page, .entry = e };
                 try loading.hold(page, try page.engine.fetch(.{ .url = url, .destination = .font, .mode = .cors, .credentials = .same_origin }, .{ .page = page, .context = load, .notify = arrived }, true));
