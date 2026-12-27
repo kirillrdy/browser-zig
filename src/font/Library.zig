@@ -7,6 +7,7 @@ const Rasterizer = @import("../Rasterizer.zig");
 const AutoHinter = @import("AutoHinter.zig");
 const emoji = @import("emoji.zig");
 const contrast = @import("contrast.zig");
+const WebFonts = @import("WebFonts.zig");
 const png = @import("../image/png.zig");
 
 const Library = @This();
@@ -20,6 +21,11 @@ fallbacks: std.AutoHashMapUnmanaged(u21, *Face) = .empty,
 masks: std.AutoHashMapUnmanaged(MaskKey, Rasterizer.Mask) = .empty,
 pictures: std.AutoHashMapUnmanaged(PictureKey, ?Picture) = .empty,
 contrast_tables: contrast.Tables,
+adopted: std.AutoHashMapUnmanaged([32]u8, Adopted) = .empty,
+adopted_faces: std.AutoHashMapUnmanaged(AdoptedKey, *Face) = .empty,
+
+pub const Adopted = struct { data: []const u8, varies: bool, id: u32 };
+const AdoptedKey = struct { id: u32, weight: u16 };
 
 pub const Face = struct {
     path: []const u8,
@@ -79,7 +85,7 @@ pub const Request = struct {
     italic: bool,
 };
 
-const RequestContext = struct {
+pub const RequestContext = struct {
     pub fn hash(_: RequestContext, r: Request) u64 {
         return std.hash.Wyhash.hash(@as(u64, r.weight) << 1 | @intFromBool(r.italic), r.families);
     }
@@ -117,6 +123,8 @@ pub fn deinit(lib: *Library) void {
     lib.fallbacks.deinit(gpa);
     lib.masks.deinit(gpa);
     lib.pictures.deinit(gpa);
+    lib.adopted.deinit(gpa);
+    lib.adopted_faces.deinit(gpa);
     lib.arena.deinit();
     gpa.destroy(lib);
 }
@@ -286,12 +294,40 @@ fn selectUncached(lib: *Library, request: Request) Allocator.Error!*Face {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n\"'");
         if (trimmed.len > buf.len) continue;
         const family = std.ascii.lowerString(&buf, trimmed);
-        if (try lib.match(family, request)) |f| return f;
-        for (aliases.get(family) orelse continue) |name| if (try lib.match(name, request)) |f| return f;
+        if (try lib.matchFamily(family, request)) |f| return f;
     }
     for (serif_fonts ++ sans_fonts) |name| if (try lib.match(name, request)) |f| return f;
     for (lib.faces.items) |f| if (try lib.load(f)) return f;
     @panic("none of the installed fonts could be read");
+}
+
+pub fn matchFamily(lib: *Library, family: []const u8, request: Request) Allocator.Error!?*Face {
+    if (try lib.match(family, request)) |f| return f;
+    for (aliases.get(family) orelse return null) |name| if (try lib.match(name, request)) |f| return f;
+    return null;
+}
+
+pub fn adopt(lib: *Library, data: []const u8) Allocator.Error!?Adopted {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(data, &hash, .{});
+    if (lib.adopted.get(hash)) |a| return a;
+    const font = TrueType.init(data, .{ .member = 0, .weight = 400 }) catch return null;
+    const file: TrueType.Tables = .{ .file = .{ .bytes = data }, .directory = font.directory };
+    const a: Adopted = .{ .data = try lib.arena.allocator().dupe(u8, data), .varies = file.find("fvar") != null, .id = lib.adopted.count() };
+    try lib.adopted.put(lib.gpa, hash, a);
+    return a;
+}
+
+pub fn adoptedFace(lib: *Library, a: Adopted, weight: u16) Allocator.Error!?*Face {
+    const key: AdoptedKey = .{ .id = a.id, .weight = if (a.varies) weight else 0 };
+    if (lib.adopted_faces.get(key)) |f| return f;
+    const arena = lib.arena.allocator();
+    var font = TrueType.init(a.data, .{ .member = 0, .weight = @floatFromInt(weight) }) catch return null;
+    try font.prepareAdvances(arena);
+    const face = try arena.create(Face);
+    face.* = .{ .path = "", .member = 0, .family = "", .weight = weight, .italic = false, .index = (1 << 24) + lib.adopted_faces.count(), .state = .{ .loaded = font } };
+    try lib.adopted_faces.put(lib.gpa, key, face);
+    return face;
 }
 
 fn match(lib: *Library, family: []const u8, request: Request) Allocator.Error!?*Face {
@@ -321,7 +357,7 @@ fn load(lib: *Library, face: *Face) Allocator.Error!bool {
     return face.state == .loaded;
 }
 
-fn faceFor(lib: *Library, primary: *Face, cp: u21, as_emoji: bool) Allocator.Error!*Face {
+pub fn faceFor(lib: *Library, primary: *Face, cp: u21, as_emoji: bool) Allocator.Error!*Face {
     if (cp < 0x80) return primary;
     if (as_emoji) for ([_][]const u8{ "noto color emoji", "twemoji" }) |name| {
         const f = (try lib.match(name, .{ .families = "", .weight = 400, .italic = false })) orelse continue;
@@ -342,7 +378,7 @@ fn faceFor(lib: *Library, primary: *Face, cp: u21, as_emoji: bool) Allocator.Err
     return entry.value_ptr.*;
 }
 
-pub const TextStyle = struct { face: *Face, size: f32, letter_spacing: f32 = 0 };
+pub const TextStyle = struct { face: *Face, size: f32, letter_spacing: f32 = 0, web: ?*const WebFonts.Selection = null };
 
 pub const Glyph = struct {
     face: *Face,
@@ -364,7 +400,8 @@ pub const GlyphIterator = struct {
     pub fn next(it: *GlyphIterator) Allocator.Error!?Glyph {
         while (it.pos < it.text.len) {
             const c = it.text[it.pos];
-            if (c >= 0x20 and c < 0x7F and (it.pos + 1 == it.text.len or it.text[it.pos + 1] != 0xEF)) {
+            const is_plain = if (it.style.web) |w| w.is_plain else true;
+            if (is_plain and c >= 0x20 and c < 0x7F and (it.pos + 1 == it.text.len or it.text[it.pos + 1] != 0xEF)) {
                 const l = it.latin orelse blk: {
                     it.latin = try .of(it.lib, it.style.face);
                     it.scale = it.style.face.advanceScale(it.style.size);
@@ -384,7 +421,7 @@ pub const GlyphIterator = struct {
             const cp = decode(it.text, &it.pos);
             if (isInvisible(cp)) continue;
             const as_emoji = emoji.isPicture(cp) or std.mem.startsWith(u8, it.text[it.pos..], "\u{FE0F}");
-            const face = try it.lib.faceFor(it.style.face, cp, as_emoji);
+            const face = if (it.style.web) |w| try w.faceFor(cp, as_emoji) else try it.lib.faceFor(it.style.face, cp, as_emoji);
             const index = face.font().glyphIndex(cp);
             const scale = face.advanceScale(it.style.size);
             if (it.previous) |p| if (p.face == face) {
@@ -396,7 +433,7 @@ pub const GlyphIterator = struct {
             else
                 face.font().advance(index) * scale;
             it.previous = glyph;
-            if (cp >= 0x20 and cp < 0x7F) it.letter = @intCast(cp);
+            if (is_plain and cp >= 0x20 and cp < 0x7F) it.letter = @intCast(cp);
             return glyph;
         }
         return null;

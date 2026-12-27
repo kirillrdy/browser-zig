@@ -421,6 +421,7 @@ pub const Style = struct {
     was_inline: bool = false,
     line_clamp: u16 = 0,
     custom: ?*const CustomProperties = null,
+    fonts: ?*@import("../font/WebFonts.zig") = null,
 
     pub fn inherit(parent: *const Style) Style {
         return .{
@@ -445,6 +446,7 @@ pub const Style = struct {
             .visible = parent.visible,
             .list_style = parent.list_style,
             .custom = parent.custom,
+            .fonts = parent.fonts,
             .fill = parent.fill,
             .fill_opacity = parent.fill_opacity,
             .fill_evenodd = parent.fill_evenodd,

@@ -672,12 +672,18 @@ pub fn request(e: *Engine, page: *Page, options: net.Request, f: Value) Error!vo
     _ = try e.fetch(actual, .{ .page = page, .context = s, .notify = answerRequest }, false);
 }
 
-fn mayRead(s: *const ScriptRequest, r: *const Resource, response: net.Response) Allocator.Error!bool {
+pub fn mayReadAs(e: *Engine, page: *const Page, r: *const Resource) Allocator.Error!bool {
+    const a = e.scratch.allocator();
+    const own = try url_parser.parse(a, page.ownUrl(), null) orelse return false;
+    return e.mayRead(try own.origin(a), .cors, .same_origin, r, r.response orelse return false);
+}
+
+fn mayRead(e: *Engine, origin: []const u8, mode: net.Mode, credentials: net.Credentials, r: *const Resource, response: net.Response) Allocator.Error!bool {
     if (r.from_worker) return !r.is_opaque;
     if (!std.ascii.startsWithIgnoreCase(response.url, "http")) return true;
-    const a = s.engine.scratch.allocator();
-    if (try url_parser.parse(a, response.url, null)) |from| if (std.mem.eql(u8, try from.origin(a), s.origin)) return true;
-    if (s.mode == .navigate) return false;
+    const a = e.scratch.allocator();
+    if (try url_parser.parse(a, response.url, null)) |from| if (std.mem.eql(u8, try from.origin(a), origin)) return true;
+    if (mode == .navigate) return false;
     var allows_origin = false;
     var allows_everyone = false;
     var allows_credentials = false;
@@ -686,13 +692,13 @@ fn mayRead(s: *const ScriptRequest, r: *const Resource, response: net.Response) 
         const name, const text = std.mem.cutScalar(u8, line, ':') orelse continue;
         const value = std.mem.trim(u8, text, " ");
         if (std.ascii.eqlIgnoreCase(name, "access-control-allow-origin")) {
-            allows_origin = std.mem.eql(u8, value, s.origin);
+            allows_origin = std.mem.eql(u8, value, origin);
             allows_everyone = std.mem.eql(u8, value, "*");
         } else if (std.ascii.eqlIgnoreCase(name, "access-control-allow-credentials")) {
             allows_credentials = std.mem.eql(u8, value, "true");
         }
     }
-    return if (s.credentials == .include) allows_origin and allows_credentials else allows_origin or allows_everyone;
+    return if (credentials == .include) allows_origin and allows_credentials else allows_origin or allows_everyone;
 }
 
 fn answerRequest(context: *anyopaque, r: *Resource) Error!void {
@@ -700,7 +706,7 @@ fn answerRequest(context: *anyopaque, r: *Resource) Error!void {
     const e = s.engine;
     const vm = e.vm;
     const f = s.callback;
-    const readable = if (r.response) |response| try mayRead(s, r, response) else false;
+    const readable = if (r.response) |response| try e.mayRead(s.origin, s.mode, s.credentials, r, response) else false;
     const hidden: i32 = if (readable) 0 else switch (s.mode) {
         .no_cors => 1,
         .navigate => 2,

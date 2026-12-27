@@ -1,0 +1,33 @@
+size 3
+start Inter U+0-10FFFF auto 100 900;Two Words U+41-5A swap normal;Gone U+0-10FFFF auto normal
+ready true loaded
+after Inter loaded;Two Words unloaded;Gone error
+events loading;loadingdoneInter;loadingerrorGone
+width 159 24
+check true,false,true,true,true,SyntaxError
+load Two Words|normal|normal|normal|U+41-5A|swap|loaded
+load none 0
+load gone NetworkError
+load bad SyntaxError
+made Mine|italic|700|normal|U+0-7F|block|unloaded
+in false 3
+busy loading true
+got true loaded
+added true true 4 true
+canvas 49 49
+deleted true false false
+bytes true loaded
+junk SyntaxError error
+bad error SyntaxError
+bad error SyntaxError
+bad error SyntaxError
+missing NetworkError error
+css delete false [object FontFaceSet]
+iter 3 2 [object FontFaceSet]
+swap true
+clear 3
+late 4
+late loading
+late true 172
+gone 3
+done

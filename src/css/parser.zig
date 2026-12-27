@@ -34,7 +34,10 @@ pub const Stylesheet = struct {
     media: []const Media,
     layers: []const []const u8 = &.{},
     imports: []const Import = &.{},
+    fonts: []const FontRule = &.{},
 };
+
+pub const FontRule = struct { body: []const u8, media: ?u32 };
 
 pub const Import = struct { url: []const u8, media: []const u8 };
 
@@ -48,7 +51,7 @@ pub fn parseWithMedia(arena: Allocator, source: []const u8, query: []const u8) A
     var p: Parser = .{ .arena = arena };
     if (query.len > 0) try p.media.append(arena, .{ .query = query, .parent = null });
     try p.ruleList(try stripComments(arena, source), if (query.len > 0) 0 else null, null, 0);
-    return .{ .rules = p.rules.items, .media = p.media.items, .layers = p.layers.items, .imports = p.imports.items };
+    return .{ .rules = p.rules.items, .media = p.media.items, .layers = p.layers.items, .imports = p.imports.items, .fonts = p.fonts.items };
 }
 
 fn parseImport(text: []const u8) ?Import {
@@ -71,6 +74,7 @@ const Parser = struct {
     media: std.ArrayList(Media) = .empty,
     layers: std.ArrayList([]const u8) = .empty,
     imports: std.ArrayList(Import) = .empty,
+    fonts: std.ArrayList(FontRule) = .empty,
     container: ?*const Container = null,
 
     fn layerNamed(p: *Parser, name: []const u8, parent: ?u32) Allocator.Error!u32 {
@@ -135,6 +139,8 @@ const Parser = struct {
         } else if (std.ascii.eqlIgnoreCase(name, "layer")) {
             const layer_name = if (condition.len > 0) condition else try std.fmt.allocPrint(p.arena, "#{x}", .{@intFromPtr(body.ptr)});
             try p.ruleList(body, media, try p.layerNamed(layer_name, layer), depth + 1);
+        } else if (std.ascii.eqlIgnoreCase(name, "font-face")) {
+            try p.fonts.append(p.arena, .{ .body = body, .media = media });
         } else if (std.ascii.eqlIgnoreCase(name, "supports")) {
             if (supports(condition)) try p.ruleList(body, media, layer, depth + 1);
         }

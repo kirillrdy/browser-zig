@@ -642,6 +642,7 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "media", .{}, @import("media.zig").create },
     });
     try installAll(vm, o, &workers.functions);
+    try installAll(vm, o, &@import("fonts.zig").functions);
     return o;
 }
 

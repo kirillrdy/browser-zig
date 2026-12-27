@@ -179,8 +179,8 @@ pub const Context = struct {
 
     fn textStyle(c: *Context) Allocator.Error!Library.TextStyle {
         const s = &c.state;
-        const face = try c.page.engine.lib.select(.{ .families = s.font_family, .weight = s.font_weight, .italic = s.italic });
-        return .{ .face = face, .size = s.font_size };
+        const choice = try c.page.fonts.select(.{ .families = s.font_family, .weight = s.font_weight, .italic = s.italic });
+        return .{ .face = choice.face, .web = choice.web, .size = s.font_size };
     }
 };
 

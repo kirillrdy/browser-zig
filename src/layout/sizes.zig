@@ -144,8 +144,11 @@ pub fn replacedSize(s: *const Style, natural: svg.Size, container_width: ?f32, h
 }
 
 pub fn textStyle(lib: *Library, s: *const Style) Allocator.Error!Library.TextStyle {
+    const request: Library.Request = .{ .families = s.font_family, .weight = s.font_weight, .italic = s.italic };
+    const choice: @import("../font/WebFonts.zig").Choice = if (s.fonts) |f| try f.select(request) else .{ .face = try lib.select(request), .web = null };
     return .{
-        .face = try lib.select(.{ .families = s.font_family, .weight = s.font_weight, .italic = s.italic }),
+        .face = choice.face,
+        .web = choice.web,
         .size = s.font_size,
         .letter_spacing = s.letter_spacing,
     };

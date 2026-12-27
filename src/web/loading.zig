@@ -44,6 +44,7 @@ pub const Loader = struct {
     user_agent_ready: bool = false,
     selection_queued: bool = false,
     reveal: bool = false,
+    fonts_checked: bool = false,
 
     pub fn deinit(l: *Loader, page: *Page) void {
         const gpa = page.gpa;
@@ -107,7 +108,7 @@ const SheetLoad = struct { page: *Page, node: ?*Node, sheet: *Sheet, blocks: boo
 
 const FrameLoad = struct { page: *Page, node: *Node, url: []const u8, blocks_load: bool };
 
-fn hold(page: *Page, r: *Resource) Allocator.Error!void {
+pub fn hold(page: *Page, r: *Resource) Allocator.Error!void {
     r.refs += 1;
     try page.loader.held.append(page.gpa, r);
 }
@@ -123,7 +124,7 @@ fn resumeLoading(page: *Page) Error!void {
     try pump(page);
 }
 
-fn unblock(page: *Page) Error!void {
+pub fn unblock(page: *Page) Error!void {
     page.loader.blockers -= 1;
     try queuePump(page);
 }
@@ -277,6 +278,15 @@ fn pump(page: *Page) Error!void {
         },
         .loading => {
             if (l.blockers > 0 or l.pending_sheets > 0) return;
+            if (!l.fonts_checked) {
+                l.fonts_checked = true;
+                try page.ensureStyle();
+                if (page.fonts.entries.items.len > 0) {
+                    try page.ensureLayout();
+                    try @import("fonts.zig").startWanted(page);
+                    if (page.detached or l.blockers > 0) return;
+                }
+            }
             l.phase = .complete;
             _ = try events.fire(page, try b.wrap(page.document.root), "Event", "readystatechange", .{});
             _ = try events.fire(page, .object(page.window.?), "Event", "load", .{});
@@ -728,6 +738,36 @@ fn addSheet(a: Allocator, out: *std.ArrayList(*const css_parser.Stylesheet), s: 
     const parsed = try s.ensure();
     for (s.imported.items) |i| try addSheet(a, out, i, depth + 1);
     try out.append(a, parsed);
+}
+
+pub fn syncFonts(page: *Page) Allocator.Error!void {
+    const a = page.rules_arena.allocator();
+    var rules: std.ArrayList(@import("../font/WebFonts.zig").Rule) = .empty;
+    var it: ?*Node = page.document.root;
+    while (it) |n| : (it = n.following(page.document.root)) {
+        if (!n.isTag(.style) and !n.isTag(.link)) continue;
+        if (n.isTag(.link) and n.attr("disabled") != null) continue;
+        if (try sheetOf(page, n)) |s| try addFonts(page, a, &rules, s, 0);
+    }
+    if (page.document.root.state) |s| if (s.adopted) |x| {
+        const list: *std.ArrayList(*Sheet) = @ptrCast(@alignCast(x));
+        for (list.items) |sheet| try addFonts(page, a, &rules, sheet, 0);
+    };
+    if (rules.items.len > 0 or page.fonts.entries.items.len > 0) try page.fonts.sync(rules.items);
+}
+
+fn addFonts(page: *Page, a: Allocator, out: *std.ArrayList(@import("../font/WebFonts.zig").Rule), s: *Sheet, depth: u32) Allocator.Error!void {
+    if (s.disabled or depth > 8) return;
+    const parsed = try s.ensure();
+    for (s.imported.items) |i| try addFonts(page, a, out, i, depth + 1);
+    for (parsed.fonts) |f| {
+        var query = f.media;
+        const is_active = while (query) |m| {
+            if (!@import("../css/media.zig").matches(parsed.media[m].query, page.viewport)) break false;
+            query = parsed.media[m].parent;
+        } else true;
+        if (is_active) try out.append(a, .{ .body = f.body, .base = s.base_url orelse page.base_url });
+    }
 }
 
 pub fn sheetsIn(page: *Page, root: *Node) Allocator.Error![]const *const css_parser.Stylesheet {

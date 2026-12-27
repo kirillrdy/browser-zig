@@ -103,6 +103,8 @@ fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, 
 
 test {
     _ = @import("base64.zig");
+    _ = @import("brotli.zig");
+    _ = @import("font/WebFonts.zig");
     _ = @import("net/Http2.zig");
     _ = @import("net/Tls.zig");
     _ = @import("net/hpack.zig");

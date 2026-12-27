@@ -3962,7 +3962,118 @@
   };
   }
 
+  let fontHooks;
+  {
+    const faces = new Map(), none = {};
+    let settled, idOf, recheck, restart;
+    const statuses = ["unloaded", "loading", "loaded", "error"];
+    const defaults = { style: "normal", weight: "normal", stretch: "normal", unicodeRange: "U+0-10FFFF", display: "auto" };
+    class FontFace {
+      #isBytes = false; #id; #text; #loaded; #settle; #broken = false;
+      constructor(family, source, descriptors = {}) {
+        const d = { family: String(family) };
+        for (const k in defaults) d[k] = descriptors?.[k] === undefined ? defaults[k] : String(descriptors[k]);
+        this.#text = d;
+        this.#loaded = new Promise((resolve, reject) => (this.#settle = [resolve, reject]));
+        this.#loaded.catch(() => {});
+        if (family === none) { this.#id = source; Object.assign(d, descriptors); }
+        else {
+          const bytes = source instanceof ArrayBuffer || ArrayBuffer.isView(source) ? bytesOf(source) : String(source);
+          this.#isBytes = typeof bytes !== "string";
+          this.#id = host.fontCreate(d.family, d.style, d.weight, d.stretch, d.unicodeRange, d.display, bytes);
+          if (this.#id <= 0) { this.#broken = true; this.#settle[1](new DOMException(this.#id ? `Failed to construct 'FontFace': The source provided ('${source}') could not be parsed as a value list.` : "Failed to construct 'FontFace': A descriptor could not be parsed.", "SyntaxError")); return; }
+        }
+        faces.set(this.#id, this);
+        const state = host.fontState(this.#id);
+        if (state > 1) this.#finish(state);
+      }
+      #finish(state) { if (state === 2) this.#settle[0](this); else this.#settle[1](this.#isBytes ? new DOMException("Invalid font data in ArrayBuffer.", "SyntaxError") : new DOMException("A network error occurred.", "NetworkError")); }
+      get family() { return this.#text.family; }
+      get style() { return this.#text.style; }
+      get weight() { return this.#text.weight; }
+      get stretch() { return this.#text.stretch; }
+      get unicodeRange() { return this.#text.unicodeRange; }
+      get display() { return this.#text.display; }
+      get variant() { return "normal"; }
+      get featureSettings() { return "normal"; }
+      get variationSettings() { return "normal"; }
+      get ascentOverride() { return "normal"; }
+      get descentOverride() { return "normal"; }
+      get lineGapOverride() { return "normal"; }
+      get sizeAdjust() { return "100%"; }
+      get status() { return this.#broken ? "error" : statuses[host.fontState(this.#id)]; }
+      get loaded() { return this.#loaded; }
+      load() { if (!this.#broken) host.fontLoad(this.#id); return this.#loaded; }
+      static { settled = (f) => f.#finish(host.fontState(f.#id)); idOf = (f) => (f.#broken ? 0 : f.#id); }
+    }
+    tag(FontFace);
+    const faceAt = ([id, , family, style, weight, stretch, unicodeRange, display]) => faces.get(id) ?? new FontFace(none, id, { family, style, weight, stretch, unicodeRange, display });
+    const broken = new Set();
+    const current = () => [...host.fontList().map(faceAt), ...broken];
+    class FontFaceSetLoadEvent extends Event { constructor(type, init) { super(type, init); Object.defineProperty(this, "fontfaces", { value: Object.freeze([...(init?.fontfaces ?? [])]), enumerable: true }); } }
+    tag(FontFaceSetLoadEvent);
+    let done = [], failed = [], active = 0;
+    class FontFaceSet extends EventTarget {
+      #ready = null; #resolve = null;
+      constructor(key) { if (key !== none) throw new TypeError("Illegal constructor"); super(); }
+      get size() { return current().length; }
+      has(f) { return current().includes(f); }
+      add(f) {
+        if (!(f instanceof FontFace)) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
+        const id = idOf(f);
+        if (!id) broken.add(f);
+        else if (this.has(f)) return this;
+        else if (host.fontList().some((x) => x[0] === id && x[1])) throw new DOMException("Failed to execute 'add' on 'FontFaceSet': Cannot add a CSS-connected FontFace.", "InvalidModificationError");
+        else host.fontInclude(id, true);
+        return this;
+      }
+      delete(f) { return broken.delete(f) || host.fontInclude(idOf(f), false); }
+      clear() { broken.clear(); for (const f of current()) this.delete(f); }
+      forEach(f, self) { for (const x of current()) f.call(self, x, x, this); }
+      values() { return current().values(); }
+      keys() { return current().values(); }
+      entries() { return current().map((f) => [f, f]).values(); }
+      [Symbol.iterator]() { return this.values(); }
+      get status() { return active || host.fontList().some((x) => host.fontState(x[0]) === 1) ? "loading" : "loaded"; }
+      get ready() { this.#ready ??= new Promise((resolve) => (this.#resolve = resolve)); this.#check(); return this.#ready; }
+      #check() { if (this.#resolve && !host.fontsBusy()) { const f = this.#resolve; this.#resolve = null; f(this); } }
+      check(font, text = " ") { const ids = host.fontMatch(String(font), String(text)); if (!ids) throw new DOMException(`Failed to execute 'check' on 'FontFaceSet': Could not resolve '${font}' as a font.`, "SyntaxError"); return ids.every((id) => host.fontState(id) === 2); }
+      async load(font, text = " ") {
+        const ids = host.fontMatch(String(font), String(text));
+        if (!ids) throw new DOMException(`Failed to execute 'load' on 'FontFaceSet': Could not resolve '${font}' as a font.`, "SyntaxError");
+        const all = new Map(host.fontList().map((x) => [x[0], x]));
+        return Promise.all(ids.map((id) => faceAt(all.get(id)).load()));
+      }
+      static { recheck = (s) => s.#check(); restart = (s) => { if (s.#ready && !s.#resolve) s.#ready = null; }; }
+    }
+    handler(FontFaceSet, "loading", "loadingdone", "loadingerror");
+    tag(FontFaceSet);
+    const fonts = new FontFaceSet(none);
+    Object.defineProperty(Document.prototype, "fonts", { configurable: true, enumerable: true, get: () => fonts });
+    window.addEventListener("DOMContentLoaded", () => host.task(() => recheck(fonts)));
+    window.addEventListener("load", () => host.task(() => recheck(fonts)));
+    fontHooks = {
+      fontLoading() { if (active++ === 0) { restart(fonts); fonts.dispatchEvent(new FontFaceSetLoadEvent("loading")); } },
+      fontSettled(id) {
+        const f = faces.get(id), entry = host.fontList().find((x) => x[0] === id);
+        if (f) settled(f);
+        if (!active) return;
+        const known = f ?? (entry && faceAt(entry));
+        if (known) (host.fontState(id) === 2 ? done : failed).push(known);
+        if (--active) return;
+        const a = done, b = failed;
+        done = []; failed = [];
+        host.task(() => {
+          fonts.dispatchEvent(new FontFaceSetLoadEvent("loadingdone", { fontfaces: a }));
+          if (b.length) fonts.dispatchEvent(new FontFaceSetLoadEvent("loadingerror", { fontfaces: b }));
+          recheck(fonts);
+        });
+      },
+    };
+  }
+
   return {
+    ...fontHooks,
     ...workerHooks,
     createWebgl, flushGl, clone, history, loadMedia, updateMedia, controlMedia,
     receive([data, origin, source, ports]) { window.dispatchEvent(new MessageEvent("message", { data, origin, source, ports: portsOf(ports).map(adopt) })); },

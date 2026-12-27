@@ -50,6 +50,8 @@ is_worker: bool = false,
 is_ending: bool = false,
 owner: ?*Page = null,
 origin_url: ?[]const u8 = null,
+fonts: @import("font/WebFonts.zig") = undefined,
+fonts_queued: bool = false,
 controller: ?*Page = null,
 window: ?*Object = null,
 document: *dom.Document,
@@ -156,6 +158,8 @@ fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewpo
     engine.next_page += 1;
     page.cascade = .init(page.style_arena.allocator());
     page.cascade.rules_arena = page.rules_arena.allocator();
+    page.fonts = .{ .arena = page.arena.allocator(), .lib = engine.lib, .context = page, .wants = @import("web/fonts.zig").wanted };
+    page.cascade.fallback.fonts = &page.fonts;
     page.cascade.viewport = viewport;
     page.cascade.provider = .{ .context = page, .sheets = loading.shadowSheets };
     page.images.source = .{ .context = page, .request = loading.requestImage };
@@ -479,6 +483,7 @@ pub fn ensureStyle(page: *Page) Allocator.Error!void {
             try page.cascade.setUserAgent(if (page.document.quirks) &e.quirky_user_agent else &e.user_agent, page.viewport);
         }
         page.cascade.document_rules = try page.cascade.compile(try loading.sheetsIn(page, page.document.root));
+        try loading.syncFonts(page);
         page.document.root.dirty.subtree = true;
     }
     page.needs_style = false;

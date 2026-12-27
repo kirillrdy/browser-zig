@@ -479,7 +479,7 @@ pub fn childrenChanged(c: *Cascade, parent: *Node) Allocator.Error!void {
 pub fn restyle(c: *Cascade, root: *Node) Allocator.Error!void {
     c.changed = false;
     const initial = try c.arena.create(Style);
-    initial.* = .{};
+    initial.* = .{ .fonts = c.fallback.fonts };
     var child = root.first_child;
     while (child) |n| : (child = n.next) if (n.data == .element) try c.element(n, c.rootParent(initial), if (root.dirty.subtree) .all else .none, true, @splat(0));
     c.filter = everything;

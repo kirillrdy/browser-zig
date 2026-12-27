@@ -1,0 +1,30 @@
+<!doctype html><title>fonts</title><style>
+@font-face { font-family: Inter; src: url(inter.woff2) format("woff2"); font-weight: 100 900 }
+@font-face { font-family: "Two Words"; src: url(bold.woff); unicode-range: U+41-5A; font-display: swap }
+@font-face { font-family: Gone; src: url(gone.woff2) }
+@font-face { src: url(bold.woff) } @font-face { font-family: Nothing }
+#a { font: 20px Inter; position: absolute } #b { font: 20px Gone, monospace; position: absolute }
+</style><span id=a>AVATAR To Wave</span><span id=b>x</span><canvas id=c></canvas><script>
+var log = [];
+var finished = (async () => {
+  const F = document.fonts, info = (f) => [f.family, f.style, f.weight, f.stretch, f.unicodeRange, f.display, f.status].join("|"), attempt = async (f) => { try { return await f(); } catch (e) { return e.name; } };
+  const events = []; for (const t of ["loading", "loadingdone", "loadingerror"]) F.addEventListener(t, (e) => events.push(t + (e.fontfaces ? e.fontfaces.map((f) => f.family).sort() : "")));
+  log.push("size " + F.size, "start " + [...F].map((f) => f.family + " " + f.unicodeRange + " " + f.display + " " + f.weight).join(";"));
+  log.push("ready " + ((await F.ready) === F) + " " + F.status); log.push("after " + [...F].map((f) => f.family + " " + f.status).join(";"));
+  await new Promise((r) => setTimeout(r, 50)); log.push("events " + events.join(";")); events.length = 0;
+  log.push("width " + Math.round(a.getBoundingClientRect().width) + " " + Math.round(a.getBoundingClientRect().height));
+  log.push("check " + [F.check("12px Inter"), F.check("12px 'Two Words'", "A"), F.check("12px 'Two Words'", "a"), F.check("12px Nowhere"), F.check("12px serif"), await attempt(() => F.check("junk"))].join());
+  log.push("load " + (await F.load("12px 'Two Words'", "A")).map(info), "load none " + (await F.load("12px 'Two Words'", "a")).length, "load gone " + (await attempt(() => F.load("12px Gone"))), "load bad " + (await attempt(() => F.load("??"))));
+  const f = new FontFace("Mine", "url(mono.woff)", { weight: "700", style: "italic", unicodeRange: "U+0-7F", display: "block" });
+  log.push("made " + info(f), "in " + F.has(f) + " " + F.size); const p = f.load(); log.push("busy " + f.status + " " + (p === f.loaded)); log.push("got " + ((await p) === f) + " " + f.status);
+  log.push("added " + (F.add(f) === F) + " " + F.has(f) + " " + F.size + " " + F.check("italic 700 12px Mine")); const g = c.getContext("2d"); g.font = "italic 700 20px Mine"; log.push("canvas " + Math.round(g.measureText("iiii").width) + " " + Math.round(g.measureText("WWWW").width));
+  log.push("deleted " + F.delete(f) + " " + F.delete(f) + " " + F.has(f));
+  const bytes = await (await fetch("inter.woff2")).arrayBuffer(), h = new FontFace("Bytes", bytes); log.push("bytes " + (await h.loaded === h) + " " + h.status);
+  const j = new FontFace("Junk", new Uint8Array(50)); log.push("junk " + (await attempt(() => j.loaded)) + " " + j.status);
+  for (const [s, d] of [["nonsense(", {}], ["url(x.woff2)", { weight: "heavy" }], ["url(x.woff2)", { unicodeRange: "zz" }]]) { const k = new FontFace("K", s, d); log.push("bad " + k.status + " " + (await attempt(() => k.loaded))); }
+  const m = new FontFace("Missing", "url(none.woff2)"); log.push("missing " + (await attempt(() => m.load())) + " " + m.status);
+  const css = [...F][0]; log.push("css delete " + F.delete(css) + " " + (await attempt(() => F.add(css))), "iter " + [...F.keys()].length + " " + [...F.entries()][0].length + " " + F.toString());
+  F.add(h); b.style.fontFamily = "Bytes"; b.textContent = "AVATAR To Wave"; log.push("swap " + (Math.round(b.getBoundingClientRect().width) === Math.round(a.getBoundingClientRect().width))); F.clear(); log.push("clear " + F.size);
+  const st = document.createElement("style"); st.textContent = "@font-face { font-family: Late; src: url(mono.woff) }"; document.head.append(st); log.push("late " + F.size); b.style.fontFamily = "Late"; b.getBoundingClientRect(); log.push("late " + F.status); await F.ready; log.push("late " + F.check("1px Late") + " " + Math.round(b.getBoundingClientRect().width)); st.remove(); log.push("gone " + F.size);
+})().catch((e) => log.push("threw " + e.name + ": " + e.message)).then(() => { log.push("done"); });
+</script>

@@ -43,10 +43,11 @@ pixels wide, and check it against one from Chromium:
 - Shared workers, web sockets, multi-column layout
 - WebP and AVIF images, moving GIFs, fullscreen video, and video or audio other than 8-bit VP9, progressive 8-bit H.264,
   Opus and AAC-LC in WebM or MP4
-- Complex scripts, right-to-left text and `CFF` fonts
+- Complex scripts, right-to-left text, ligatures and `CFF` fonts
 
 ## Credits
 
+`brotli_dictionary.bin` is the standard dictionary from Google's Brotli (MIT license).
 `font/AutoHinter.zig` is a port of FreeType's auto-hinter, and `Rasterizer.zig`, `EdgeClipper.zig` and
 `Stroker.zig` are ports of code in Skia. The tables in `media/h264` come from OpenH264, and those in `media/aac` from
 VisualOn's AAC encoder. `net/Tls.zig` is the TLS client of Zig's standard library, changed to negotiate HTTP/2. Their

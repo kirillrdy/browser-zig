@@ -2,6 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Outline = @import("Outline.zig");
 const Cff2 = @import("Cff2.zig");
+const Gvar = @import("Gvar.zig");
+const Gpos = @import("Gpos.zig");
 const EmbeddedBitmaps = @import("EmbeddedBitmaps.zig");
 
 const TrueType = @This();
@@ -11,9 +13,12 @@ directory: Table,
 glyf: Table,
 loca: Table,
 cff2: ?Cff2,
+gvar: ?Gvar,
+advances: []const u16 = &.{},
 bitmaps: ?EmbeddedBitmaps,
 hmtx: Table,
 kern: Table,
+gpos: ?Gpos,
 cmap: Table,
 long_loca: bool,
 glyph_count: u32,
@@ -50,6 +55,8 @@ pub const Table = struct {
 
 pub const Error = error{UnsupportedFont};
 
+const most = 32767;
+
 pub const Options = struct {
     member: u32 = 0,
     weight: f32 = 400,
@@ -71,16 +78,18 @@ pub fn init(data: []const u8, options: Options) Error!TrueType {
     const locations = file.find("CBLC");
     if (cff2 == null and locations == null and (file.find("glyf") == null or file.find("loca") == null)) return error.UnsupportedFont;
     const upem = head.u16At(18);
-    if (upem == 0) return error.UnsupportedFont;
+    if (upem < 16 or upem > 16384) return error.UnsupportedFont;
     return .{
         .data = data,
         .directory = directory,
         .glyf = file.find("glyf") orelse .{},
         .loca = file.find("loca") orelse .{},
         .cff2 = cff2,
+        .gvar = if (file.find("gvar")) |t| .init(t, axisCoordinates(file, options.weight)) else null,
         .bitmaps = if (locations) |t| .{ .locations = t, .data = file.find("CBDT") orelse .{} } else null,
         .hmtx = file.find("hmtx") orelse return error.UnsupportedFont,
         .kern = file.find("kern") orelse .{},
+        .gpos = if (file.find("kern") == null) (if (file.find("GPOS")) |t| Gpos.init(t) else null) else null,
         .cmap = chooseCmap(file.find("cmap") orelse return error.UnsupportedFont) orelse return error.UnsupportedFont,
         .long_loca = head.u16At(50) != 0,
         .glyph_count = maxp.u16At(4),
@@ -127,11 +136,11 @@ fn axisCoordinates(file: Tables, weight: f32) [Cff2.max_axes]f32 {
         if (axis.u32At(0) != 0x77676874) continue;
         const least = fixed(axis, 4);
         const default = fixed(axis, 8);
-        const most = fixed(axis, 12);
+        const highest = fixed(axis, 12);
         var v: f32 = if (weight < default and least < default)
             (@max(weight, least) - default) / (default - least)
-        else if (weight > default and most > default)
-            (@min(weight, most) - default) / (most - default)
+        else if (weight > default and highest > default)
+            (@min(weight, highest) - default) / (highest - default)
         else
             0;
         for (1..@max(1, pairs)) |k| {
@@ -206,7 +215,45 @@ pub fn glyphIndex(f: *const TrueType, cp: u21) u16 {
     return if (glyph == 0) 0 else glyph +% delta;
 }
 
+pub fn prepareAdvances(f: *TrueType, gpa: Allocator) Allocator.Error!void {
+    const g = if (f.gvar) |*g| g else return;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const out = try gpa.alloc(u16, @min(f.glyph_count, 0xFFFF));
+    for (out, 0..) |*o, i| {
+        _ = arena.reset(.retain_capacity);
+        const own = f.advance(@intCast(i));
+        const moved = try g.deltas(arena.allocator(), @intCast(i), f.pointCount(@intCast(i)) + 4, &.{}, &.{});
+        const change = if (moved) |m| m[m.len - 3][0] - m[m.len - 4][0] else 0;
+        o.* = @round(std.math.clamp(own + change, 0, 0xFFFF));
+    }
+    f.advances = out;
+}
+
+fn pointCount(f: *const TrueType, glyph: u16) usize {
+    const t = f.glyphData(glyph);
+    if (t.bytes.len < 10) return 0;
+    const contours = t.i16At(0);
+    if (contours == 0) return 0;
+    if (contours > 0) return @as(usize, t.u16At(10 + (@as(usize, @intCast(contours)) - 1) * 2)) + 1;
+    var at: usize = 10;
+    var n: usize = 0;
+    while (at < t.bytes.len) {
+        const flags = t.u16At(at);
+        at += componentSize(flags);
+        n += 1;
+        if (flags & 0x20 == 0) break;
+    }
+    return n;
+}
+
+fn componentSize(flags: u16) usize {
+    const place: usize = if (flags & 1 != 0) 8 else 6;
+    return place + @as(usize, if (flags & 0x8 != 0) 2 else if (flags & 0x40 != 0) 4 else if (flags & 0x80 != 0) 8 else 0);
+}
+
 pub fn advance(f: *const TrueType, glyph: u16) f32 {
+    if (glyph < f.advances.len) return @floatFromInt(f.advances[glyph]);
     const i = @min(glyph, f.h_metric_count - 1);
     return @floatFromInt(f.hmtx.u16At(@as(usize, i) * 4));
 }
@@ -216,6 +263,7 @@ pub fn bitmap(f: *const TrueType, glyph: u16) ?EmbeddedBitmaps.Glyph {
 }
 
 pub fn kerning(f: *const TrueType, left: u16, right: u16) f32 {
+    if (f.gpos) |*g| return g.kerning(left, right);
     const t = f.kern;
     if (t.bytes.len < 18 or t.u16At(0) != 0) return 0;
     if (t.u16At(8) & 0xFF07 != 1) return 0;
@@ -261,9 +309,9 @@ pub fn load(f: *const TrueType, arena: Allocator, glyph: u16) Allocator.Error!Ou
     var builder: Builder = .{ .arena = arena };
     try f.addGlyph(&builder, glyph, .{}, 64);
     const t = f.glyphData(glyph);
-    const shift = @as(i32, f.leftBearing(glyph)) - t.i16At(2);
+    const shift = @as(i32, f.leftBearing(glyph)) - t.i16At(2) - builder.origin;
     if (t.bytes.len > 0 and shift != 0) for (builder.points.items) |*p| {
-        p.x += shift;
+        p.x = std.math.clamp(p.x + shift, -most, most);
     };
     return .{ .points = builder.points.items, .ends = builder.ends.items };
 }
@@ -279,6 +327,7 @@ const Builder = struct {
     points: std.ArrayList(Outline.Point) = .empty,
     ends: std.ArrayList(u32) = .empty,
     budget: usize = 64,
+    origin: i32 = 0,
 };
 
 fn glyphData(f: *const TrueType, glyph: u16) Table {
@@ -298,13 +347,22 @@ fn addGlyph(f: *const TrueType, out: *Builder, glyph: u16, transform: Transform,
     const t = f.glyphData(glyph);
     if (t.bytes.len < 10) return;
     const contours = t.i16At(0);
-    if (contours < 0) return f.addCompound(out, t, transform, depth);
-    try addSimple(out, t, @intCast(contours), transform);
+    if (contours < 0) return f.addCompound(out, t, glyph, transform, depth);
+    try f.addSimple(out, t, glyph, @intCast(contours), transform, depth);
 }
 
-fn addCompound(f: *const TrueType, out: *Builder, t: Table, transform: Transform, depth: usize) Allocator.Error!void {
+fn varied(f: *const TrueType, out: *Builder, glyph: u16, points: []const Gvar.Delta, count: usize, ends: []const u32, depth: usize) Allocator.Error!?[]Gvar.Delta {
+    const g = if (f.gvar) |*g| g else return null;
+    const all = try g.deltas(out.arena, glyph, count + 4, points, ends) orelse return null;
+    if (depth == 64) out.origin = @round(std.math.clamp(all[count][0], -most, most));
+    return all;
+}
+
+fn addCompound(f: *const TrueType, out: *Builder, t: Table, glyph: u16, transform: Transform, depth: usize) Allocator.Error!void {
     var at: usize = 10;
-    while (at < t.bytes.len) {
+    const moved = if (f.gvar != null) try f.varied(out, glyph, &.{}, f.pointCount(glyph), &.{}, depth) else null;
+    var which: usize = 0;
+    while (at < t.bytes.len) : (which += 1) {
         const flags = t.u16At(at);
         const component = t.u16At(at + 2);
         at += 4;
@@ -321,6 +379,9 @@ fn addCompound(f: *const TrueType, out: *Builder, t: Table, transform: Transform
         if (flags & 0x2 == 0) {
             inner.x = 0;
             inner.y = 0;
+        } else if (moved) |m| {
+            inner.x += m[which][0];
+            inner.y += m[which][1];
         }
         if (flags & 0x8 != 0) {
             inner.a = f2dot14(t, at);
@@ -346,7 +407,7 @@ fn f2dot14(t: Table, at: usize) f32 {
     return @as(f32, @floatFromInt(t.i16At(at))) / 16384;
 }
 
-fn addSimple(out: *Builder, t: Table, contours: usize, transform: Transform) Allocator.Error!void {
+fn addSimple(f: *const TrueType, out: *Builder, t: Table, glyph: u16, contours: usize, transform: Transform, depth: usize) Allocator.Error!void {
     if (contours == 0) return;
     const count = @as(usize, t.u16At(10 + (contours - 1) * 2)) + 1;
     var at = 10 + contours * 2;
@@ -371,19 +432,35 @@ fn addSimple(out: *Builder, t: Table, contours: usize, transform: Transform) All
     }
     var x: i32 = 0;
     for (points, flags) |*p, flag| {
-        x += readDelta(t, &at, flag & 0x2 != 0, flag & 0x10 != 0);
+        x = std.math.clamp(x + readDelta(t, &at, flag & 0x2 != 0, flag & 0x10 != 0), -most, most);
         p.x = x;
         p.on = flag & 1 != 0;
     }
     var y: i32 = 0;
     for (points, flags) |*p, flag| {
-        y += readDelta(t, &at, flag & 0x4 != 0, flag & 0x20 != 0);
+        y = std.math.clamp(y + readDelta(t, &at, flag & 0x4 != 0, flag & 0x20 != 0), -most, most);
         p.y = y;
+    }
+    if (f.gvar != null) {
+        const places = try out.arena.alloc(Gvar.Delta, count);
+        for (places, points) |*to, p| to.* = .{ @floatFromInt(p.x), @floatFromInt(p.y) };
+        var ends: std.ArrayList(u32) = .empty;
+        var last: u32 = 0;
+        for (0..contours) |c| {
+            const end: u32 = @intCast(@min(@as(usize, t.u16At(10 + c * 2)) + 1, count));
+            if (end <= last) continue;
+            try ends.append(out.arena, end);
+            last = end;
+        }
+        if (try f.varied(out, glyph, places, count, ends.items, depth)) |moved| for (points, places, moved[0..count]) |*p, from, d| {
+            p.x = @round(std.math.clamp(from[0] + d[0], -most, most));
+            p.y = @round(std.math.clamp(from[1] + d[1], -most, most));
+        };
     }
     if (!std.meta.eql(transform, Transform{})) for (points) |*p| {
         const x_out, const y_out = transform.apply(@floatFromInt(p.x), @floatFromInt(p.y));
-        p.x = @round(std.math.clamp(x_out, -1e6, 1e6));
-        p.y = @round(std.math.clamp(y_out, -1e6, 1e6));
+        p.x = @round(std.math.clamp(x_out, -most, most));
+        p.y = @round(std.math.clamp(y_out, -most, most));
     };
 
     var start: u32 = 0;

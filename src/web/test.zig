@@ -83,6 +83,14 @@ const Harness = struct {
         }
     }
 
+    fn waitFor(h: *Harness, code: []const u8) !void {
+        for (0..4000) |_| {
+            try h.settle();
+            if (std.mem.eql(u8, try h.eval(code), "done")) return;
+            try io.sleep(.fromMilliseconds(2), .awake);
+        }
+    }
+
     fn eval(h: *Harness, code: []const u8) ![]const u8 {
         h.engine.vm.enterNative();
         h.engine.enter(h.engine.top.?);
@@ -874,6 +882,9 @@ test "restyling after changes gives the same styles as starting over" {
                 if (a) |s| {
                     var x = s.*;
                     var y = other.?.*;
+                    try std.testing.expectEqual(x.fonts, y.fonts);
+                    x.fonts = null;
+                    y.fonts = null;
                     x.custom = null;
                     y.custom = null;
                     std.testing.expectEqualDeep(y, x) catch |err| {
@@ -1205,7 +1216,7 @@ fn answerFile(request: *std.http.Server.Request, count: *u32) !void {
     const kind: []const u8 = if (std.mem.endsWith(u8, path, "js")) "text/javascript" else if (std.mem.endsWith(u8, path, ".css")) "text/css" else "text/html";
     const headers = [_]std.http.Header{.{ .name = "content-type", .value = kind }};
     for ([_][]const u8{ "/live/", "/module/", "/refuses/", "/hostile/" }) |x| if (std.mem.eql(u8, x, path)) return request.respond("<p>frame", .{ .keep_alive = false, .extra_headers = &headers });
-    const name = try std.mem.concat(a, u8, &.{ "testdata/workers", path, if (std.mem.endsWith(u8, path, "/")) "index.html" else "" });
+    const name = try std.mem.concat(a, u8, &.{ if (std.mem.startsWith(u8, path, "/fonts/")) "testdata" else "testdata/workers", path, if (std.mem.endsWith(u8, path, "/")) "index.html" else "" });
     var body = std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(1 << 20)) catch return request.respond("missing", .{ .status = .not_found, .keep_alive = false });
     if (std.mem.eql(u8, path, "/changing.js")) {
         count.* += 1;
@@ -1293,6 +1304,26 @@ test "workers behave like in other browsers" {
         try h.settle();
     }
     for (h.engine.pages.items) |p| try std.testing.expect(!p.is_worker or p.detached);
+}
+
+test "web fonts load and behave like in other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    var serving = try io.concurrent(serveFiles, .{&server});
+    defer serving.cancel(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/fonts/", .{server.socket.address.getPort()});
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    try h.waitFor("String(log.at(-1))");
+    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/fonts/expected.txt", gpa, .limited(1 << 16));
+    defer gpa.free(wanted);
+    try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
+
+    _ = try h.eval("log = []; new FontFace('Far', `url(http://localhost:${location.port}/fonts/inter.woff2)`).load().then(() => 'read', (e) => e.name).then((x) => log.push(x, 'done'))");
+    try h.waitFor("String(log.at(-1))");
+    try h.expect("log.join()", "NetworkError,done");
 }
 
 test "WebGL draws the same on many threads as on one" {

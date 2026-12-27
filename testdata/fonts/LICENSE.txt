@@ -1,0 +1,5 @@
+inter.woff2: Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+bold.woff, mono.woff: Overpass and Overpass Mono, Copyright 2016 Red Hat, Inc.
+
+These fonts are licensed under the SIL Open Font License, Version 1.1:
+https://openfontlicense.org
