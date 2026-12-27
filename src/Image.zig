@@ -8,6 +8,7 @@ const Library = @import("font/Library.zig");
 const css_parser = @import("css/parser.zig");
 const media = @import("css/media.zig");
 const net = @import("net.zig");
+const gif = @import("image/gif.zig");
 const jpeg = @import("image/jpeg.zig");
 const png = @import("image/png.zig");
 const svg = @import("image/svg.zig");
@@ -25,8 +26,9 @@ pub const Vector = struct { root: *Node };
 
 pub fn decode(arena: Allocator, data: []const u8) Allocator.Error!?Image {
     const is_png = std.mem.startsWith(u8, data, png.signature);
-    if (is_png or std.mem.startsWith(u8, data, jpeg.signature)) {
-        const bitmap = (if (is_png) png.decode(arena, data) else jpeg.decode(arena, data)) catch |err| switch (err) {
+    const is_gif = std.mem.startsWith(u8, data, gif.signature);
+    if (is_png or is_gif or std.mem.startsWith(u8, data, jpeg.signature)) {
+        const bitmap = (if (is_png) png.decode(arena, data) else if (is_gif) gif.decode(arena, data) else jpeg.decode(arena, data)) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => return null,
         };
@@ -90,7 +92,7 @@ pub fn sourceOf(img: *const Node, viewport: css.Viewport) ?[]const u8 {
 }
 
 fn isSupported(mime_type: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(mime_type, "image/png") or std.ascii.eqlIgnoreCase(mime_type, "image/jpeg") or std.ascii.eqlIgnoreCase(mime_type, "image/svg+xml");
+    return std.ascii.eqlIgnoreCase(mime_type, "image/png") or std.ascii.eqlIgnoreCase(mime_type, "image/jpeg") or std.ascii.eqlIgnoreCase(mime_type, "image/gif") or std.ascii.eqlIgnoreCase(mime_type, "image/svg+xml");
 }
 
 pub fn draw(image: *const Image, lib: *Library, canvas: *Canvas, size: [2]f32, x: f32, y: f32, width: f32, height: f32, invert: bool) Allocator.Error!void {

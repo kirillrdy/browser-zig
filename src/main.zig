@@ -119,6 +119,7 @@ test {
     _ = @import("css/media.zig");
     _ = @import("css/style.zig");
     _ = @import("css/cascade.zig");
+    _ = @import("image/gif.zig");
     _ = @import("image/jpeg.zig");
     _ = @import("media/Player.zig");
     _ = @import("media/Track.zig");

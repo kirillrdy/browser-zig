@@ -45,7 +45,7 @@ const content_types = [_][2][]const u8{
     .{ ".txt", "text/plain; charset=utf-8" }, .{ ".md", "text/plain; charset=utf-8" }, .{ ".js", "text/javascript" },
     .{ ".mjs", "text/javascript" },           .{ ".css", "text/css" },                 .{ ".json", "application/json" },
     .{ ".svg", "image/svg+xml" },             .{ ".png", "image/png" },                .{ ".jpg", "image/jpeg" },
-    .{ ".woff2", "font/woff2" },              .{ ".wasm", "application/wasm" },
+    .{ ".woff2", "font/woff2" },              .{ ".wasm", "application/wasm" },        .{ ".gif", "image/gif" },
 };
 
 fn contentTypeOf(path: []const u8) []const u8 {

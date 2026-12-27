@@ -41,8 +41,8 @@ pixels wide, and check it against one from Chromium:
 - Tabs, a disk cache, keyboard layouts other than US
 - A JavaScript JIT, most of `Intl`, WebAssembly SIMD and threads
 - Workers, web sockets, multi-column layout
-- WebP, GIF and AVIF images, fullscreen video, and video or audio other than 8-bit VP9, progressive 8-bit H.264, Opus
-  and AAC-LC in WebM or MP4
+- WebP and AVIF images, moving GIFs, fullscreen video, and video or audio other than 8-bit VP9, progressive 8-bit H.264,
+  Opus and AAC-LC in WebM or MP4
 - Complex scripts, right-to-left text and `CFF` fonts
 
 ## Credits
