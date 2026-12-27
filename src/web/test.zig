@@ -1173,6 +1173,97 @@ test "WebGL draws like other browsers" {
     try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("webgl.txt"));
 }
 
+fn serveFiles(server: *std.Io.net.Server) void {
+    var count: u32 = 0;
+    while (true) {
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var in: [4096]u8 = undefined;
+        var out: [4096]u8 = undefined;
+        var reader = stream.reader(io, &in);
+        var writer = stream.writer(io, &out);
+        var http: std.http.Server = .init(&reader.interface, &writer.interface);
+        var request = http.receiveHead() catch continue;
+        answerFile(&request, &count) catch continue;
+    }
+}
+
+fn answerFile(request: *std.http.Server.Request, count: *u32) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const target = try a.dupe(u8, request.head.target);
+    const path = target[0 .. std.mem.findScalar(u8, target, '?') orelse target.len];
+    if (std.mem.eql(u8, path, "/app/go")) {
+        var it = request.iterateHeaders();
+        const port = while (it.next()) |x| {
+            if (std.ascii.eqlIgnoreCase(x.name, "host")) break x.value[std.mem.findScalar(u8, x.value, ':').? + 1 ..];
+        } else "80";
+        const to = try std.fmt.allocPrint(a, "http://localhost:{s}/foreign.html", .{port});
+        return request.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &.{.{ .name = "location", .value = to }} });
+    }
+    const kind: []const u8 = if (std.mem.endsWith(u8, path, "js")) "text/javascript" else if (std.mem.endsWith(u8, path, ".css")) "text/css" else "text/html";
+    const headers = [_]std.http.Header{.{ .name = "content-type", .value = kind }};
+    for ([_][]const u8{ "/live/", "/module/", "/refuses/", "/hostile/" }) |x| if (std.mem.eql(u8, x, path)) return request.respond("<p>frame", .{ .keep_alive = false, .extra_headers = &headers });
+    const name = try std.mem.concat(a, u8, &.{ "testdata/workers", path, if (std.mem.endsWith(u8, path, "/")) "index.html" else "" });
+    var body = std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(1 << 20)) catch return request.respond("missing", .{ .status = .not_found, .keep_alive = false });
+    if (std.mem.eql(u8, path, "/changing.js")) {
+        count.* += 1;
+        body = try std.fmt.allocPrint(a, "const count = {d};\n{s}", .{ count.*, body });
+    }
+    try request.respond(body, .{ .keep_alive = false, .extra_headers = &headers });
+}
+
+test "service workers behave like in other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    var serving = try io.concurrent(serveFiles, .{&server});
+    var is_serving = true;
+    defer if (is_serving) {
+        serving.cancel(io);
+        server.deinit(io);
+    };
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/app/index.html", .{server.socket.address.getPort()});
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    for (0..4000) |_| {
+        try h.settle();
+        if (std.mem.eql(u8, try h.eval("String(log.at(-1))"), "done")) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("workers.txt"));
+
+    _ = try h.eval(
+        \\var tried = []; (async () => {
+        \\  const sw = navigator.serviceWorker, reg = await sw.register("../hostile.js", { scope: "../hostile/" }), wait = () => new Promise((r) => setTimeout(r, 5));
+        \\  while (reg.active?.state !== "activated") await wait();
+        \\  const frame = async (u) => { const f = document.createElement("iframe"); f.src = u; await new Promise((r) => { f.onload = r; document.body.append(f); }); return f; };
+        \\  const f = await frame("../live/"); f.remove(); const inner = await frame("../hostile/");
+        \\  tried.push(await (await inner.contentWindow.fetch("steal?url=" + encodeURIComponent("http://localhost:" + location.port + "/foreign.js"))).text());
+        \\  addEventListener("message", (e) => tried.push(e.data));
+        \\  tried.push(await inner.contentWindow.fetch("file").then((r) => "read " + r.status, (e) => e.name));
+        \\  for (const u of ["file", "forged", "headers"]) { const x = await frame("../hostile/" + u); await wait(); try { tried.push(u + " " + x.contentDocument?.title); } catch (e) { tried.push(e.name); } }
+        \\})().catch((e) => tried.push(e.stack)).then(() => tried.push("done"))
+    );
+    for (0..2000) |_| {
+        try h.settle();
+        if (std.mem.eql(u8, try h.eval("String(tried.at(-1))"), "done")) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try h.expect("tried.join()", "nothing seen,TypeError,file Cannot load page,forged Cannot load page,headers TypeError,headers ,done");
+
+    serving.cancel(io);
+    server.deinit(io);
+    is_serving = false;
+    const offline = try std.mem.replaceOwned(u8, gpa, url, "index.html", "offline");
+    defer gpa.free(offline);
+    try h.load(.{ .url = offline });
+    try h.expect("[document.title, location.pathname, p.textContent, !!navigator.serviceWorker.controller].join()", "app,/app/offline,hello,true");
+    try h.load(.{ .url = "data:text/html,<p>x" });
+    try h.expect("['serviceWorker' in navigator, typeof caches].join()", "false,undefined");
+}
+
 test "WebGL draws the same on many threads as on one" {
     const h = try Harness.init();
     defer h.deinit();

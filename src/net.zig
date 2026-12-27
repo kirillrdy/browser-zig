@@ -98,6 +98,7 @@ pub fn send(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
             try headers.append(arena, h);
         }
         hop.headers = headers.items;
+        if (leaves and (hop.mode == .same_origin or (hop.mode != .cors and !isSimple(hop)))) return error.CorsRefused;
     }
     return error.TooManyHttpRedirects;
 }
@@ -119,8 +120,17 @@ fn isSafe(h: std.http.Header) bool {
     return false;
 }
 
-fn headerOf(response: Response, name: []const u8) ?[]const u8 {
-    var lines = std.mem.splitSequence(u8, response.headers, "\r\n");
+pub fn acceptOf(destination: Destination) []const u8 {
+    return switch (destination) {
+        .document, .iframe => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        .image => "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+        .style => "text/css,*/*;q=0.1",
+        else => "*/*",
+    };
+}
+
+pub fn headerOf(headers: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, headers, "\r\n");
     while (lines.next()) |line| {
         const key, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
         if (std.ascii.eqlIgnoreCase(key, name)) return std.mem.trim(u8, value, " \t");
@@ -152,14 +162,14 @@ fn preflight(arena: Allocator, client: *Pool, hop: Request, url: Url, own: *cons
     if (answer != .response or answer.response.status < 200 or answer.response.status > 299) return error.CorsRefused;
     const response = answer.response;
     const everyone = hop.credentials != .include;
-    const origin = headerOf(response, "access-control-allow-origin") orelse return error.CorsRefused;
+    const origin = headerOf(response.headers, "access-control-allow-origin") orelse return error.CorsRefused;
     if (!std.mem.eql(u8, origin, try own.origin(arena)) and !(everyone and std.mem.eql(u8, origin, "*"))) return error.CorsRefused;
-    if (!everyone and !std.mem.eql(u8, headerOf(response, "access-control-allow-credentials") orelse "", "true")) return error.CorsRefused;
+    if (!everyone and !std.mem.eql(u8, headerOf(response.headers, "access-control-allow-credentials") orelse "", "true")) return error.CorsRefused;
     const is_plain = for ([_][]const u8{ "GET", "HEAD", "POST" }) |m| {
         if (std.mem.eql(u8, m, hop.method)) break true;
     } else false;
-    if (!is_plain and !listAllows(headerOf(response, "access-control-allow-methods"), hop.method, everyone)) return error.CorsRefused;
-    const allowed = headerOf(response, "access-control-allow-headers");
+    if (!is_plain and !listAllows(headerOf(response.headers, "access-control-allow-methods"), hop.method, everyone)) return error.CorsRefused;
+    const allowed = headerOf(response.headers, "access-control-allow-headers");
     for (names.items) |name| if (!listAllows(allowed, name, everyone and !std.mem.eql(u8, name, "authorization"))) return error.CorsRefused;
 }
 
@@ -179,12 +189,7 @@ fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
         has_accept = true;
         break;
     };
-    if (!has_accept) try headers.append(arena, .{ .name = "accept", .value = switch (options.destination) {
-        .document, .iframe => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        .image => "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
-        .style => "text/css,*/*;q=0.1",
-        else => "*/*",
-    } });
+    if (!has_accept) try headers.append(arena, .{ .name = "accept", .value = acceptOf(options.destination) });
     try headers.append(arena, .{ .name = "accept-language", .value = "en-US,en;q=0.9" });
     try headers.appendSlice(arena, options.headers);
     const own_origin = if (own) |o| try o.origin(arena) else null;

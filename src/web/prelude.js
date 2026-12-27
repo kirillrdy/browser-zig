@@ -299,26 +299,49 @@
     }
     if (body instanceof Blob) { if (body.type) type(body.type); return body._bytes; }
     if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return bytesOf(body);
+    if (body instanceof BodyStream) return drain(body);
     type("text/plain;charset=UTF-8");
     return String(body);
   };
   const flatten = (headers) => [...headers].flat();
-  let bodyOf, setBody, requestState;
+  let bodyOf, setBody, requestState, drain, responseState, grab;
+  class BodyStream {
+    #take; #locked = false; #done = false;
+    constructor(take) { this.#take = take; }
+    static { drain = (s) => { if (s.#locked || s.#done) throw new TypeError("The stream is locked or already read"); s.#done = s.#locked = true; return s.#take(); }; }
+    get locked() { return this.#locked; }
+    getReader() {
+      if (this.#locked) throw new TypeError("Failed to execute 'getReader' on 'ReadableStream': ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader");
+      this.#locked = true;
+      return {
+        closed: Promise.resolve(),
+        read: async () => { if (this.#done) return { done: true, value: undefined }; this.#done = true; const value = this.#take(); return value.length ? { done: false, value: value.slice() } : { done: true, value: undefined }; },
+        cancel: async () => { this.#done = true; },
+        releaseLock: () => { this.#locked = false; },
+      };
+    }
+    async cancel() { this.#done = true; }
+    tee() { const all = drain(this); return [new BodyStream(() => all), new BodyStream(() => all)]; }
+    async *[Symbol.asyncIterator]() { const r = this.getReader(); for (let x; !(x = await r.read()).done; ) yield x.value; }
+  }
+  Object.defineProperty(BodyStream.prototype, Symbol.toStringTag, { value: "ReadableStream", configurable: true });
   class Body {
     #used = false;
     #body = null;
+    #stream = null;
     static {
       bodyOf = (b) => b.#body;
       setBody = (b, body) => { b.#body = body; };
+      grab = (b) => b.#grab();
     }
     get bodyUsed() { return this.#used; }
-    get body() { return null; }
-    async #take() { if (this.#used) throw new TypeError("body stream already read"); this.#used = true; return this.#body === null ? new Uint8Array(0) : bytesOf(this.#body); }
-    async text() { return host.decode(await this.#take()); }
-    async json() { return JSON.parse(host.decode(await this.#take())); }
-    async arrayBuffer() { return (await this.#take()).slice().buffer; }
-    async bytes() { return (await this.#take()).slice(); }
-    async blob() { return new Blob([await this.#take()], { type: this.headers.get("content-type") ?? "" }); }
+    get body() { return this.#body === null ? null : (this.#stream ??= new BodyStream(() => { this.#used = true; return bytesOf(this.#body); })); }
+    #grab() { if (this.#used || this.#stream?.locked) throw new TypeError("body stream already read"); if (this.#body === null) return new Uint8Array(0); this.#used = true; return bytesOf(this.#body); }
+    async text() { return host.decode(this.#grab()); }
+    async json() { return JSON.parse(host.decode(this.#grab())); }
+    async arrayBuffer() { return this.#grab().slice().buffer; }
+    async bytes() { return this.#grab().slice(); }
+    async blob() { return new Blob([this.#grab()], { type: this.headers.get("content-type") ?? "" }); }
   }
   class Request extends Body {
     #state;
@@ -327,6 +350,7 @@
       super();
       const from = typeof input === "object" && input !== null && #state in input ? input : null;
       const old = from?.#state;
+      if (init.mode === "navigate") throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.");
       const headers = new Headers(init.headers ?? old?.headers);
       this.#state = {
         url: old ? old.url : new URL(String(input), host.baseUrl()).href,
@@ -334,7 +358,8 @@
         headers,
         signal: init.signal ?? old?.signal ?? new AbortSignal(),
         credentials: init.credentials ?? old?.credentials ?? "same-origin",
-        mode: init.mode ?? old?.mode ?? "cors",
+        mode: init.mode ?? (old?.mode === "navigate" && Object.keys(init).length ? "same-origin" : old?.mode ?? "cors"),
+        destination: old && !Object.keys(init).length ? old.destination : "",
         cache: init.cache ?? old?.cache ?? "default",
         redirect: init.redirect ?? old?.redirect ?? "follow",
         referrer: "about:client",
@@ -348,6 +373,7 @@
     get signal() { return this.#state.signal; }
     get credentials() { return this.#state.credentials; }
     get mode() { return this.#state.mode; }
+    get destination() { return this.#state.destination; }
     get cache() { return this.#state.cache; }
     get redirect() { return this.#state.redirect; }
     get referrer() { return this.#state.referrer; }
@@ -356,32 +382,68 @@
   }
   tag(Request);
   class Response extends Body {
+    #state = { status: 200, statusText: "", type: "default", url: "", hidden: null };
+    #headers;
+    static { responseState = (r) => r.#state; }
     constructor(body = null, init = {}) {
       super();
-      this.status = init.status ?? 200; this.statusText = init.statusText ?? ""; this.headers = new Headers(init.headers);
-      this.type = "default"; this.url = ""; this.redirected = false;
-      setBody(this, encodeBody(body, this.headers));
+      const status = init?.status === undefined ? 200 : Math.trunc(Number(init.status));
+      if (!(status >= 200 && status <= 599)) throw new RangeError(`Failed to construct 'Response': The status provided (${status}) is outside the range [200, 599].`);
+      if (body !== null && body !== undefined && [204, 205, 304].includes(status)) throw new TypeError("Failed to construct 'Response': Response with null body status cannot have body");
+      Object.assign(this.#state, { status, statusText: String(init?.statusText ?? "") });
+      this.#headers = new Headers(init?.headers);
+      setBody(this, encodeBody(body, this.#headers));
     }
+    get status() { return this.#state.status; }
+    get statusText() { return this.#state.statusText; }
+    get headers() { return this.#headers; }
+    get type() { return this.#state.type; }
+    get url() { return this.#state.url; }
+    get redirected() { return false; }
     get ok() { return this.status >= 200 && this.status < 300; }
-    clone() { const r = new Response(null, this); setBody(r, bodyOf(this)); r.url = this.url; return r; }
-    static json(data, init) { const r = new Response(JSON.stringify(data), init); r.headers.set("content-type", "application/json"); return r; }
-    static error() { return new Response(null, { status: 0 }); }
+    clone() { if (this.bodyUsed || this.body?.locked) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used"); return makeResponse({ ...this.#state, headers: [...this.#headers] }, bodyOf(this)); }
+    static json(data, init) { const r = new Response(JSON.stringify(data), init); if (!new Headers(init?.headers).has("content-type")) r.headers.set("content-type", "application/json"); return r; }
+    static error() { return makeResponse({ status: 0, statusText: "", type: "error", url: "", hidden: null, headers: [] }, null); }
+    static redirect(url, status = 302) {
+      if (![301, 302, 303, 307, 308].includes(status)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
+      return new Response(null, { status, headers: { location: new URL(String(url), host.baseUrl()).href } });
+    }
   }
   tag(Response);
-  const parseHeaders = (text) => text.split("\r\n").filter(Boolean).map((l) => { const i = l.indexOf(": "); return [l.slice(0, i), l.slice(i + 2)]; });
+  const { seal, unseal } = host.vault(() => {
+    let seal, unseal;
+    class Sealed {
+      #content;
+      static {
+        seal = (content) => { const s = new Sealed(); s.#content = content; return s; };
+        unseal = (s) => s.#content;
+      }
+    }
+    return { seal, unseal };
+  });
+  const makeResponse = ({ headers, ...state }, body) => {
+    const r = new Response(null, { headers });
+    const s = responseState(r);
+    s.status = state.status; s.statusText = state.statusText; s.type = state.type; s.url = state.url; s.hidden = state.hidden;
+    setBody(r, body);
+    return r;
+  };
+  const parseHeaders = (text) => text.split("\r\n").filter(Boolean).map((l) => { const i = l.indexOf(":"); return [l.slice(0, i), l.slice(i + 1).trim()]; });
+  const receiveResponse = (result) => {
+    const hides = result[6];
+    if (hides) return makeResponse({ status: 0, statusText: "", type: hides === 1 ? "opaque" : "opaqueredirect", url: "", hidden: seal(result), headers: [] }, null);
+    const status = result[1], url = result[2], text = result[3], type = result[4], bytes = result[5];
+    const headers = new Headers(parseHeaders(text));
+    if (!headers.has("content-type") && type) headers.set("content-type", type);
+    return makeResponse({ status: status || 200, statusText: "", type: "basic", url, hidden: null, headers: [...headers] }, bytes);
+  };
   define("fetch", function fetch(input, init) {
     return new Promise((resolve, reject) => {
       const request = new Request(input, init);
       const r = requestState(request);
       if (r.signal.aborted) return reject(r.signal.reason);
       r.signal.addEventListener("abort", () => reject(r.signal.reason));
-      host.request(r.method, r.url, flatten(r.headers), bodyOf(request), (result) => {
-        if (!result[0]) return reject(new TypeError("Failed to fetch"));
-        const out = new Response(null, { status: result[1] || 200, headers: parseHeaders(result[3]) });
-        if (!out.headers.has("content-type") && result[4]) out.headers.set("content-type", result[4]);
-        setBody(out, result[5]); out.url = result[2]; out.type = "basic";
-        resolve(out);
-      }, r.credentials, r.mode);
+      host.request(r.method, r.url, flatten(r.headers), bodyOf(request), (result) => { if (result[0]) resolve(receiveResponse(result)); else reject(new TypeError("Failed to fetch")); }, r.credentials, r.mode, r.destination);
     });
   });
 
@@ -3421,7 +3483,387 @@
   };
   }
 
+  let workerHooks, takeMessage;
+  {
+  const registrations = () => { const all = host.registrations(); all.pending ??= new Map(); all.watchers ??= new Set(); all.workers ??= new Map(); return all; };
+  const bestMatch = (url) => { let best; url = String(url).split("#")[0]; for (const r of registrations().values()) if (url.startsWith(r.scope) && !(best && best.scope.length >= r.scope.length)) best = r; return best; };
+  const watching = (f) => (...a) => { if (host.isLive(window)) host.task(() => f(...a)); };
+  const newestOf = (r) => r.installing ?? r.waiting ?? r.active;
+  const secret = {};
+  const guard = (key) => { if (key !== secret) throw new TypeError("Illegal constructor"); };
+  const isScript = (type) => /^\s*(text|application)\/(x-)?(java|ecma)script\s*(;|$)/i.test(type);
+  const dirOf = (url) => url.replace(/[?#].*$/, "").replace(/[^/]*$/, "");
+  const portsOf = (options) => [...(Array.isArray(options) ? options : options?.transfer ?? [])].filter((p) => Object.prototype.toString.call(p) === "[object MessagePort]");
+  const wrappers = new WeakMap();
+
+  class ServiceWorker extends EventTarget {
+    #record; #state;
+    constructor(key, record) {
+      guard(key); super();
+      this.#record = record; this.#state = record.state;
+      if (record.state !== "redundant") record.watchers.add(watching((state) => { this.#state = state; this.dispatchEvent(new Event("statechange")); }));
+    }
+    get scriptURL() { return this.#record.url; }
+    get state() { return this.#state; }
+    postMessage(message, options) { host.send(this.#record.id, "workerMessage", [clone(message, options), host.pageId(), location.origin, portsOf(options)]); }
+  }
+  handler(ServiceWorker, "statechange", "error");
+  tag(ServiceWorker);
+  const workerFor = (record) => { if (!record) return null; let o = wrappers.get(record); if (!o) wrappers.set(record, (o = new ServiceWorker(secret, record))); return o; };
+
+  class ServiceWorkerRegistration extends EventTarget {
+    #record; #now;
+    constructor(key, record) {
+      guard(key); super();
+      const { installing, waiting, active } = (this.#record = record);
+      this.#now = { installing, waiting, active };
+      record.watchers.add(watching((now, found) => { this.#now = now; if (found) this.dispatchEvent(new Event("updatefound")); }));
+    }
+    get scope() { return this.#record.scope; }
+    get updateViaCache() { return "imports"; }
+    get installing() { return workerFor(this.#now.installing); }
+    get waiting() { return workerFor(this.#now.waiting); }
+    get active() { return workerFor(this.#now.active); }
+    async unregister() {
+      const r = this.#record, all = registrations();
+      if (all.get(r.scope) !== r) return false;
+      all.delete(r.scope); r.gone = true; host.activate(r.scope, 0);
+      const { installing, waiting, active } = r;
+      if (!active || !isUsed(active)) { r.installing = r.waiting = r.active = null; for (const w of [installing, waiting, active]) dismiss(w); changed(r); }
+      return true;
+    }
+    async update() {
+      const w = newestOf(this.#record);
+      if (!w || this.#record.gone) throw new TypeError("Failed to update a ServiceWorker: there is no registration to update");
+      return startJob(this.#record.scope, w.url, w.type);
+    }
+  }
+  handler(ServiceWorkerRegistration, "updatefound");
+  tag(ServiceWorkerRegistration);
+  const registrationFor = (record) => { if (!record) return undefined; let o = wrappers.get(record); if (!o) wrappers.set(record, (o = new ServiceWorkerRegistration(secret, record))); return o; };
+
+  const changed = (r, found = false) => { const now = { installing: r.installing, waiting: r.waiting, active: r.active }; for (const f of [...r.watchers]) f(now, found); };
+  const setState = (w, state) => { w.state = state; for (const f of [...w.watchers]) f(state); };
+  const dismiss = (w) => { if (!w || w.state === "redundant") return; setState(w, "redundant"); registrations().workers.delete(w.id); host.terminate(w.id); };
+  const isUsed = (w) => host.clients().some((c) => c[3] === w.id);
+  const startJob = (scope, url, type) => new Promise((resolve, reject) => {
+    const all = registrations(), waiter = {
+      done: watching((r) => resolve(registrationFor(r))),
+      fail: watching((name, message) => reject(name === "TypeError" ? new TypeError(message) : new DOMException(message, name))),
+      again: watching(() => resolve(startJob(scope, url, type))),
+    };
+    const running = all.pending.get(scope);
+    if (running) { running.waiters.push(waiter); running.same.push(running.url === url && running.type === type); return; }
+    const job = { scope, url, type, waiters: [waiter], same: [true] };
+    all.pending.set(scope, job);
+    try { host.spawn(url, job); } catch (e) { all.pending.delete(scope); throw e; }
+  });
+
+  class ServiceWorkerContainer extends EventTarget {
+    #ready; #started = false; #queue = []; #onmessage = null;
+    constructor(key) { guard(key); super(); }
+    get controller() { const id = host.controller(); return id ? workerFor(registrations().workers.get(id)) : null; }
+    get ready() {
+      return (this.#ready ??= new Promise((resolve) => {
+        const all = registrations();
+        const check = () => { const r = bestMatch(host.url()); if (!r?.active) return false; resolve(registrationFor(r)); return true; };
+        if (check()) return;
+        const f = watching(() => { if (check()) all.watchers.delete(f); });
+        all.watchers.add(f);
+      }));
+    }
+    async register(url, options = {}) {
+      const script = new URL(String(url), host.baseUrl()), scope = options?.scope === undefined ? new URL("./", script) : new URL(String(options.scope), host.baseUrl());
+      const what = `Failed to register a ServiceWorker for scope ('${scope.href}') with script ('${script.href}'): `;
+      script.hash = scope.hash = "";
+      for (const u of [script, scope]) {
+        if (!/^https?:$/.test(u.protocol)) throw new TypeError(what + "The URL protocol is not supported.");
+        if (/%2f|%5c/i.test(u.pathname)) throw new TypeError(what + "The path contains an escaped slash.");
+        if (u.origin !== location.origin) throw new DOMException(what + "The origin does not match.", "SecurityError");
+      }
+      const type = options?.type === "module" ? "module" : "classic", known = registrations().get(scope.href), newest = known && newestOf(known);
+      if (newest && newest.url === script.href && newest.type === type) return registrationFor(known);
+      return startJob(scope.href, script.href, type);
+    }
+    async getRegistration(url = "") {
+      const u = new URL(String(url), host.baseUrl());
+      if (u.origin !== location.origin) throw new DOMException("The origin of the provided documentURL does not match the current origin.", "SecurityError");
+      return registrationFor(bestMatch(u.href));
+    }
+    async getRegistrations() { return [...registrations().values()].map(registrationFor); }
+    startMessages() { this.#started = true; for (const e of this.#queue.splice(0)) this.dispatchEvent(e); }
+    get onmessage() { return this.#onmessage; }
+    set onmessage(f) {
+      if (!this.#onmessage) this.addEventListener("message", (e) => { if (typeof this.#onmessage === "function") this.#onmessage.call(this, e); });
+      this.#onmessage = f; this.startMessages();
+    }
+    static { takeMessage = (c, e) => { if (c.#started || document.readyState !== "loading") { c.startMessages(); c.dispatchEvent(e); } else { c.#queue.push(e); document.addEventListener("DOMContentLoaded", () => c.startMessages(), { once: true }); } }; }
+  }
+  handler(ServiceWorkerContainer, "controllerchange", "messageerror");
+  tag(ServiceWorkerContainer);
+  const container = new ServiceWorkerContainer(secret);
+  Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: true, enumerable: true, get: () => container });
+
+  const cacheEntry = async (request, response) => {
+    const state = responseState(response), headers = [...response.headers];
+    if (state.status === 206) throw new TypeError("Partial response (status code 206) is unsupported");
+    if ((response.headers.get("vary") ?? "").split(",").some((v) => v.trim() === "*")) throw new TypeError("Vary header contains *");
+    const body = bodyOf(response) === null ? null : grab(response).slice();
+    return { url: request.url.split("#")[0], headers: [...request.headers], response: { ...state, headers }, body };
+  };
+  const matches = (entry, request, options) => {
+    if (request.method !== "GET" && !options?.ignoreMethod) return false;
+    const strip = (url) => { url = url.split("#")[0]; return options?.ignoreSearch ? url.split("?")[0] : url; };
+    if (strip(entry.url) !== strip(request.url)) return false;
+    if (options?.ignoreVary) return true;
+    const vary = new Headers(entry.response.headers).get("vary");
+    if (!vary) return true;
+    const stored = new Headers(entry.headers);
+    return vary.split(",").every((name) => stored.get(name.trim()) === request.headers.get(name.trim()));
+  };
+  const asRequest = (r) => (r instanceof Request ? r : new Request(r));
+  const revive = (entry) => makeResponse(entry.response, entry.body);
+  const cacheable = (request) => { if (!/^https?:/i.test(request.url)) throw new TypeError(`Request scheme '${request.url.split(":")[0]}' is unsupported`); if (request.method !== "GET") throw new TypeError(`Request method '${request.method}' is unsupported`); return request; };
+  class Cache {
+    #entries;
+    constructor(key, entries) { guard(key); this.#entries = entries; }
+    #put(entry) { const i = this.#entries.findIndex((e) => matches(e, { method: "GET", url: entry.url, headers: new Headers(entry.headers) })); if (i >= 0) this.#entries.splice(i, 1); this.#entries.push(entry); }
+    async match(request, options) { const r = asRequest(request), e = this.#entries.find((x) => matches(x, r, options)); return e && revive(e); }
+    async matchAll(request, options) { const r = request === undefined ? null : asRequest(request); return this.#entries.filter((x) => !r || matches(x, r, options)).map(revive); }
+    async put(request, response) { const r = cacheable(asRequest(request)); if (!(response instanceof Response)) throw new TypeError("Failed to execute 'put' on 'Cache': parameter 2 is not of type 'Response'."); this.#put(await cacheEntry(r, response)); }
+    async add(request) { return this.addAll([request]); }
+    async addAll(requests) {
+      const list = [...requests].map((r) => cacheable(asRequest(r)));
+      const all = await Promise.all(list.map(async (r) => { const response = await fetch(r); if (!response.ok) throw new TypeError("Request failed"); return cacheEntry(r, response); }));
+      for (const e of all) this.#put(e);
+    }
+    async delete(request, options) { const r = asRequest(request), old = this.#entries.length, kept = this.#entries.filter((e) => !matches(e, r, options)); this.#entries.splice(0, old, ...kept); return kept.length < old; }
+    async keys(request, options) { const r = request === undefined ? null : asRequest(request); return this.#entries.filter((x) => !r || matches(x, r, options)).map((e) => new Request(e.url, { headers: e.headers })); }
+  }
+  tag(Cache);
+  class CacheStorage {
+    constructor(key) { guard(key); }
+    async open(name) { const all = host.cacheStorage(); name = String(name); if (!all.has(name)) all.set(name, []); return new Cache(secret, all.get(name)); }
+    async has(name) { return host.cacheStorage().has(String(name)); }
+    async delete(name) { return host.cacheStorage().delete(String(name)); }
+    async keys() { return [...host.cacheStorage().keys()]; }
+    async match(request, options) {
+      for (const [name, entries] of host.cacheStorage()) if (options?.cacheName === undefined || String(options.cacheName) === name) { const r = await new Cache(secret, entries).match(request, options); if (r) return r; }
+      return undefined;
+    }
+  }
+  tag(CacheStorage);
+  const cacheStorage = new CacheStorage(secret);
+  Object.defineProperty(window, "caches", { configurable: true, enumerable: true, get: () => cacheStorage });
+
+  const exposed = new Set("Object Function Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError SuppressedError globalThis JSON Math Intl ArrayBuffer SharedArrayBuffer Atomics Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float16Array Float32Array Float64Array Uint8ClampedArray BigUint64Array BigInt64Array DataView Map BigInt Set WeakMap WeakSet WeakRef FinalizationRegistry Iterator Proxy Reflect decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape eval isFinite isNaN console WebAssembly DisposableStack AsyncDisposableStack self location navigator setTimeout setInterval clearTimeout clearInterval queueMicrotask structuredClone atob btoa fetch caches indexedDB crypto performance origin isSecureContext crossOriginIsolated reportError Event EventTarget CustomEvent MessageEvent ErrorEvent PromiseRejectionEvent CloseEvent ProgressEvent AbortController AbortSignal Blob File FileReader FormData Headers Request Response URL URLSearchParams TextEncoder TextDecoder DOMException MessageChannel MessagePort BroadcastChannel WebSocket EventSource Crypto CryptoKey SubtleCrypto Cache CacheStorage Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRequest IDBTransaction IDBVersionChangeEvent ImageData DOMMatrix DOMMatrixReadOnly DOMPoint DOMPointReadOnly DOMRect DOMRectReadOnly ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration".split(" "));
+
+  let boot, becomeWorker, handleFetch, workerMessage, released, visited;
+  becomeWorker = () => {
+    for (const key of Reflect.ownKeys(window)) if (typeof key === "string" && !exposed.has(key)) delete window[key];
+    let me = null, isActive = false, evaluating = false, updating = false;
+    const early = [];
+    const task = () => new Promise((resolve) => host.task(resolve));
+    const dispatch = (e) => EventTarget.prototype.dispatchEvent.call(window, e);
+    let settle;
+    class ExtendableEvent extends Event {
+      #pending = 0; #dispatching = false; #failed = false; #finish; #finished = new Promise((r) => (this.#finish = r));
+      #check() { if (!this.#pending && !this.#dispatching) this.#finish(!this.#failed); }
+      waitUntil(p) {
+        if (!this.#dispatching && !this.#pending) throw new DOMException("The event handler is already finished.", "InvalidStateError");
+        this.#pending++;
+        Promise.resolve(p).catch((e) => { this.#failed = true; console.error("waitUntil:", e); }).then(() => queueMicrotask(() => { this.#pending--; this.#check(); }));
+      }
+      static { settle = (e) => { e.#dispatching = true; dispatch(e); e.#dispatching = false; e.#check(); return e.#finished; }; }
+    }
+    tag(ExtendableEvent);
+    class InstallEvent extends ExtendableEvent {}
+    tag(InstallEvent);
+    class ExtendableMessageEvent extends ExtendableEvent {
+      constructor(type, init) { super(type, init); for (const [k, v] of Object.entries({ data: null, origin: "", lastEventId: "", source: null, ports: [] })) Object.defineProperty(this, k, { value: init?.[k] ?? v, enumerable: true }); }
+    }
+    tag(ExtendableMessageEvent);
+    let answerOf;
+    class FetchEvent extends ExtendableEvent {
+      #open = true; #answer = null;
+      constructor(type, init) {
+        super(type, init);
+        for (const [k, v] of Object.entries({ request: init.request, clientId: init.clientId ?? "", resultingClientId: init.resultingClientId ?? "", replacesClientId: "", preloadResponse: Promise.resolve(undefined), handled: init.handled ?? Promise.resolve() })) Object.defineProperty(this, k, { value: v, enumerable: true });
+      }
+      respondWith(r) {
+        if (!this.#open || this.#answer) throw new DOMException("Failed to execute 'respondWith' on 'FetchEvent': The event has already been responded to.", "InvalidStateError");
+        this.stopImmediatePropagation();
+        this.#answer = Promise.resolve(r);
+        this.waitUntil(this.#answer.catch(() => {}));
+      }
+      static { answerOf = (e) => { e.#open = false; return e.#answer; }; }
+    }
+    tag(FetchEvent);
+
+    class Client {
+      #info;
+      constructor(key, info) { guard(key); this.#info = info; }
+      get id() { return String(this.#info[0]); }
+      get url() { return this.#info[1]; }
+      get type() { return "window"; }
+      get frameType() { return this.#info[2] ? "nested" : "top-level"; }
+      postMessage(message, options) { host.send(this.#info[0], "clientMessage", [clone(message), me, location.origin, portsOf(options)]); }
+    }
+    tag(Client);
+    class WindowClient extends Client {
+      get visibilityState() { return "visible"; }
+      get focused() { return this.frameType === "top-level"; }
+      async focus() { return this; }
+      async navigate(url) {
+        const u = new URL(String(url), location.href);
+        if (u.origin !== location.origin) throw new TypeError("Cannot navigate to another origin");
+        if (!host.clients().some((c) => String(c[0]) === this.id && c[3] === me.id)) throw new TypeError("This service worker is not the client's active service worker.");
+        host.navigateClient(Number(this.id), u.href);
+        return this;
+      }
+    }
+    tag(WindowClient);
+    const clientAt = (id) => { const info = host.clients().find((c) => c[0] === id); return info ? new WindowClient(secret, info) : null; };
+    class Clients {
+      constructor(key) { guard(key); }
+      async get(id) { return clientAt(Number(id)) ?? undefined; }
+      async matchAll(options) { return options?.type && options.type !== "window" && options.type !== "all" ? [] : host.clients().filter((c) => options?.includeUncontrolled || c[3] === me.id).map((c) => new WindowClient(secret, c)); }
+      async openWindow() { throw new DOMException("Not allowed to open a window.", "InvalidAccessError"); }
+      async claim() {
+        if (me.state !== "activating" && me.state !== "activated") throw new DOMException("Only the active worker can claim clients.", "InvalidStateError");
+        for (const c of host.clients()) if (c[3] !== me.id && bestMatch(c[1]) === me.reg) host.setController(c[0], me.id);
+      }
+    }
+    tag(Clients);
+
+    class WorkerGlobalScope extends EventTarget { constructor() { throw new TypeError("Illegal constructor"); } }
+    handler(WorkerGlobalScope, "error", "unhandledrejection", "rejectionhandled", "languagechange", "online", "offline");
+    tag(WorkerGlobalScope);
+    class ServiceWorkerGlobalScope extends WorkerGlobalScope {}
+    handler(ServiceWorkerGlobalScope, "install", "activate", "fetch", "message", "messageerror", "push", "notificationclick", "notificationclose", "sync", "periodicsync");
+    tag(ServiceWorkerGlobalScope);
+    Object.setPrototypeOf(window, ServiceWorkerGlobalScope.prototype);
+    const clients = new Clients(secret);
+    const property = (name, get) => Object.defineProperty(window, name, { configurable: true, enumerable: true, get });
+    property("clients", () => clients);
+    property("registration", () => registrationFor(me.reg));
+    property("serviceWorker", () => workerFor(me));
+    define("skipWaiting", async function skipWaiting() { me.skip = true; me.advance(); });
+    define("importScripts", function importScripts(...urls) {
+      if (me.type === "module") throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
+      for (const url of urls.map((u) => new URL(String(u), location.href).href)) {
+        let bytes = me.sources.get(url);
+        if (!bytes) {
+          const got = evaluating || me.state === "installing" ? host.fetchNow(url) : null;
+          if (!got || !isScript(got[1])) throw new DOMException(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${url}' failed to load.`, "NetworkError");
+          me.sources.set(url, (bytes = seal(got[0])));
+        }
+        host.runScript(unseal(bytes), url);
+      }
+    });
+
+    const load = (url, mode) => new Promise((resolve) => host.request("GET", url, mode === "same-origin" ? ["Service-Worker", "script"] : [], null, (r) => resolve(r[0] && (r[1] || 200) < 300 ? r : null), "same-origin", mode, "script"));
+    const same = (sealed, bytes) => host.sameBytes(unseal(sealed), bytes);
+    const isCurrent = async (old, bytes) => {
+      if (!same(old.sources.get(old.url), bytes)) return false;
+      for (const [url, before] of old.sources) if (url !== old.url) { const now = await load(url, "no-cors"); if (now && !same(before, now[5])) return false; }
+      return true;
+    };
+    boot = async (job) => {
+      const all = registrations();
+      const finish = (name, ...a) => { if (all.pending.get(job.scope) === job) all.pending.delete(job.scope); job.waiters.forEach((w, i) => (job.same[i] ? w[name](...a) : w.again())); };
+      const give = (name, message) => { finish("fail", name, `Failed to register a ServiceWorker for scope ('${job.scope}') with script ('${job.url}'): ${message}`); host.terminate(host.pageId()); };
+      const main = await load(job.url, "same-origin");
+      if (!main) return give("TypeError", "The script could not be loaded.");
+      if (main[2] !== job.url) return give("SecurityError", "The script resource is behind a redirect, which is disallowed.");
+      const headers = new Headers(parseHeaders(main[3]));
+      if (!isScript(main[4])) return give("SecurityError", `The script has an unsupported MIME type ('${main[4]}').`);
+      const widest = headers.has("service-worker-allowed") ? new URL(headers.get("service-worker-allowed"), job.url).href : dirOf(job.url);
+      if (!job.scope.startsWith(widest)) return give("SecurityError", `The path of the provided scope is not under the max scope allowed ('${widest}'). Adjust the scope, move the Service Worker script, or use the Service-Worker-Allowed HTTP header to allow the scope.`);
+      let reg = all.get(job.scope);
+      const old = reg && newestOf(reg);
+      if (old && old.url === job.url && old.type === job.type && (await isCurrent(old, main[5])) && all.get(job.scope) === reg) { finish("done", reg); return host.terminate(host.pageId()); }
+      reg = all.get(job.scope) ?? { scope: job.scope, installing: null, waiting: null, active: null, gone: false, watchers: new Set() };
+      me = { id: host.pageId(), url: job.url, type: job.type, state: "parsed", reg, skip: false, sources: new Map([[job.url, seal(main[5])]]), watchers: new Set(), advance: () => host.task(advance) };
+      evaluating = true;
+      try { if (job.type === "module") await host.importModule(job.url); else host.runScript(main[5], job.url); }
+      catch (e) { console.error(e); return give("TypeError", "ServiceWorker script evaluation failed"); }
+      finally { evaluating = false; }
+      if (!all.has(job.scope)) { all.set(job.scope, reg); reg.gone = false; }
+      all.workers.set(me.id, me);
+      dismiss(reg.installing);
+      reg.installing = me; setState(me, "installing"); changed(reg, true); finish("done", reg);
+      await task();
+      const ok = await settle(new InstallEvent("install"));
+      if (me.state === "redundant") return;
+      reg.installing = null;
+      if (!ok) { if (!reg.waiting && !reg.active && all.get(reg.scope) === reg) all.delete(reg.scope); changed(reg); return dismiss(me); }
+      dismiss(reg.waiting);
+      reg.waiting = me; changed(reg); setState(me, "installed");
+      me.advance();
+    };
+    const advance = async () => {
+      const reg = me?.reg, old = reg?.active;
+      if (!reg || reg.waiting !== me || old?.state === "activating" || (old && !me.skip && isUsed(old))) return;
+      reg.waiting = null; reg.active = me; changed(reg); setState(me, "activating");
+      if (!reg.gone) host.activate(reg.scope, me.id);
+      if (old) { for (const c of host.clients()) if (c[3] === old.id) host.setController(c[0], me.id); dismiss(old); }
+      for (const f of [...registrations().watchers]) f();
+      await settle(new ExtendableEvent("activate"));
+      setState(me, "activated");
+      isActive = true;
+      for (const f of early.splice(0)) handleFetch(f);
+      reg.waiting?.advance();
+    };
+    released = () => {
+      const reg = me?.reg;
+      if (!reg || reg.active !== me) return;
+      if (reg.gone && !isUsed(me)) { const { installing, waiting } = reg; reg.installing = reg.waiting = reg.active = null; for (const w of [installing, waiting, me]) dismiss(w); changed(reg); } else reg.waiting?.advance();
+    };
+    visited = () => {
+      if (updating || !me || me.reg.gone) return;
+      updating = true;
+      setTimeout(() => { const w = newestOf(me.reg); (w && !me.reg.gone ? startJob(me.reg.scope, w.url, w.type) : Promise.resolve()).catch(() => {}).then(() => (updating = false)); }, 1000);
+    };
+    workerMessage = async ([data, id, origin, ports]) => {
+      const source = clientAt(id) ?? workerFor(registrations().workers.get(id));
+      await settle(new ExtendableMessageEvent("message", { data: clone(data), origin, source, ports }));
+    };
+    const answerWith = (id, r) => {
+      const state = responseState(r);
+      if (state.hidden) return host.answer(id, unseal(state.hidden), true);
+      if (state.type === "error") throw new TypeError("an error response was passed to respondWith()");
+      host.answer(id, [true, state.status, state.url, [...r.headers].map(([k, v]) => `${k}: ${v}\r\n`).join(""), r.headers.get("content-type") ?? "", grab(r), 0], false);
+    };
+    handleFetch = (given) => {
+      if (!isActive) { early.push(given); return; }
+      const [id, url, method, headers, body, mode, destination, credentials, client, resulting, accept] = given;
+      let handled, broken;
+      const promise = new Promise((resolve, reject) => { handled = resolve; broken = reject; });
+      promise.catch(() => {});
+      const request = new Request(url, { method, headers });
+      if (!request.headers.has("accept")) request.headers.set("accept", accept);
+      Object.assign(requestState(request), { mode, destination, credentials, redirect: mode === "navigate" ? "manual" : "follow" });
+      setBody(request, body);
+      const e = new FetchEvent("fetch", { cancelable: true, request, clientId: client ? String(client) : "", resultingClientId: resulting ? String(resulting) : "", handled: promise });
+      settle(e);
+      const answer = answerOf(e);
+      if (!answer) { host.answer(id, e.defaultPrevented ? false : null); return handled(); }
+      answer.then((r) => { if (!(r instanceof Response)) throw new TypeError("an object that was not a Response was passed to respondWith()"); answerWith(id, r); handled(); })
+        .catch((error) => { console.error(`The FetchEvent for "${url}" resulted in a network error response:`, error); host.answer(id, false); broken(new TypeError("Failed to fetch")); });
+    };
+  };
+  workerHooks = {
+    becomeWorker,
+    boot: (job) => boot(job), handleFetch: (a) => handleFetch(a), workerMessage: (a) => workerMessage(a), released: () => released(), visited: () => visited(),
+    clientMessage([data, record, origin, ports]) { takeMessage(container, new MessageEvent("message", { data: clone(data), origin, source: workerFor(record), ports })); },
+    controllerChanged() { container.dispatchEvent(new Event("controllerchange")); },
+    hideWorkers() { delete Navigator.prototype.serviceWorker; for (const n of ["caches", "Cache", "CacheStorage", "ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration"]) delete window[n]; },
+  };
+  }
+
   return {
+    ...workerHooks,
     createWebgl, flushGl, clone, history, loadMedia, updateMedia, controlMedia,
     receive([data, origin, source, ports]) { window.dispatchEvent(new MessageEvent("message", { data, origin, source, ports: ports ? [...ports] : [] })); },
     animation(frames, options) {

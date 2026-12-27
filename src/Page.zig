@@ -28,6 +28,7 @@ const media = @import("web/media.zig");
 const range = @import("web/range.zig");
 const tree_ops = @import("web/tree.zig");
 const url_parser = @import("web/url.zig");
+const workers = @import("web/workers.zig");
 const window_bindings = @import("web/window.zig");
 
 const Page = @This();
@@ -44,6 +45,10 @@ style_arena: std.heap.ArenaAllocator,
 layout_arena: std.heap.ArenaAllocator,
 scratch: std.heap.ArenaAllocator,
 realm: *js.Realm,
+id: u32,
+is_worker: bool = false,
+is_ending: bool = false,
+controller: ?*Page = null,
 window: ?*Object = null,
 document: *dom.Document,
 parent: ?*Page = null,
@@ -106,6 +111,19 @@ loader: loading.Loader = .{},
 const home_page = @embedFile("home.html");
 
 pub fn create(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewport) Error!*Page {
+    return createAs(engine, parent, frame, viewport, false);
+}
+
+pub fn createWorker(engine: *Engine, url: []const u8) Error!*Page {
+    const page = try createAs(engine, null, null, .{ .width = 0, .height = 0 }, true);
+    page.url = try page.keep(url);
+    page.base_url = page.url;
+    const vm = engine.vm;
+    _ = try vm.call(try vm.getNamed(page.prelude, "becomeWorker"), .undefined, &.{});
+    return page;
+}
+
+fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewport, is_worker: bool) Error!*Page {
     const gpa = engine.gpa;
     const vm = engine.vm;
     const page = try gpa.create(Page);
@@ -118,6 +136,8 @@ pub fn create(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.View
         .layout_arena = .init(gpa),
         .scratch = .init(gpa),
         .realm = undefined,
+        .id = engine.next_page,
+        .is_worker = is_worker,
         .document = undefined,
         .parent = parent,
         .frame_element = frame,
@@ -125,6 +145,7 @@ pub fn create(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.View
         .started = engine.now(),
         .cascade = undefined,
     };
+    engine.next_page += 1;
     page.cascade = .init(page.style_arena.allocator());
     page.cascade.rules_arena = page.rules_arena.allocator();
     page.cascade.viewport = viewport;
@@ -200,6 +221,7 @@ pub fn detach(page: *Page) void {
     }
     page.frame_callbacks.clearRetainingCapacity();
     for (page.players.items) |m| m.stop();
+    workers.left(page) catch {};
     page.engine.forget(page);
 }
 
@@ -310,6 +332,7 @@ pub fn show(page: *Page, url: []const u8, html: []const u8) Error!void {
     page.document.root.document = page.document;
     page.document.page = page;
     page.document.has_view = true;
+    try workers.located(page);
     try loading.start(page, html);
 }
 
@@ -346,6 +369,7 @@ fn explain(err: anyerror) []const u8 {
         error.TooManyHttpRedirects => "The site redirects too many times.",
         error.FileNotFound => "There is no such file.",
         error.IsDir => "This is a folder, not a file.",
+        error.RefusedByWorker => "The site's service worker gave no usable answer.",
         error.UnsupportedScheme, error.InvalidUrl => "This kind of address is not supported.",
         else => "Something went wrong while loading.",
     };
@@ -743,6 +767,7 @@ pub fn navigate(page: *Page, reference: []const u8, replace: bool) Error!void {
 }
 
 pub fn navigateFrom(page: *Page, from: *const Page, reference: []const u8, post: ?net.Post, replace: bool) Error!void {
+    if (page.is_worker) return;
     const a = page.engine.scratch.allocator();
     const parsed = (try url_parser.parse(a, reference, page.base_url)) orelse return;
     if (std.mem.eql(u8, parsed.scheme, "javascript:")) {
@@ -804,6 +829,7 @@ fn hashEvent(vm: *js.Vm, c: *const js.Vm.Call) Error!Value {
 }
 
 pub fn reload(page: *Page) Error!void {
+    if (page.is_worker) return;
     if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = page.url });
     page.engine.navigation = .reload;
 }

@@ -650,5 +650,5 @@ pub fn installObserver(vm: *Vm, page: *Page) Error!void {
     try helpers.methods(vm, p, &.{ .{ "observe", observe, 1 }, .{ "disconnect", disconnect, 0 }, .{ "takeRecords", takeRecords, 0 } });
     const registry = page.prototype(.CustomElementRegistry);
     try helpers.methods(vm, registry, &.{ .{ "define", define, 2 }, .{ "whenDefined", whenDefined, 1 }, .{ "get", getDefinition, 1 }, .{ "upgrade", upgradeTree, 1 } });
-    try vm.define(vm.realm.global, .string(try vm.intern("customElements")), .object(try vm.newObjectWith(registry, .object)), .constant);
+    try vm.define(vm.realm.global, .string(try vm.intern("customElements")), .object(try vm.newObjectWith(registry, .object)), .method);
 }

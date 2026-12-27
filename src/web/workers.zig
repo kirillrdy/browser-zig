@@ -1,0 +1,359 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const net = @import("../net.zig");
+const Page = @import("../Page.zig");
+const js = @import("../js/js.zig");
+const b = @import("bind.zig");
+const Engine = @import("Engine.zig");
+const loading = @import("loading.zig");
+const url_parser = @import("url.zig");
+const Vm = b.Vm;
+const Value = b.Value;
+const Call = b.Call;
+const Error = b.Error;
+
+pub const Active = struct { scope: []const u8, page: *Page };
+pub const Intercept = struct { id: u32, resource: *Engine.Resource, worker: *Page };
+
+fn isNavigation(q: net.Request) bool {
+    return q.is_navigation or q.mode == .navigate;
+}
+
+pub fn isRemote(url: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(url, "http:") or std.ascii.startsWithIgnoreCase(url, "https:");
+}
+
+pub fn isTrusted(a: Allocator, url: []const u8) Allocator.Error!bool {
+    const u = try url_parser.parse(a, url, null) orelse return false;
+    if (std.mem.eql(u8, u.scheme, "https:")) return true;
+    if (!std.mem.eql(u8, u.scheme, "http:")) return false;
+    return std.mem.eql(u8, u.host, "localhost") or std.mem.endsWith(u8, u.host, ".localhost") or std.mem.startsWith(u8, u.host, "127.") or std.mem.eql(u8, u.host, "[::1]");
+}
+
+pub fn match(e: *const Engine, url: []const u8) ?*Page {
+    const clean, _ = net.splitFragment(url);
+    var best: ?Active = null;
+    for (e.active.items) |w| {
+        if (std.mem.startsWith(u8, clean, w.scope) and (best == null or w.scope.len > best.?.scope.len)) best = w;
+    }
+    return if (best) |w| w.page else null;
+}
+
+pub fn handlerFor(e: *Engine, options: net.Request, page: *const Page) Allocator.Error!?*Page {
+    if (page.is_worker or !isRemote(options.url)) return null;
+    const worker = (if (isNavigation(options)) match(e, options.url) else page.controller) orelse return null;
+    if (worker.is_ending) return null;
+    const kind: Value = .string(try e.vm.intern("fetch"));
+    for (worker.listeners.items.items) |l| if (l.type == kind) return worker;
+    return null;
+}
+
+pub fn send(e: *Engine, page: *Page, name: []const u8, argument: Value) Error!void {
+    if (page.detached or !page.prelude.isObject()) return;
+    try e.queueCallback(page, try e.vm.getNamed(page.prelude, name), argument);
+}
+
+pub fn intercept(e: *Engine, worker: *Page, r: *Engine.Resource) Allocator.Error!void {
+    r.refs += 1;
+    e.next_intercept += 1;
+    try e.intercepted.append(e.gpa, .{ .id = e.next_intercept, .resource = r, .worker = worker });
+    try e.tasks.append(e.gpa, .{ .page = worker, .work = .{ .intercept = e.next_intercept } });
+}
+
+fn take(e: *Engine, id: u32) ?Intercept {
+    for (e.intercepted.items, 0..) |x, i| if (x.id == id) return e.intercepted.orderedRemove(i);
+    return null;
+}
+
+pub fn deliver(e: *Engine, worker: *Page, id: u32) Error!void {
+    const r = for (e.intercepted.items) |x| {
+        if (x.id == id) break x.resource;
+    } else return;
+    const vm = e.vm;
+    const q = r.request;
+    const headers = try vm.newArray(&.{});
+    for (q.headers) |h| try headers.push(&vm.heap, .object(try vm.newArray(&.{ try b.text(vm, h.name), try b.text(vm, h.value) })));
+    const body: Value = if (q.body) |bytes| blk: {
+        const array = try js.typed_array.newArray(vm, .uint8, bytes.len);
+        @memcpy(js.typed_array.bytesOf(.object(array)).?[0..bytes.len], bytes);
+        break :blk .object(array);
+    } else .null;
+    const client: Value = if (r.client) |c| .int(@intCast(c)) else .int(0);
+    _ = try e.callback(try vm.getNamed(worker.prelude, "handleFetch"), .undefined, &.{.object(try vm.newArray(&.{
+        .int(@intCast(id)),
+        try b.text(vm, q.url),
+        try b.text(vm, q.method),
+        .object(headers),
+        body,
+        try b.text(vm, switch (q.mode) {
+            .navigate => "navigate",
+            .cors => "cors",
+            .no_cors => "no-cors",
+            .same_origin => "same-origin",
+        }),
+        try b.text(vm, if (q.destination == .empty) "" else @tagName(q.destination)),
+        try b.text(vm, switch (q.credentials) {
+            .include => "include",
+            .same_origin => "same-origin",
+            .omit => "omit",
+        }),
+        if (isNavigation(q)) .int(0) else client,
+        if (q.is_navigation and q.destination == .document) client else .int(0),
+        try b.text(vm, net.acceptOf(q.destination)),
+    }))});
+}
+
+pub fn forget(e: *Engine, page: *Page) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < e.active.items.len) {
+        if (e.active.items[i].page == page) e.gpa.free(e.active.orderedRemove(i).scope) else i += 1;
+    }
+    if (!page.is_worker) return;
+    for (e.pages.items) |p| if (p.controller == page) {
+        p.controller = null;
+    };
+    i = 0;
+    while (i < e.intercepted.items.len) {
+        if (e.intercepted.items[i].worker != page) {
+            i += 1;
+            continue;
+        }
+        const r = e.intercepted.orderedRemove(i).resource;
+        try e.download(r);
+        r.release();
+    }
+}
+
+fn answer(vm: *Vm, c: *const Call) Error!Value {
+    const e = b.engineOf(vm);
+    const x = take(e, try vm.toUint32(c.arg(0))) orelse return .undefined;
+    const r = x.resource;
+    defer r.release();
+    const result = c.arg(1);
+    if (result == .null) {
+        try e.download(r);
+        return .undefined;
+    }
+    if (result.isObject()) try accept(vm, r, result, c.arg(2) == .true) else r.failure = error.RefusedByWorker;
+    if (r.response == null and r.failure == null) try e.download(r) else try e.complete(r);
+    return .undefined;
+}
+
+fn accept(vm: *Vm, r: *Engine.Resource, result: Value, is_hidden: bool) Error!void {
+    const a = r.arena.allocator();
+    const own = r.request.url;
+    const status = try vm.toUint32(try vm.get(result, .int(1)));
+    const given = try a.dupe(u8, try b.string(vm, try vm.get(result, .int(2))));
+    const headers = try a.dupe(u8, try b.string(vm, try vm.get(result, .int(3))));
+    const kind = if (is_hidden) try vm.toUint32(try vm.get(result, .int(6))) else 0;
+    const url = if (given.len == 0) own else given;
+    const is_redirect = status >= 301 and status <= 308 and status != 304 and status != 305 and status != 306;
+    if (is_redirect and kind == 0) if (net.headerOf(headers, "location")) |to| {
+        const next = try url_parser.parse(a, to, url) orelse {
+            r.failure = error.InvalidUrl;
+            return;
+        };
+        const address = try next.format(a);
+        if (!isRemote(address) or (r.request.mode == .same_origin and !try isSameOrigin(a, address, own))) {
+            r.failure = error.RefusedByWorker;
+            return;
+        }
+        r.request.url = address;
+        r.request.method = "GET";
+        r.request.body = null;
+        return;
+    };
+    const refused = switch (kind) {
+        0 => false,
+        1 => r.request.mode != .no_cors,
+        else => !isNavigation(r.request),
+    };
+    if (refused or status < 200 or status > 599) {
+        r.failure = error.RefusedByWorker;
+        return;
+    }
+    r.response = .{
+        .url = if (isNavigation(r.request) and kind == 0) own else url,
+        .status = @intCast(status),
+        .headers = headers,
+        .content_type = try a.dupe(u8, try b.string(vm, try vm.get(result, .int(4)))),
+        .body = try a.dupe(u8, js.typed_array.bytesOf(try vm.get(result, .int(5))) orelse ""),
+    };
+    r.from_worker = true;
+    r.is_opaque = kind == 1;
+}
+
+pub fn isSameOrigin(a: Allocator, one: []const u8, other: []const u8) Allocator.Error!bool {
+    const x = try url_parser.parse(a, one, null) orelse return false;
+    const y = try url_parser.parse(a, other, null) orelse return false;
+    return std.mem.eql(u8, try x.origin(a), try y.origin(a));
+}
+
+pub fn located(page: *Page) Error!void {
+    const e = page.engine;
+    if (std.mem.startsWith(u8, page.url, "about:")) {
+        if (page.parent) |p| page.controller = p.controller;
+        return;
+    }
+    const vm = e.vm;
+    if (!try isTrusted(e.scratch.allocator(), page.url)) {
+        _ = try vm.call(try vm.getNamed(page.prelude, "hideWorkers"), .undefined, &.{});
+        return;
+    }
+    page.controller = match(e, page.url);
+    if (page.controller) |w| try send(e, w, "visited", .empty);
+}
+
+pub fn left(page: *Page) Error!void {
+    const w = page.controller orelse return;
+    page.controller = null;
+    try send(page.engine, w, "released", .empty);
+}
+
+fn pageAt(vm: *Vm, c: *const Call, i: usize) Error!?*Page {
+    const id = try vm.toUint32(c.arg(i));
+    for (b.engineOf(vm).pages.items) |p| if (p.id == id and !p.detached) return p;
+    return null;
+}
+
+fn pageId(vm: *Vm, _: *const Call) Error!Value {
+    return .int(@intCast(b.pageOf(vm).id));
+}
+
+fn controller(vm: *Vm, _: *const Call) Error!Value {
+    return .int(if (b.pageOf(vm).controller) |w| @intCast(w.id) else 0);
+}
+
+fn setController(vm: *Vm, c: *const Call) Error!Value {
+    const page = try pageAt(vm, c, 0) orelse return .undefined;
+    const worker = try pageAt(vm, c, 1) orelse return .undefined;
+    const old = page.controller;
+    if (old == worker) return .undefined;
+    page.controller = worker;
+    if (old) |w| try send(page.engine, w, "released", .empty);
+    try send(page.engine, page, "controllerChanged", .empty);
+    return .undefined;
+}
+
+fn spawn(vm: *Vm, c: *const Call) Error!Value {
+    const e = b.engineOf(vm);
+    const page = try Page.createWorker(e, try b.string(vm, c.arg(0)));
+    try send(e, page, "boot", c.arg(1));
+    return .int(@intCast(page.id));
+}
+
+fn sendTo(vm: *Vm, c: *const Call) Error!Value {
+    const page = try pageAt(vm, c, 0) orelse return .false;
+    try send(page.engine, page, try b.string(vm, c.arg(1)), c.arg(2));
+    return .true;
+}
+
+fn terminate(vm: *Vm, c: *const Call) Error!Value {
+    const page = try pageAt(vm, c, 0) orelse return .undefined;
+    if (!page.is_worker or page.is_ending) return .undefined;
+    page.is_ending = true;
+    const e = page.engine;
+    try e.ending.append(e.gpa, page);
+    return .undefined;
+}
+
+fn activate(vm: *Vm, c: *const Call) Error!Value {
+    const e = b.engineOf(vm);
+    const scope = try b.string(vm, c.arg(0));
+    for (e.active.items, 0..) |w, i| if (std.mem.eql(u8, w.scope, scope)) {
+        e.gpa.free(e.active.orderedRemove(i).scope);
+        break;
+    };
+    if (try pageAt(vm, c, 1)) |page| {
+        const kept = try e.gpa.dupe(u8, scope);
+        errdefer e.gpa.free(kept);
+        try e.active.append(e.gpa, .{ .scope = kept, .page = page });
+    }
+    return .undefined;
+}
+
+fn clients(vm: *Vm, _: *const Call) Error!Value {
+    const own = b.pageOf(vm);
+    const e = own.engine;
+    const a = b.scratch(vm);
+    const list = try vm.newArray(&.{});
+    for (e.pages.items) |p| {
+        if (p.detached or p.is_worker or p.loader.phase == .waiting or !isRemote(p.url) or !try isSameOrigin(a, p.url, own.url)) continue;
+        try list.push(&vm.heap, .object(try vm.newArray(&.{
+            .int(@intCast(p.id)),
+            try b.text(vm, p.url),
+            .boolean(p.parent != null),
+            .int(if (p.controller) |w| @intCast(w.id) else 0),
+        })));
+    }
+    return .object(list);
+}
+
+fn navigateClient(vm: *Vm, c: *const Call) Error!Value {
+    const page = try pageAt(vm, c, 0) orelse return .false;
+    try page.navigate(try b.string(vm, c.arg(1)), false);
+    return .true;
+}
+
+fn runScript(vm: *Vm, c: *const Call) Error!Value {
+    const page = b.pageOf(vm);
+    const bytes = js.typed_array.bytesOf(c.arg(0)) orelse "";
+    const text = try net.decodeText(b.scratch(vm), bytes, "text/javascript; charset=utf-8");
+    const code = try vm.compileScript(text, .{ .url = try page.keep(try b.string(vm, c.arg(1))) });
+    return vm.runCode(code, page.realm.this);
+}
+
+fn importModule(vm: *Vm, c: *const Call) Error!Value {
+    const page = b.pageOf(vm);
+    const e = page.engine;
+    const url = try b.string(vm, c.arg(0));
+    if (e.resources.fetchRemove(url)) |entry| entry.value.release();
+    return loading.importModule(page, page.base_url, url);
+}
+
+fn vault(vm: *Vm, c: *const Call) Error!Value {
+    const e = b.engineOf(vm);
+    if (e.vault == .undefined) e.vault = try vm.call(c.arg(0), .undefined, &.{});
+    return e.vault;
+}
+
+fn sameBytes(_: *Vm, c: *const Call) Error!Value {
+    const one = js.typed_array.bytesOf(c.arg(0)) orelse return .false;
+    const other = js.typed_array.bytesOf(c.arg(1)) orelse return .false;
+    return .boolean(std.mem.eql(u8, one, other));
+}
+
+fn fetchNow(vm: *Vm, c: *const Call) Error!Value {
+    const page = b.pageOf(vm);
+    const e = page.engine;
+    var arena: std.heap.ArenaAllocator = .init(e.gpa);
+    defer arena.deinit();
+    const url = try b.string(vm, c.arg(0));
+    if (!isRemote(url)) return .null;
+    const response = net.send(arena.allocator(), e.client, &e.cookies, .{ .url = url, .initiator = page.url, .destination = .script }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .null,
+    };
+    if (response.status < 200 or response.status > 299) return .null;
+    const array = try js.typed_array.newArray(vm, .uint8, response.body.len);
+    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..response.body.len], response.body);
+    return .object(try vm.newArray(&.{ .object(array), try b.text(vm, response.content_type) }));
+}
+
+pub const functions = [_]@import("window.zig").NativeEntry{
+    .{ "pageId", .{}, pageId },
+    .{ "controller", .{}, controller },
+    .{ "setController", .{}, setController },
+    .{ "spawn", .{}, spawn },
+    .{ "send", .{}, sendTo },
+    .{ "terminate", .{}, terminate },
+    .{ "activate", .{}, activate },
+    .{ "clients", .{}, clients },
+    .{ "navigateClient", .{}, navigateClient },
+    .{ "runScript", .{}, runScript },
+    .{ "importModule", .{}, importModule },
+    .{ "fetchNow", .{}, fetchNow },
+    .{ "vault", .{}, vault },
+    .{ "sameBytes", .{}, sameBytes },
+    .{ "answer", .{}, answer },
+};

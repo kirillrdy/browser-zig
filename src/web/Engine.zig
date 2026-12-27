@@ -22,6 +22,7 @@ const media = @import("media.zig");
 const Player = @import("../media/Player.zig");
 const tree = @import("tree.zig");
 const url_parser = @import("url.zig");
+const workers = @import("workers.zig");
 
 const Engine = @This();
 
@@ -72,6 +73,12 @@ quit: bool = false,
 full_layout: bool = false,
 sound: ?*const Player.Sound = null,
 cookies: Cookies,
+next_page: u32 = 1,
+active: std.ArrayList(workers.Active) = .empty,
+ending: std.ArrayList(*Page) = .empty,
+intercepted: std.ArrayList(workers.Intercept) = .empty,
+next_intercept: u32 = 0,
+vault: Value = .undefined,
 
 pub const Navigation = union(enum) { push: Destination, replace: Destination, reload, traverse: i32 };
 
@@ -108,6 +115,7 @@ const Task = struct {
         callback: struct { function: Value, argument: Value },
         notify: struct { waiter: Waiter, resource: *Resource },
         run: *const fn (*Page) Error!void,
+        intercept: u32,
     },
 };
 
@@ -133,6 +141,11 @@ pub const Resource = struct {
     image: ?*const Image = null,
     image_decoded: bool = false,
     code: ?*Code = null,
+    key: []const u8 = "",
+    owner: ?*Page = null,
+    client: ?u32 = null,
+    from_worker: bool = false,
+    is_opaque: bool = false,
 
     pub fn ok(r: *const Resource) bool {
         const response = r.response orelse return false;
@@ -171,9 +184,21 @@ pub const Resource = struct {
         if (r.engine.wake) |fd| _ = std.os.linux.write(fd, std.mem.asBytes(&@as(u64, 1)), 8);
     }
 
+    fn dropWaiters(r: *Resource, page: *const Page) void {
+        var n: usize = 0;
+        while (n < r.waiters.items.len) {
+            if (r.waiters.items[n].page != page) {
+                n += 1;
+                continue;
+            }
+            _ = r.waiters.orderedRemove(n);
+            r.refs -= 1;
+        }
+    }
+
     pub fn release(r: *Resource) void {
         r.refs -= 1;
-        if (r.refs == 0) r.destroy();
+        if (r.refs == 0 and r.future == null) r.destroy();
     }
 
     fn destroy(r: *Resource) void {
@@ -189,6 +214,7 @@ const ScriptRequest = struct {
     page: *Page,
     callback: Value,
     credentials: net.Credentials,
+    mode: net.Mode,
     origin: []const u8,
 
     fn destroy(s: *ScriptRequest) void {
@@ -284,6 +310,15 @@ pub fn destroy(e: *Engine) void {
         r.release();
     }
     e.loads.clearRetainingCapacity();
+    for (e.intercepted.items) |x| {
+        x.resource.refs -= @intCast(x.resource.waiters.items.len);
+        x.resource.waiters.clearRetainingCapacity();
+        x.resource.release();
+    }
+    e.intercepted.deinit(gpa);
+    for (e.active.items) |w| gpa.free(w.scope);
+    e.active.deinit(gpa);
+    e.ending.deinit(gpa);
     for (e.tasks.items) |t| if (t.work == .notify) t.work.notify.resource.release();
     e.clearCache();
     for (e.requests.items) |r| {
@@ -337,6 +372,7 @@ fn traceAll(context: *anyopaque, h: *Heap) void {
     }
     for (e.requests.items) |r| h.mark(r.callback);
     h.markAll(e.rejections.items);
+    h.mark(e.vault);
     var stores = e.storages.valueIterator();
     while (stores.next()) |v| h.mark(v.*);
     var resources = e.resources.valueIterator();
@@ -488,7 +524,9 @@ pub fn queue(e: *Engine, page: *Page, run: *const fn (*Page) Error!void) Allocat
 }
 
 pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) Allocator.Error!*Resource {
-    if (use_cache) if (e.resources.get(options.url)) |r| {
+    const worker = try workers.handlerFor(e, options, waiter.page);
+    const key = if (worker != null) try std.fmt.allocPrint(e.scratch.allocator(), "{d} {s}", .{ waiter.page.id, options.url }) else options.url;
+    if (use_cache) if (e.resources.get(key)) |r| {
         try e.attach(r, waiter);
         return r;
     };
@@ -497,6 +535,9 @@ pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) 
     const a = r.arena.allocator();
     r.request = options;
     r.request.url = try a.dupe(u8, options.url);
+    r.key = if (worker != null) try a.dupe(u8, key) else r.request.url;
+    r.owner = if (worker != null) waiter.page else null;
+    r.client = waiter.page.id;
     r.request.method = try a.dupe(u8, options.method);
     if (options.body) |b| r.request.body = try a.dupe(u8, b);
     if (options.initiator) |i| r.request.initiator = try a.dupe(u8, i);
@@ -509,27 +550,37 @@ pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) 
     r.request.headers = headers;
     if (use_cache) {
         r.refs += 1;
-        try e.resources.put(e.gpa, r.request.url, r);
+        try e.resources.put(e.gpa, r.key, r);
     }
     const url = r.request.url;
-    const is_remote = std.ascii.startsWithIgnoreCase(url, "http:") or std.ascii.startsWithIgnoreCase(url, "https:");
     if (std.mem.startsWith(u8, url, "blob:")) {
         if (e.blobs.get(url)) |b| {
             r.response = .{ .url = url, .body = try a.dupe(u8, b.bytes), .content_type = try a.dupe(u8, b.content_type) };
         } else r.failure = error.FileNotFound;
         r.finished = true;
-    } else if (is_remote) {
-        r.future = e.io.concurrent(Resource.loadInBackground, .{r}) catch null;
-        if (r.future != null) try e.loads.append(e.gpa, r) else {
-            r.load();
-            r.finished = true;
-        }
+    } else if (worker) |w| {
+        try workers.intercept(e, w, r);
+    } else if (workers.isRemote(url)) {
+        try e.download(r);
     } else {
         r.load();
         r.finished = true;
     }
     try e.attach(r, waiter);
     return r;
+}
+
+pub fn download(e: *Engine, r: *Resource) Allocator.Error!void {
+    r.future = e.io.concurrent(Resource.loadInBackground, .{r}) catch null;
+    if (r.future != null) return e.loads.append(e.gpa, r);
+    r.load();
+    try e.complete(r);
+}
+
+pub fn complete(e: *Engine, r: *Resource) Allocator.Error!void {
+    r.finished = true;
+    for (r.waiters.items) |w| try e.tasks.append(e.gpa, .{ .page = w.page, .work = .{ .notify = .{ .waiter = w, .resource = r } } });
+    r.waiters.clearRetainingCapacity();
 }
 
 fn attach(e: *Engine, r: *Resource, waiter: Waiter) Allocator.Error!void {
@@ -550,9 +601,7 @@ fn finishLoads(e: *Engine) Allocator.Error!void {
         _ = e.loads.orderedRemove(i);
         r.future.?.await(e.io);
         r.future = null;
-        r.finished = true;
-        for (r.waiters.items) |w| try e.tasks.append(e.gpa, .{ .page = w.page, .work = .{ .notify = .{ .waiter = w, .resource = r } } });
-        r.waiters.clearRetainingCapacity();
+        try e.complete(r);
         if (r.refs == 0) r.destroy();
     }
 }
@@ -564,6 +613,22 @@ pub fn clearCache(e: *Engine) void {
         r.*.release();
     }
     e.resources.clearRetainingCapacity();
+}
+
+fn dropResources(e: *Engine, page: *Page) void {
+    var again = true;
+    while (again) {
+        again = false;
+        var it = e.resources.iterator();
+        while (it.next()) |entry| if (entry.value_ptr.*.owner == page) {
+            const r = entry.value_ptr.*;
+            e.resources.removeByPtr(entry.key_ptr);
+            r.cached = false;
+            r.release();
+            again = true;
+            break;
+        };
+    }
 }
 
 pub fn forget(e: *Engine, page: *Page) void {
@@ -581,17 +646,10 @@ pub fn forget(e: *Engine, page: *Page) void {
         _ = e.tasks.orderedRemove(i);
         if (t.work == .notify) t.work.notify.resource.release();
     }
-    for (e.loads.items) |r| {
-        var n: usize = 0;
-        while (n < r.waiters.items.len) {
-            if (r.waiters.items[n].page != page) {
-                n += 1;
-                continue;
-            }
-            _ = r.waiters.orderedRemove(n);
-            r.refs -= 1;
-        }
-    }
+    for (e.loads.items) |r| r.dropWaiters(page);
+    for (e.intercepted.items) |x| x.resource.dropWaiters(page);
+    workers.forget(e, page) catch {};
+    e.dropResources(page);
     i = 0;
     while (i < e.requests.items.len) {
         if (e.requests.items[i].page == page) e.requests.items[i].destroy() else i += 1;
@@ -606,17 +664,19 @@ pub fn request(e: *Engine, page: *Page, options: net.Request, f: Value) Error!vo
     const is_local = std.mem.eql(u8, target.scheme, "data:") or std.mem.eql(u8, target.scheme, "blob:");
     const cross = !is_local and !(std.mem.eql(u8, own.scheme, "file:") and std.mem.eql(u8, target.scheme, "file:")) and !std.mem.eql(u8, own_origin, try target.origin(a));
     const s = try e.gpa.create(ScriptRequest);
-    s.* = .{ .engine = e, .page = page, .callback = f, .credentials = options.credentials, .origin = try e.gpa.dupe(u8, own_origin) };
+    s.* = .{ .engine = e, .page = page, .callback = f, .credentials = options.credentials, .mode = options.mode, .origin = try e.gpa.dupe(u8, own_origin) };
     try e.requests.append(e.gpa, s);
     var actual = options;
-    if (!net.mayAccess(page.url, options.url) or (cross and (options.mode == .same_origin or (options.mode == .no_cors and !net.isSimple(options))))) actual.url = "blob:refused";
+    if (!net.mayAccess(page.url, options.url) or (cross and (options.mode == .same_origin or (options.mode == .no_cors and !net.isSimple(options)) or options.mode == .navigate)) or (options.mode == .navigate and !net.isSimple(options))) actual.url = "blob:refused";
     _ = try e.fetch(actual, .{ .page = page, .context = s, .notify = answerRequest }, false);
 }
 
-fn mayRead(s: *const ScriptRequest, response: net.Response) Allocator.Error!bool {
+fn mayRead(s: *const ScriptRequest, r: *const Resource, response: net.Response) Allocator.Error!bool {
+    if (r.from_worker) return !r.is_opaque;
     if (!std.ascii.startsWithIgnoreCase(response.url, "http")) return true;
     const a = s.engine.scratch.allocator();
     if (try url_parser.parse(a, response.url, null)) |from| if (std.mem.eql(u8, try from.origin(a), s.origin)) return true;
+    if (s.mode == .navigate) return false;
     var allows_origin = false;
     var allows_everyone = false;
     var allows_credentials = false;
@@ -639,16 +699,21 @@ fn answerRequest(context: *anyopaque, r: *Resource) Error!void {
     const e = s.engine;
     const vm = e.vm;
     const f = s.callback;
-    const readable = if (r.response) |response| try mayRead(s, response) else false;
+    const readable = if (r.response) |response| try mayRead(s, r, response) else false;
+    const hidden: i32 = if (readable) 0 else switch (s.mode) {
+        .no_cors => 1,
+        .navigate => 2,
+        else => 0,
+    };
     s.destroy();
-    if (!readable) {
+    if (r.response == null or (!readable and hidden == 0)) {
         _ = try e.callback(f, .undefined, &.{.object(try vm.newArray(&.{.false}))});
         return;
     }
     const response = r.response.?;
     const array = try js.typed_array.newArray(vm, .uint8, response.body.len);
     @memcpy(js.typed_array.bytesOf(.object(array)).?[0..response.body.len], response.body);
-    const result = try vm.newArray(&.{ .true, .int(response.status), try vm.newString(response.url), try vm.newString(response.headers), try vm.newString(response.content_type), .object(array) });
+    const result = try vm.newArray(&.{ .true, .int(response.status), try vm.newString(response.url), try vm.newString(response.headers), try vm.newString(response.content_type), .object(array), .int(hidden) });
     _ = try e.callback(f, .undefined, &.{.object(result)});
 }
 
@@ -678,6 +743,8 @@ pub fn storage(e: *Engine, vm: *Vm, key: []const u8) Error!Value {
 }
 
 fn reap(e: *Engine) void {
+    for (e.ending.items) |page| page.detach();
+    e.ending.clearRetainingCapacity();
     for (e.dead.items) |page| {
         e.forget(page);
         for (e.pages.items, 0..) |p, i| if (p == page) {
@@ -723,6 +790,7 @@ fn runTask(e: *Engine, t: Task) Error!void {
             try n.waiter.notify(n.waiter.context, n.resource);
         },
         .run => |f| try f(t.page.?),
+        .intercept => |id| try workers.deliver(e, t.page.?, id),
     }
     try e.checkpoint();
 }
@@ -788,7 +856,7 @@ fn frame(e: *Engine) Error!void {
 }
 
 pub fn timeout(e: *const Engine) ?f64 {
-    if (e.tasks.items.len > 0 or e.dead.items.len > 0 or e.rejections.items.len > 0) return 0;
+    if (e.tasks.items.len > 0 or e.dead.items.len > 0 or e.ending.items.len > 0 or e.rejections.items.len > 0) return 0;
     var at: ?f64 = null;
     if (e.earliest()) |i| at = e.timers.items[i].at;
     if (e.wantsFrame()) at = @min(at orelse e.next_frame, e.next_frame);

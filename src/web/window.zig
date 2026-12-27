@@ -13,6 +13,7 @@ const nodes = @import("nodes.zig");
 const range = @import("range.zig");
 const url_parser = @import("url.zig");
 const webgl = @import("webgl.zig");
+const workers = @import("workers.zig");
 const parser = @import("../css/parser.zig");
 const Vm = b.Vm;
 const Value = b.Value;
@@ -304,8 +305,9 @@ fn request(vm: *Vm, c: *const Call) Error!Value {
     const mode = try b.string(vm, c.arg(5));
     const credentials = std.meta.stringToEnum(net.Credentials, mode) orelse .same_origin;
     const wanted_mode = try b.string(vm, c.arg(6));
-    const fetch_mode: net.Mode = if (std.mem.eql(u8, wanted_mode, "no-cors")) .no_cors else if (std.mem.eql(u8, wanted_mode, "same-origin")) .same_origin else .cors;
-    try page.engine.request(page, .{ .url = try target.format(a), .method = try b.string(vm, c.arg(0)), .headers = headers.items, .body = body, .credentials = credentials, .mode = fetch_mode }, c.arg(4));
+    const fetch_mode: net.Mode = if (std.mem.eql(u8, wanted_mode, "no-cors")) .no_cors else if (std.mem.eql(u8, wanted_mode, "same-origin")) .same_origin else if (std.mem.eql(u8, wanted_mode, "navigate")) .navigate else .cors;
+    const destination: net.Destination = if (c.args.len > 7) std.meta.stringToEnum(net.Destination, try b.string(vm, c.arg(7))) orelse .empty else .empty;
+    try page.engine.request(page, .{ .url = try target.format(a), .method = try b.string(vm, c.arg(0)), .headers = headers.items, .body = body, .credentials = credentials, .mode = fetch_mode, .destination = destination }, c.arg(4));
     return .undefined;
 }
 
@@ -499,7 +501,9 @@ fn getStorage(vm: *Vm, c: *const Call) Error!Value {
     const key = try std.fmt.allocPrint(b.scratch(vm), "{s}{s}", .{ switch (c.native().magic) {
         0 => "local:",
         1 => "session:",
-        else => "databases:",
+        2 => "databases:",
+        3 => "registrations:",
+        else => "caches:",
     }, if (try url_parser.parse(b.scratch(vm), page.url, null)) |u| (if (std.mem.eql(u8, u.scheme, "file:")) "file:" else try u.origin(b.scratch(vm))) else "null" });
     return page.engine.storage(vm, key);
 }
@@ -520,7 +524,7 @@ fn namedElement(vm: *Vm, o: *Object, key: Value) Error!?Value {
     return try b.wrap(node);
 }
 
-const NativeEntry = struct { []const u8, js.Vm.NativeOptions, @import("../js/function.zig").NativeFn };
+pub const NativeEntry = struct { []const u8, js.Vm.NativeOptions, @import("../js/function.zig").NativeFn };
 
 fn installAll(vm: *Vm, o: *Object, list: []const NativeEntry) Error!void {
     for (list) |e| {
@@ -569,7 +573,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
             .window, .document, .top => null,
             else => try vm.newNative(key, setNumber, .{ .captures = .{ key, .undefined, .undefined } }),
         };
-        try vm.defineAccessor(w, key, try vm.newNative(key, relation, .{ .magic = @backingInt(n) }), setter, .{ .configurable = setter != null, .enumerable = true });
+        try vm.defineAccessor(w, key, try vm.newNative(key, relation, .{ .magic = @backingInt(n) }), setter, .{ .configurable = setter != null or page.is_worker, .enumerable = true });
     }
     try events.installHandlers(vm, w, .window);
     try nodes.method(vm, page, .Document, "getSelection", getSelection, 0, 0);
@@ -619,6 +623,8 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "localStorage", .{ .magic = 0 }, getStorage },
         .{ "sessionStorage", .{ .magic = 1 }, getStorage },
         .{ "databases", .{ .magic = 2 }, getStorage },
+        .{ "registrations", .{ .magic = 3 }, getStorage },
+        .{ "cacheStorage", .{ .magic = 4 }, getStorage },
         .{ "isLive", .{}, isLive },
         .{ "glCheck", .{}, webgl.check },
         .{ "glLink", .{}, webgl.link },
@@ -635,6 +641,7 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "submitForm", .{}, formEntries },
         .{ "media", .{}, @import("media.zig").create },
     });
+    try installAll(vm, o, &workers.functions);
     return o;
 }
 

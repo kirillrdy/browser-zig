@@ -1,0 +1,51 @@
+start null
+none undefined
+refused https://example.com/a.js SecurityError
+refused missing.js TypeError
+refused ../bad.js TypeError
+refused worker.js SecurityError
+refused index.html SecurityError
+refused ../bad.js TypeError
+same true
+scope /app/
+installing installing
+ready true
+changes installed,activating,controller,activated
+controller true /app/worker.js
+seen install,cached,activate library undefined undefined undefined true app/ activated /app/worker.js
+made 203 true yes basic made up
+echo {"method":"POST","body":"sent","header":"1","mode":"cors","destination":"","client":true}
+fails TypeError
+errors TypeError
+prevented TypeError
+rewritten self.fromLibrary = "library";
+cached p { color: rgb(1, 2, 3) }
+network p { color: rgb(1, 2, 3) }
+outside 200
+xhr 203 made up
+script no-cors script
+width 123px rgb(1, 2, 3)
+frame navigate iframe made /app/page true
+clients window,nested,/app/page;window,top-level,/app/index.html
+faked true/app/faked
+late InvalidStateError
+opaque opaque 0 false  0
+foreign cors TypeError no-cors opaque
+foreign script ran
+arrived localhost/foreign.html
+seen install,cached,activate,opaque 0 true 0 0,opaque 0
+cache again  again  b,a?x=1 true false v1,mine true
+cache refuses TypeError
+cache refuses TypeError
+cache refuses TypeError
+cache refuses TypeError
+cache refuses TypeError
+cache refuses RangeError
+stream streamed true TypeError
+refusing redundant undefined
+module from a module module/
+waiting installed activated 1
+updated true redundant null
+unregister true false true undefined
+left /app/
+done
