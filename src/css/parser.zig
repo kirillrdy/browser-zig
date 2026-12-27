@@ -222,6 +222,7 @@ pub fn supportsDeclaration(property: []const u8, value: []const u8) bool {
         if (std.mem.eql(u8, value, unsupported) or std.mem.eql(u8, property, unsupported)) return false;
     }
     const known = Property.fromName(property) orelse return false;
+    if (!@import("multicol.zig").accepts(known, value)) return false;
     return known != .mask or std.ascii.eqlIgnoreCase(value, "none") or std.mem.startsWith(u8, value, "url(#");
 }
 

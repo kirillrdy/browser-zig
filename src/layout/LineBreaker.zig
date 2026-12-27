@@ -11,6 +11,7 @@ const Inline = layout.Inline;
 const Origin = layout.Origin;
 const Floats = layout.Floats;
 const Extent = layout.Extent;
+const columns = @import("columns.zig");
 const visual = @import("visual.zig");
 const sizes = @import("sizes.zig");
 const Edges = sizes.Edges;
@@ -46,6 +47,7 @@ finished: u32 = 0,
 clamped: ?f32 = null,
 widest: f32 = 0,
 float_width: f32 = 0,
+tallest: f32 = 0,
 
 pub const Open = struct {
     origin: Origin,
@@ -226,8 +228,13 @@ fn placeFloat(b: *LineBreaker, box: *Box) Allocator.Error!void {
     if (s.clear != .none) y = @max(y, b.floats.bottom(s.clear));
     for (b.floats.items.items) |i| y = @max(y, i.top);
     var free = b.floats.available(y, b.x, b.x + b.width);
-    while (free[1] - free[0] < width) {
-        y = b.floats.next(y) orelse break;
+    while (true) {
+        while (free[1] - free[0] < width) {
+            y = b.floats.next(y) orelse break;
+            free = b.floats.available(y, b.x, b.x + b.width);
+        }
+        if (b.l.strip == null) break;
+        y = try columns.float(b.l, box, y, margins, b.width) orelse break;
         free = b.floats.available(y, b.x, b.x + b.width);
     }
     const left = if (s.float == .left) free[0] else free[1] - width;
@@ -367,7 +374,7 @@ fn text(b: *LineBreaker, t: *Inline.Text) Allocator.Error!void {
         const collapsible = is_space and ws.collapses();
         if (collapsible and !b.has_content) continue;
         const width = word.width;
-        if ((!is_space and ws.wraps()) or ws == .break_spaces) try b.wrapFor(width);
+        if (!is_space or ws == .break_spaces) try b.wrapFor(width);
         if (width > b.line_width and b.isMeasuring() == null and !is_space and ws.wraps() and (t.origin.style.break_words or t.origin.style.break_all)) {
             try b.splitWord(t.*, start, pos, m, shift);
             continue;
@@ -433,7 +440,7 @@ fn splitWord(b: *LineBreaker, t: Inline.Text, start: usize, end: usize, m: Layou
 }
 
 fn wrapFor(b: *LineBreaker, width: f32) Allocator.Error!void {
-    const tolerance = 1.0 / 32.0;
+    const tolerance = 1.0 / 64.0;
     while (b.pen + width > b.line_width + tolerance) {
         if (!b.has_content) {
             if (b.isMeasuring() != null or b.line_width >= b.width) return;
@@ -502,10 +509,15 @@ pub fn finishLine(b: *LineBreaker, count: usize, last: bool) Allocator.Error!voi
             };
             b.open = open;
         } else try b.emit(shown, left, left + pen, b.y + above, .{ above, below });
+        b.tallest = @max(b.tallest, above + below);
+        if (b.l.strip != null) try b.l.marks.append(b.l.scratch, .{ .top = b.y, .bottom = b.y + above + below, .end = b.done.items.len });
     }
     b.y += above + below;
     b.indent = 0;
     b.finished += 1;
+    if (b.l.strip != null and b.isMeasuring() == null) for (b.l.jumps) |jump| if (jump.line == b.finished) {
+        b.y = jump.y;
+    };
     if (b.finished == b.block.line_clamp and b.block.clip and !last) {
         b.clamped = b.y;
         try b.cutLastLine();

@@ -132,6 +132,7 @@ test {
     _ = @import("css/color.zig");
     _ = @import("css/values.zig");
     _ = @import("css/media.zig");
+    _ = @import("css/multicol.zig");
     _ = @import("css/style.zig");
     _ = @import("css/cascade.zig");
     _ = @import("image/avif.zig");
@@ -157,6 +158,7 @@ test {
     _ = @import("js/js.zig");
     _ = @import("web/url.zig");
     _ = @import("web/test.zig");
+    _ = @import("web/columns_test.zig");
     _ = @import("web/text_test.zig");
     _ = @import("web/threads/threads_test.zig");
     _ = @import("Rasterizer.zig");

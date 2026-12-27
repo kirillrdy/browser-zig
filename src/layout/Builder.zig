@@ -15,6 +15,7 @@ const Marker = layout.Marker;
 const Replaced = layout.Replaced;
 const tables = @import("table.zig");
 const sizes = @import("sizes.zig");
+const multicol = @import("columns.zig");
 const paragraphs = @import("paragraphs.zig");
 const snap = sizes.snap;
 
@@ -58,6 +59,7 @@ fn adopt(box: *Box, child: *Box) void {
     if (child.has_floats and !child.isIndependent()) box.has_floats = true;
     if (child.isOut() or child.has_positioned) box.has_positioned = true;
     if (child.isLayer() or child.has_layers) box.has_layers = true;
+    if (multicol.containsBreak(child) and !child.isOut()) box.has_breaks = true;
     if (child.wants_height or usesHeight(child.style) or child.table != null) box.wants_height = true;
 }
 

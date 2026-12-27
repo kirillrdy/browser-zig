@@ -279,12 +279,12 @@ fn boxMetric(vm: *Vm, c: *const Call) Error!Value {
     var e: [4]f32 = undefined;
     for (&e, s.border) |*v, border| v.* = border.used();
     return .number(switch (which) {
-        .offsetWidth => @round(box.width),
-        .offsetHeight => @round(box.height),
+        .offsetWidth => @round((try geometry.layoutRectOf(page, n)).?.width),
+        .offsetHeight => @round((try geometry.layoutRectOf(page, n)).?.height),
         .offsetTop, .offsetLeft => blk: {
-            const r = (try geometry.layoutRectOf(page, n)).?;
+            const p = (try geometry.offsetPoint(page, n)).?;
             const o = try geometry.offsetOrigin(page, n);
-            break :blk @round(if (which == .offsetTop) r.y - o[1] else r.x - o[0]);
+            break :blk @floor((if (which == .offsetTop) p[1] - o[1] else p[0] - o[0]) + 0.5);
         },
         .clientWidth => @round(box.width - e[1] - e[3]),
         .clientHeight => @round(box.height - e[0] - e[2]),

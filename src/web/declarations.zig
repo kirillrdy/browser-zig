@@ -4,6 +4,7 @@ const Page = @import("../Page.zig");
 const loading = @import("loading.zig");
 const geometry = @import("geometry.zig");
 const css = @import("../css/style.zig");
+const multicol = @import("../css/multicol.zig");
 const parser = @import("../css/parser.zig");
 const js = @import("../js/js.zig");
 const b = @import("bind.zig");
@@ -73,10 +74,14 @@ const Declarations = struct {
         return null;
     }
 
-    fn read(d: *Declarations, vm: *Vm, name: []const u8) Error![]const u8 {
+    fn read(d: *Declarations, vm: *Vm, wanted: []const u8) Error![]const u8 {
+        const name = multicol.plainName(wanted);
         if (d.computed) return computedValue(vm, d.node, d.pseudo == .before, d.pseudo == .after, name);
         try d.load();
         if (d.find(name)) |i| return i.value;
+        for ([_][]const u8{ "columns", "column-rule" }) |whole| if (std.mem.startsWith(u8, name, "column-")) if (d.find(whole)) |i| {
+            if (try multicol.longhand(b.scratch(vm), whole, i.value, name)) |v| return v;
+        };
         const sides = [_][]const u8{ "top", "right", "bottom", "left" };
         for ([_][]const u8{ "margin", "padding" }) |box| {
             if (!std.mem.startsWith(u8, name, box) or name.len <= box.len + 1) continue;
@@ -101,7 +106,8 @@ const Declarations = struct {
         return "";
     }
 
-    fn write(d: *Declarations, vm: *Vm, name: []const u8, value: []const u8, important: bool) Error!void {
+    fn write(d: *Declarations, vm: *Vm, wanted: []const u8, value: []const u8, important: bool) Error!void {
+        const name = multicol.plainName(wanted);
         if (d.computed) return b.throwDom(vm, "NoModificationAllowedError", "These styles are computed, and therefore the '{s}' property is read-only.", .{name});
         try d.load();
         const trimmed = parser.trim(value);
@@ -134,17 +140,17 @@ const Declarations = struct {
 };
 
 const other_names = [_][]const u8{
-    "transition",          "transition-property", "transition-duration",   "transition-delay", "transition-timing-function", "animation",             "animation-name",
-    "animation-duration",  "animation-delay",     "animation-fill-mode",   "will-change",      "background-attachment",      "background-clip",       "background-origin",
-    "clip",                "clip-path",           "contain",               "container-type",   "content-visibility",         "font-stretch",          "hyphens",
-    "isolation",           "line-break",          "mask",                  "mix-blend-mode",   "overflow-anchor",            "page-break-after",      "page-break-inside",
-    "perspective",         "quotes",              "resize",                "scroll-behavior",  "scroll-snap-type",           "stroke-linecap",        "stroke-linejoin",
-    "stroke-miterlimit",   "stroke-dashoffset",   "tab-size",              "table-layout",     "text-shadow",                "touch-action",          "word-spacing",
-    "writing-mode",        "zoom",                "backface-visibility",   "backdrop-filter",  "caret-color",                "color-scheme",          "columns",
-    "column-count",        "column-width",        "rotate",                "scale",            "offset",                     "paint-order",           "stop-color",
-    "stop-opacity",        "vector-effect",       "grid",                  "grid-template",    "grid-auto-columns",          "justify-items",         "justify-self",
-    "list-style-position", "list-style-image",    "text-decoration-style", "text-align-last",  "background-position-x",      "background-position-y", "object-position",
-    "overscroll-behavior", "text-size-adjust",    "tap-highlight-color",   "font-smoothing",   "scrollbar-width",
+    "transition",            "transition-property",   "transition-duration", "transition-delay",    "transition-timing-function", "animation",             "animation-name",
+    "animation-duration",    "animation-delay",       "animation-fill-mode", "will-change",         "background-attachment",      "background-clip",       "background-origin",
+    "clip",                  "clip-path",             "contain",             "container-type",      "content-visibility",         "font-stretch",          "hyphens",
+    "isolation",             "line-break",            "mask",                "mix-blend-mode",      "overflow-anchor",            "perspective",           "quotes",
+    "resize",                "scroll-behavior",       "scroll-snap-type",    "stroke-linecap",      "stroke-linejoin",            "stroke-miterlimit",     "stroke-dashoffset",
+    "tab-size",              "table-layout",          "text-shadow",         "touch-action",        "word-spacing",               "writing-mode",          "zoom",
+    "backface-visibility",   "backdrop-filter",       "caret-color",         "color-scheme",        "contain-intrinsic-size",     "rotate",                "scale",
+    "offset",                "paint-order",           "stop-color",          "stop-opacity",        "vector-effect",              "grid",                  "grid-template",
+    "grid-auto-columns",     "justify-items",         "justify-self",        "list-style-position", "list-style-image",           "text-decoration-style", "text-align-last",
+    "background-position-x", "background-position-y", "object-position",     "overscroll-behavior", "text-size-adjust",           "tap-highlight-color",   "font-smoothing",
+    "scrollbar-width",
 };
 
 fn isOther(name: []const u8) bool {
@@ -424,6 +430,18 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         .align_content => keyword(a, @tagName(s.align_content)),
         .row_gap => lengthText(a, s.gap[0], "normal"),
         .column_gap => lengthText(a, s.gap[1], "normal"),
+        .columns, .column_count, .column_width => multicolText(a, s, property),
+        .column_fill => if (s.column_fill_auto) "auto" else "balance",
+        .column_span => if (s.column_span_all) "all" else "none",
+        .column_rule_width => px(a, if (s.column_rule.width > 0) @max(1, @floor(s.column_rule.width)) else 0),
+        .column_rule_style => @tagName(s.column_rule.style),
+        .column_rule_color => colorText(a, s.column_rule.color orelse s.color),
+        .column_rule => std.fmt.allocPrint(a, "{d}px {s} {s}", .{ s.column_rule.used(), @tagName(s.column_rule.style), try colorText(a, s.column_rule.color orelse s.color) }),
+        .break_before, .page_break_before, .column_break_before => breakText(a, property, s.break_before),
+        .break_after, .page_break_after, .column_break_after => breakText(a, property, s.break_after),
+        .break_inside, .page_break_inside, .column_break_inside => breakText(a, property, s.break_inside),
+        .orphans => std.fmt.allocPrint(a, "{d}", .{s.orphans}),
+        .widows => std.fmt.allocPrint(a, "{d}", .{s.widows}),
         .opacity => std.fmt.allocPrint(a, "{d}", .{s.opacity}),
         .z_index => if (s.z_index) |z| std.fmt.allocPrint(a, "{d}", .{z}) else "auto",
         .transform => blk: {
@@ -462,6 +480,31 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         .box_shadow => "none",
         .filter => "none",
         else => "",
+    };
+}
+
+fn multicolText(a: Allocator, s: *const css.Style, property: css.Property) Allocator.Error![]const u8 {
+    const count = if (s.column_count == 0) "auto" else try std.fmt.allocPrint(a, "{d}", .{s.column_count});
+    const width = if (s.column_width) |w| try px(a, w) else "auto";
+    if (property == .column_count or (property == .columns and s.column_width == null)) return count;
+    if (property == .column_width or s.column_count == 0) return width;
+    return std.fmt.allocPrint(a, "{s} {s}", .{ width, count });
+}
+
+fn breakText(a: Allocator, property: css.Property, v: multicol.Break) Allocator.Error![]const u8 {
+    return switch (property) {
+        .page_break_before, .page_break_after, .page_break_inside => switch (v) {
+            .page => "always",
+            .auto, .avoid, .left, .right => @tagName(v),
+            else => "",
+        },
+        .column_break_before, .column_break_after, .column_break_inside => switch (v) {
+            .column => "always",
+            .auto => "auto",
+            .avoid, .avoid_column => "avoid",
+            else => "",
+        },
+        else => keyword(a, @tagName(v)),
     };
 }
 

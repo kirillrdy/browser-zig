@@ -7,6 +7,8 @@ const layout = @import("../layout.zig");
 const Box = layout.Box;
 const Fragment = layout.Fragment;
 const Builder = @import("../layout/Builder.zig");
+const columns = @import("../layout/columns.zig");
+const Slice = columns.Slice;
 const sizes = @import("../layout/sizes.zig");
 const svg = @import("../image/svg.zig");
 const Library = @import("../font/Library.zig");
@@ -75,17 +77,106 @@ pub fn boxOf(page: *Page, node: *Node) Allocator.Error!?*Box {
 }
 
 fn placeIn(page: *const Page, box: *const Box, with_transforms: bool) Transform {
-    var t: Transform = undefined;
-    if (box.parent) |p| {
-        const s = p.scrollOf();
-        t = placeIn(page, p, with_transforms).compose(.{ .e = box.x - s[0], .f = box.y - s[1] });
-    } else t = .{ .e = box.x, .f = box.y };
-    if (box.style.position == .fixed and !hasFixedAncestor(box)) {
-        t.e += page.scroll[0];
-        t.f += page.scroll[1];
+    return placeAt(page, box, 0, with_transforms);
+}
+
+fn placeAt(page: *const Page, box: *const Box, y: f32, with_transforms: bool) Transform {
+    const s = segmentOf(page, box, with_transforms);
+    const holder = s.holder orelse return s.place;
+    const at = s.anchor orelse s.top + y;
+    const list = holder.columns.?;
+    const by = list.list[list.at(at)].move();
+    return placeAt(page, holder, at + by[1], with_transforms).compose((Transform{ .e = by[0], .f = by[1] }).compose(s.place));
+}
+
+const Segment = struct {
+    place: Transform = .{},
+    top: f32 = 0,
+    anchor: ?f32 = null,
+    holder: ?*const Box = null,
+};
+
+fn segmentOf(page: *const Page, start: *const Box, with_transforms: bool) Segment {
+    var out: Segment = .{};
+    var box = start;
+    while (true) {
+        var own: Transform = .{ .e = box.x, .f = box.y };
+        if (box.style.position == .fixed and !hasFixedAncestor(box)) {
+            own.e += page.scroll[0];
+            own.f += page.scroll[1];
+        }
+        if (with_transforms and box.style.transform.len > 0) own = own.compose(layout.matrixOf(box.style, box.width, box.height));
+        out.place = own.compose(out.place);
+        const y = box.y - columns.relativeShift(box)[1];
+        out.top += y;
+        if (columns.isWhole(box)) out.anchor = y else if (out.anchor) |*a| a.* += y;
+        const parent = box.home orelse box.parent orelse return out;
+        const s = parent.scrollOf();
+        out.place = (Transform{ .e = -s[0], .f = -s[1] }).compose(out.place);
+        if (parent.columns != null and box.home == null) {
+            out.holder = parent;
+            return out;
+        }
+        box = parent;
     }
-    if (with_transforms and box.style.transform.len > 0) t = t.compose(layout.matrixOf(box.style, box.width, box.height));
-    return t;
+}
+
+const Part = struct { rect: Rect, anchor: ?f32 };
+
+fn spread(page: *const Page, a: Allocator, start: *const Box, rect: Rect, anchor: ?f32, with_transforms: bool) Allocator.Error![]const Part {
+    var parts: std.ArrayList(Part) = .empty;
+    try parts.append(a, .{ .rect = rect, .anchor = anchor });
+    var box = start;
+    while (true) {
+        const s = segmentOf(page, box, with_transforms);
+        const holder = s.holder orelse {
+            for (parts.items) |*p| p.rect = p.rect.through(s.place);
+            return parts.items;
+        };
+        const list = holder.columns.?;
+        var out: std.ArrayList(Part) = .empty;
+        for (parts.items) |p| {
+            if (s.anchor orelse if (p.anchor) |v| v + s.top else null) |at| {
+                const by = list.list[list.at(at)].move();
+                try out.append(a, .{ .rect = p.rect.through(s.place).moved(by[0], by[1]), .anchor = at + by[1] });
+                continue;
+            }
+            const top = p.rect.y + s.top;
+            const bottom = top + p.rect.height;
+            for (list.at(top)..list.list.len) |i| {
+                const slice = list.slice(i);
+                if (!list.reaches(i, top, bottom)) break;
+                const from = @max(top, slice.start);
+                const by = list.list[i].move();
+                const piece: Rect = .{ .x = p.rect.x, .y = from - s.top, .width = p.rect.width, .height = @max(0, @min(bottom, slice.end) - from) };
+                try out.append(a, .{ .rect = piece.through(s.place).moved(by[0], by[1]), .anchor = null });
+            }
+        }
+        parts = out;
+        box = holder;
+    }
+}
+
+fn isInColumns(box: *const Box) bool {
+    var it: ?*const Box = box;
+    while (it) |b| : (it = b.home orelse b.parent) if (b.home == null) if (b.parent) |p| if (p.columns != null) return true;
+    return false;
+}
+
+fn partsOf(page: *const Page, a: Allocator, box: *const Box, with_transforms: bool) Allocator.Error![]const Part {
+    const whole: Rect = .{ .x = 0, .y = 0, .width = box.width, .height = box.height };
+    if (isInColumns(box)) return spread(page, a, box, whole, null, with_transforms);
+    const out = try a.alloc(Part, 1);
+    out[0] = .{ .rect = whole.through(placeIn(page, box, with_transforms)), .anchor = null };
+    return out;
+}
+
+fn wholeRect(page: *Page, box: *const Box, with_transforms: bool) Allocator.Error!Rect {
+    if (!isInColumns(box)) return (Rect{ .x = 0, .y = 0, .width = box.width, .height = box.height }).through(placeIn(page, box, with_transforms));
+    const parts = try partsOf(page, page.scratch.allocator(), box, with_transforms);
+    var out = parts[0].rect;
+    for (parts[1..]) |p| out = out.join(p.rect);
+    return out;
 }
 
 fn hasFixedAncestor(box: *const Box) bool {
@@ -130,7 +221,14 @@ fn fragmentsOf(page: *const Page, a: Allocator, node: *Node) Allocator.Error![]c
 fn fragmentRect(page: *const Page, f: Found, with_transforms: bool) Rect {
     const s = f.box.scrollOf();
     const r: Rect = .{ .x = f.fragment.x - s[0], .y = f.fragment.top - s[1], .width = f.fragment.width, .height = f.fragment.height };
-    return r.through(placeIn(page, f.box, with_transforms));
+    return r.through(fragmentPlace(page, f, with_transforms));
+}
+
+fn fragmentPlace(page: *const Page, f: Found, with_transforms: bool) Transform {
+    const middle = f.fragment.top + f.fragment.height / 2;
+    const list = f.box.columns orelse return placeAt(page, f.box, middle, with_transforms);
+    const by = list.list[list.at(middle)].move();
+    return placeAt(page, f.box, middle + by[1], with_transforms).compose(.{ .e = by[0], .f = by[1] });
 }
 
 fn svgRoot(node: *Node) ?*Node {
@@ -185,7 +283,7 @@ pub fn layoutRectOf(page: *Page, node: *Node) Allocator.Error!?Rect {
 fn anyRect(page: *Page, node: *Node, with_transforms: bool) Allocator.Error!?Rect {
     if (!try prepare(page, node)) return null;
     if (Builder.boxOf(node, page.generation)) |box| {
-        return (Rect{ .x = 0, .y = 0, .width = box.width, .height = box.height }).through(placeIn(page, box, with_transforms));
+        return try wholeRect(page, box, with_transforms);
     }
     if (svgRoot(node)) |root| {
         const t = svgPlace(page, root, node) orelse return null;
@@ -200,7 +298,7 @@ fn anyRect(page: *Page, node: *Node, with_transforms: bool) Allocator.Error!?Rec
     if (result == null) {
         var it = node.flatChildren();
         while (it.next()) |c| if (c.data == .element) if (Builder.boxOf(c, page.generation)) |box| {
-            const r = (Rect{ .x = 0, .y = 0, .width = box.width, .height = box.height }).through(placeIn(page, box, with_transforms));
+            const r = try wholeRect(page, box, with_transforms);
             result = if (result) |x| x.join(r) else r;
         };
     }
@@ -215,7 +313,11 @@ pub fn rectOf(page: *Page, node: *Node) Allocator.Error!?Rect {
 pub fn rectsOf(page: *Page, a: Allocator, node: *Node) Allocator.Error![]const Rect {
     var out: std.ArrayList(Rect) = .empty;
     if (!try prepare(page, node)) return out.items;
-    if (Builder.boxOf(node, page.generation) != null or svgRoot(node) != null) {
+    if (Builder.boxOf(node, page.generation)) |box| {
+        for (try partsOf(page, a, box, true)) |p| try out.append(a, p.rect.moved(-page.scroll[0], -page.scroll[1]));
+        return out.items;
+    }
+    if (svgRoot(node) != null) {
         if (try rectOf(page, node)) |r| try out.append(a, r);
         return out.items;
     }
@@ -223,7 +325,7 @@ pub fn rectsOf(page: *Page, a: Allocator, node: *Node) Allocator.Error![]const R
         const r = fragmentRect(page, f, true).moved(-page.scroll[0], -page.scroll[1]);
         if (out.items.len > 0) {
             const last = &out.items[out.items.len - 1];
-            if (r.y < last.y + last.height and r.x <= last.x + last.width + 0.5 and r.x + r.width >= last.x) {
+            if (r.y < last.y + last.height and last.y < r.y + r.height and r.x <= last.x + last.width + 0.5 and r.x + r.width >= last.x) {
                 last.* = last.join(r);
                 continue;
             }
@@ -249,36 +351,87 @@ pub fn offsetParent(page: *Page, node: *Node) Allocator.Error!?*Node {
     return null;
 }
 
+pub fn offsetPoint(page: *Page, node: *Node) Allocator.Error!?[2]f32 {
+    if (Builder.boxOf(node, page.generation)) |box| if (isInColumns(box)) {
+        const first = (try partsOf(page, page.scratch.allocator(), box, false))[0].rect;
+        return .{ first.x, first.y };
+    };
+    const r = (try layoutRectOf(page, node)) orelse return null;
+    return .{ r.x, r.y };
+}
+
 pub fn offsetOrigin(page: *Page, node: *Node) Allocator.Error![2]f32 {
     const parent = (try offsetParent(page, node)) orelse return .{ 0, 0 };
     if (parent.isTag(.body)) {
         const box = Builder.boxOf(parent, page.generation) orelse return .{ 0, 0 };
         if (box.style.position == .static) return .{ 0, 0 };
     }
-    const r = (try layoutRectOf(page, parent)) orelse return .{ 0, 0 };
-    const box = Builder.boxOf(parent, page.generation) orelse return .{ r.x, r.y };
+    const p = (try offsetPoint(page, parent)) orelse return .{ 0, 0 };
+    const box = Builder.boxOf(parent, page.generation) orelse return p;
     const e = box.borders();
     const s = box.scrollOf();
-    return .{ r.x + e[3] - s[0], r.y + e[0] - s[1] };
+    return .{ p[0] + e[3] - s[0], p[1] + e[0] - s[1] };
 }
 
 const Hit = struct {
     page: *Page,
     a: Allocator,
+    slice: ?Slice = null,
 
-    const Layer = struct { box: *const Box, x: f32, y: f32, z: i32, fixed: bool };
+    const Layer = struct { box: *const Box, x: f32, y: f32, z: i32, fixed: bool, slice: ?Slice };
 
     fn collect(h: *Hit, list: *std.ArrayList(Layer), box: *const Box, x: f32, y: f32, fixed: bool) Allocator.Error!void {
         if (!box.has_layers) return;
         const s = box.scrollOf();
-        for (box.children) |c| try h.visit(list, c, x + s[0], y + s[1], fixed);
-        for (box.fragments) |f| if (f.content == .box) try h.visit(list, f.content.box, x + s[0], y + s[1], fixed);
+        const all = box.columns orelse return h.collectIn(list, box, x + s[0], y + s[1], fixed);
+        const outer = h.slice;
+        defer h.slice = outer;
+        for (all.extents(box), 0..) |column, i| {
+            const at = h.enterColumn(all, column, i, x + s[0], y + s[1], outer) orelse continue;
+            try h.collectIn(list, box, at[0], at[1], fixed);
+        }
+        h.slice = outer;
+        for (all.outside.items) |o| try h.visit(list, o, x + s[0], y + s[1], fixed);
+    }
+
+    fn collectIn(h: *Hit, list: *std.ArrayList(Layer), box: *const Box, x: f32, y: f32, fixed: bool) Allocator.Error!void {
+        for (box.children) |c| if (c.home == null) try h.visit(list, c, x, y, fixed);
+        for (box.fragments) |f| if (f.content == .box and f.content.box.home == null) try h.visit(list, f.content.box, x, y, fixed);
+    }
+
+    fn enterColumn(h: *Hit, all: *const columns.Columns, column: columns.Column, index: usize, x: f32, y: f32, outer: ?Slice) ?[2]f32 {
+        if (outer) |o| if (!o.owns(column.y - y)) return null;
+        const by = column.move();
+        const at: [2]f32 = .{ x - by[0], y - by[1] };
+        const ink = column.ink;
+        if (at[0] < ink[0] or at[1] < ink[1] or at[0] > ink[2] or at[1] > ink[3]) return null;
+        h.slice = all.slice(index).moved(-at[1]);
+        return at;
+    }
+
+    fn sliceOf(h: *Hit, box: *const Box, y: f32) bool {
+        const outer = h.slice orelse return true;
+        const lift = columns.relativeShift(box)[1];
+        if (!columns.isWhole(box) and box.style.transform.len == 0) {
+            h.slice = outer.moved(lift);
+            return true;
+        }
+        h.slice = null;
+        return outer.owns(-y - lift);
+    }
+
+    fn sees(h: *const Hit) bool {
+        const s = h.slice orelse return true;
+        return s.start <= 0 and s.end > 0;
     }
 
     fn visit(h: *Hit, list: *std.ArrayList(Layer), c: *const Box, x: f32, y: f32, outer_fixed: bool) Allocator.Error!void {
         var cx = x - c.x;
         var cy = y - c.y;
         var fixed = outer_fixed;
+        const outer = h.slice;
+        defer h.slice = outer;
+        if (!h.sliceOf(c, cy)) return;
         if (!c.isLayer()) return h.collect(list, c, cx, cy, fixed);
         if (c.style.position == .fixed and !fixed) {
             cx -= h.page.scroll[0];
@@ -290,7 +443,7 @@ const Hit = struct {
             const at = inverse.apply(.{ cx, cy });
             cx, cy = at;
         }
-        try list.append(h.a, .{ .box = c, .x = cx, .y = cy, .z = c.style.z_index orelse 0, .fixed = fixed });
+        try list.append(h.a, .{ .box = c, .x = cx, .y = cy, .z = c.style.z_index orelse 0, .fixed = fixed, .slice = h.slice });
         const s = c.style;
         if (s.z_index == null and s.opacity >= 1 and s.transform.len == 0 and s.position != .fixed) {
             const inside = cx >= 0 and cy >= 0 and cx < c.width and cy < c.height;
@@ -322,6 +475,9 @@ const Hit = struct {
 
     fn layer(h: *Hit, l: Layer) Allocator.Error!?*Node {
         const s = l.box.style;
+        const outer = h.slice;
+        defer h.slice = outer;
+        h.slice = l.slice;
         return h.stack(l.box, l.x, l.y, l.fixed, s.z_index != null or s.opacity < 1 or s.transform.len > 0 or s.position == .fixed);
     }
 
@@ -331,26 +487,10 @@ const Hit = struct {
         const scroll = box.scrollOf();
         const ix = x + scroll[0];
         const iy = y + scroll[1];
-        var f = box.fragments.len;
-        while (f > 0) {
-            f -= 1;
-            const fragment = box.fragments[f];
-            if (fragment.content == .box) {
-                const c = fragment.content.box;
-                if (!c.isLayer()) if (try h.flow(c, ix - c.x, iy - c.y)) |n| return n;
-            } else if (accepts(fragment.origin.style) and ix >= fragment.x and ix < fragment.x + fragment.width and iy >= fragment.top and iy < fragment.top + fragment.height) {
-                const n = fragment.origin.node;
-                return if (n.data == .text) n.flatParent() else n;
-            }
-        }
-        var i = box.children.len;
-        while (i > 0) {
-            i -= 1;
-            const c = box.children[i];
-            if (c.isLayer()) continue;
-            if (try h.flow(c, ix - c.x, iy - c.y)) |n| return n;
-        }
-        if (!inside or !accepts(box.style)) return null;
+        if (box.columns) |all| {
+            if (try h.columnsIn(box, all, ix, iy)) |n| return n;
+        } else if (try h.contents(box, ix, iy)) |n| return n;
+        if (!inside or !h.sees() or !accepts(box.style)) return null;
         const node = box.node orelse return null;
         if (box.replaced) |r| if (r.content == .svg) {
             const e = box.borders();
@@ -361,6 +501,55 @@ const Hit = struct {
             }
         };
         return node;
+    }
+
+    fn columnsIn(h: *Hit, box: *const Box, all: *columns.Columns, x: f32, y: f32) Allocator.Error!?*Node {
+        const outer = h.slice;
+        defer h.slice = outer;
+        var o = all.outside.items.len;
+        while (o > 0) {
+            o -= 1;
+            const c = all.outside.items[o];
+            if (!c.isLayer()) if (try h.child(c, x, y)) |n| return n;
+        }
+        const list = all.extents(box);
+        var i = list.len;
+        while (i > 0) {
+            i -= 1;
+            const at = h.enterColumn(all, list[i], i, x, y, outer) orelse continue;
+            if (try h.contents(box, at[0], at[1])) |n| return n;
+        }
+        return null;
+    }
+
+    fn child(h: *Hit, c: *const Box, x: f32, y: f32) Allocator.Error!?*Node {
+        const outer = h.slice;
+        defer h.slice = outer;
+        return if (h.sliceOf(c, y - c.y)) h.flow(c, x - c.x, y - c.y) else null;
+    }
+
+    fn contents(h: *Hit, box: *const Box, ix: f32, iy: f32) Allocator.Error!?*Node {
+        var f = box.fragments.len;
+        while (f > 0) {
+            f -= 1;
+            const fragment = box.fragments[f];
+            if (fragment.content == .box) {
+                const c = fragment.content.box;
+                if (!c.isLayer() and c.home == null) if (try h.child(c, ix, iy)) |n| return n;
+            } else if (accepts(fragment.origin.style) and ix >= fragment.x and ix < fragment.x + fragment.width and iy >= fragment.top and iy < fragment.top + fragment.height) {
+                if (h.slice) |s| if (!s.owns(fragment.top + fragment.height / 2 - iy)) continue;
+                const n = fragment.origin.node;
+                return if (n.data == .text) n.flatParent() else n;
+            }
+        }
+        var i = box.children.len;
+        while (i > 0) {
+            i -= 1;
+            const c = box.children[i];
+            if (c.isLayer() or c.home != null) continue;
+            if (try h.child(c, ix, iy)) |n| return n;
+        }
+        return null;
     }
 
     fn accepts(s: *const css.Style) bool {
@@ -460,7 +649,7 @@ fn inFragment(page: *Page, f: Found, offset: usize) Allocator.Error!?Rect {
     const width = try Library.Text.caret(lib, try f.fragment.textStyle(lib), string, inside);
     const s = f.box.scrollOf();
     const r: Rect = .{ .x = f.fragment.x + width - s[0], .y = f.fragment.top - s[1], .width = 0, .height = f.fragment.height };
-    return r.through(placeIn(page, f.box, true)).moved(-page.scroll[0], -page.scroll[1]);
+    return r.through(fragmentPlace(page, f, true)).moved(-page.scroll[0], -page.scroll[1]);
 }
 
 pub fn fieldCaret(page: *Page, node: *Node, offset: usize) Allocator.Error!?Rect {

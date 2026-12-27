@@ -9,6 +9,7 @@ const values = @import("values.zig");
 const directions = @import("directions.zig");
 const font_features = @import("font_features.zig");
 const media = @import("media.zig");
+const multicol = @import("multicol.zig");
 const Image = @import("../Image.zig");
 
 pub const Color = color_mod.Color;
@@ -218,6 +219,26 @@ pub const Property = enum {
     border_inline_end_style,
     border_inline_start_color,
     border_inline_end_color,
+    columns,
+    column_count,
+    column_width,
+    column_fill,
+    column_span,
+    column_rule,
+    column_rule_width,
+    column_rule_style,
+    column_rule_color,
+    break_before,
+    break_after,
+    break_inside,
+    page_break_before,
+    page_break_after,
+    page_break_inside,
+    column_break_before,
+    column_break_after,
+    column_break_inside,
+    orphans,
+    widows,
 
     const aliases: std.StaticStringMap(Property) = .initComptime(.{
         .{ "inline_size", .width },                         .{ "block_size", .height },
@@ -243,7 +264,11 @@ pub const Property = enum {
         }
         const key = buf[0..plain.len];
         const p = std.meta.stringToEnum(Property, key) orelse return aliases.get(key);
-        return if (p == .custom or p == .language) null else p;
+        return switch (p) {
+            .custom, .language => null,
+            .column_break_before, .column_break_after, .column_break_inside => if (plain.len < name.len) p else null,
+            else => p,
+        };
     }
 
     pub fn physical(p: Property, is_rtl: bool) Property {
@@ -272,7 +297,7 @@ pub const Property = enum {
 
     pub fn inherited(p: Property) bool {
         return switch (p) {
-            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_transform, .text_indent, .white_space, .text_underline_offset, .text_decoration_skip_ink, .letter_spacing, .visibility, .list_style_type, .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .cursor, .pointer_events, .border_collapse, .border_spacing, .overflow_wrap, .word_break, .text_anchor, .dominant_baseline, .stroke_dasharray, .direction, .user_select, .font_synthesis, .font_synthesis_weight, .font_synthesis_style, .font_variant, .font_variant_ligatures, .font_variant_caps, .font_variant_numeric, .font_variant_east_asian, .font_variant_position, .font_kerning, .font_feature_settings, .text_rendering, .language => true,
+            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_transform, .text_indent, .white_space, .text_underline_offset, .text_decoration_skip_ink, .letter_spacing, .visibility, .list_style_type, .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .cursor, .pointer_events, .border_collapse, .border_spacing, .overflow_wrap, .word_break, .text_anchor, .dominant_baseline, .stroke_dasharray, .direction, .user_select, .font_synthesis, .font_synthesis_weight, .font_synthesis_style, .font_variant, .font_variant_ligatures, .font_variant_caps, .font_variant_numeric, .font_variant_east_asian, .font_variant_position, .font_kerning, .font_feature_settings, .text_rendering, .language, .orphans, .widows => true,
             else => false,
         };
     }
@@ -444,7 +469,17 @@ pub const Style = struct {
     justify_items: Align = .normal,
     justify_self: Align = .auto,
     align_content: Align = .normal,
-    gap: [2]Length = .{ .zero, .zero },
+    gap: [2]Length = .{ .auto, .auto },
+    column_count: u32 = 0,
+    column_width: ?f32 = null,
+    column_rule: Border = .{},
+    column_fill_auto: bool = false,
+    column_span_all: bool = false,
+    break_before: multicol.Break = .auto,
+    break_after: multicol.Break = .auto,
+    break_inside: multicol.Break = .auto,
+    orphans: u32 = 2,
+    widows: u32 = 2,
     grid_columns: []const Track = &.{},
     grid_column: [2]GridLine = .{ .auto, .auto },
     fill: Paint = .{ .color = .black },
@@ -540,6 +575,8 @@ pub const Style = struct {
             .dominant_baseline = parent.dominant_baseline,
             .stroke_dasharray = parent.stroke_dasharray,
             .selectable = parent.selectable,
+            .orphans = parent.orphans,
+            .widows = parent.widows,
         };
     }
 
@@ -722,6 +759,10 @@ pub const Applier = struct {
                 try a.apply(.container_type, if (slash) |at| parser.trim(value[at + 1 ..]) else "normal");
             },
             .text_decoration => try a.apply(.text_decoration_line, value),
+            .page_break_before, .page_break_after, .page_break_inside, .column_break_before, .column_break_after, .column_break_inside => {
+                if (a.font_pass) return;
+                if (!a.wide(multicol.target(property), value)) multicol.apply(a.style, property, value, a.units);
+            },
             else => {
                 if (a.font_pass and property != .font_size) return;
                 if (!eql(value, "inherit") and !eql(value, "initial") and !eql(value, "unset") and
@@ -1059,7 +1100,7 @@ pub const Applier = struct {
             .justify_self => s.justify_self = parseAlign(value) orelse return,
             .align_content => s.align_content = parseAlign(value) orelse return,
             .row_gap, .column_gap => {
-                const v: Length = if (std.ascii.eqlIgnoreCase(value, "normal")) .zero else values.parseLength(value, a.units) orelse return;
+                const v: Length = if (std.ascii.eqlIgnoreCase(value, "normal")) .auto else values.parseLength(value, a.units) orelse return;
                 s.gap[if (property == .row_gap) 0 else 1] = v;
             },
             .grid_template_columns => s.grid_columns = if (std.ascii.eqlIgnoreCase(value, "none")) &.{} else (try parseTracks(a.arena, value, a.units)) orelse return,
@@ -1166,6 +1207,11 @@ pub const Applier = struct {
             },
             .text_rendering => s.variant.fast = std.ascii.eqlIgnoreCase(value, "optimizespeed"),
             .language => s.language = value,
+            .column_rule => s.column_rule = parseRule(value, a.units) orelse return,
+            .column_rule_width => s.column_rule.width = parseBorderWidth(value, a.units) orelse return,
+            .column_rule_style => s.column_rule.style = parseBorderStyle(value) orelse return,
+            .column_rule_color => s.column_rule.color = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) null else color_mod.parse(value) orelse return,
+            .columns, .column_count, .column_width, .column_fill, .column_span, .break_before, .break_after, .break_inside, .orphans, .widows => multicol.apply(s, property, value, a.units),
             else => unreachable,
         }
     }
@@ -1284,7 +1330,7 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .text_rendering => dst.variant.fast = src.variant.fast,
         .language => dst.language = src.language,
         inline .opacity, .z_index, .transform, .transform_origin, .cursor, .pointer_events, .order, .outline_offset, .grid_auto_flow, .grid_auto_rows, .border_collapse, .border_spacing, .aspect_ratio, .text_anchor, .dominant_baseline, .stroke_dasharray => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
-        else => {},
+        else => multicol.copy(dst, src, property),
     }
 }
 
@@ -1633,7 +1679,28 @@ fn parseTextAlign(value: []const u8) ?TextAlign {
     };
 }
 
-fn parseBorderStyle(value: []const u8) ?BorderStyle {
+pub fn parseRule(value: []const u8, units: values.Units) ?Border {
+    var result: Border = .{};
+    var seen: [3]bool = @splat(false);
+    var it: parser.ValueIterator = .{ .text = value };
+    while (it.next()) |part| {
+        const at: usize = if (parseBorderWidth(part, units)) |w| blk: {
+            result.width = w;
+            break :blk 0;
+        } else if (parseBorderStyle(part)) |s| blk: {
+            result.style = s;
+            break :blk 1;
+        } else blk: {
+            if (!std.ascii.eqlIgnoreCase(part, "currentcolor")) result.color = color_mod.parse(part) orelse return null;
+            break :blk 2;
+        };
+        if (seen[at]) return null;
+        seen[at] = true;
+    }
+    return if (seen[0] or seen[1] or seen[2]) result else null;
+}
+
+pub fn parseBorderStyle(value: []const u8) ?BorderStyle {
     const Keyword = enum { none, hidden, solid, dashed, dotted, double, groove, ridge, inset, outset };
     return switch (keyword(Keyword, value) orelse return null) {
         .none, .hidden => .none,
@@ -1645,7 +1712,7 @@ fn parseBorderStyle(value: []const u8) ?BorderStyle {
     };
 }
 
-fn parseBorderWidth(value: []const u8, units: values.Units) ?f32 {
+pub fn parseBorderWidth(value: []const u8, units: values.Units) ?f32 {
     const Keyword = enum { thin, medium, thick };
     if (keyword(Keyword, value)) |k| return switch (k) {
         .thin => 1,

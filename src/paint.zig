@@ -8,6 +8,8 @@ const Library = @import("font/Library.zig");
 const Path = @import("Path.zig");
 const css = @import("css/style.zig");
 const layout = @import("layout.zig");
+const columns = @import("layout/columns.zig");
+const Slice = columns.Slice;
 const Box = layout.Box;
 const Page = @import("Page.zig");
 const canvas_element = @import("web/canvas.zig");
@@ -32,6 +34,7 @@ pub const Painter = struct {
     scroll: [2]f32 = .{ 0, 0 },
     video_area: ?*Canvas.Rect = null,
     stage: ?*Animation.Stage = null,
+    slice: ?Slice = null,
 
     pub fn document(p: *Painter, tree: layout.Tree) Allocator.Error!void {
         p.canvas.tiles = .{ .top = Canvas.snap(p.y), .width = @intCast(p.canvas.width) };
@@ -102,7 +105,7 @@ pub const Painter = struct {
         p.mark(page, .{ .x = r.x, .y = r.y, .width = 1, .height = r.height }, color_of);
     }
 
-    const Layer = struct { box: *const Box, x: f32, y: f32, clip: Canvas.Rect, z: i32, fixed: bool };
+    const Layer = struct { box: *const Box, x: f32, y: f32, clip: Canvas.Rect, z: i32, fixed: bool, slice: ?Slice };
 
     const Situation = struct { backdrop: ?*const Box = null, fixed: bool = false };
 
@@ -110,19 +113,36 @@ pub const Painter = struct {
         p: *Painter,
         list: std.ArrayList(Layer) = .empty,
         base: Canvas.Rect,
+        slice: ?Slice,
 
         fn walk(c: *Collector, b: *const Box, x: f32, y: f32, clip: Canvas.Rect, holder_clip: Canvas.Rect, fixed: bool) Allocator.Error!void {
             if (!b.has_layers) return;
             const inner = if (b.clip) clip.intersect(c.p.paddingRect(b, x, y)) else clip;
             const held = if (b.holds(.absolute)) inner else holder_clip;
             const s = b.scrollOf();
-            for (b.children) |child| try c.visit(child, x - s[0], y - s[1], inner, held, fixed);
-            for (b.fragments) |f| if (f.content == .box) try c.visit(f.content.box, x - s[0], y - s[1], inner, held, fixed);
+            const list = b.columns orelse return c.walkIn(b, x - s[0], y - s[1], inner, held, fixed);
+            const outer = c.slice;
+            defer c.slice = outer;
+            var it: Pieces = .init(c.p, b, x - s[0], y - s[1], inner, outer);
+            while (it.next()) |piece| {
+                c.slice = piece.slice;
+                try c.walkIn(b, piece.x, piece.y, inner, held, fixed);
+            }
+            c.slice = outer;
+            for (list.outside.items) |o| try c.visit(o, x - s[0], y - s[1], inner, held, fixed);
+        }
+
+        fn walkIn(c: *Collector, b: *const Box, x: f32, y: f32, clip: Canvas.Rect, held: Canvas.Rect, fixed: bool) Allocator.Error!void {
+            for (b.children) |child| if (child.home == null) try c.visit(child, x, y, clip, held, fixed);
+            for (b.fragments) |f| if (f.content == .box and f.content.box.home == null) try c.visit(f.content.box, x, y, clip, held, fixed);
         }
 
         fn visit(c: *Collector, b: *const Box, outer_x: f32, outer_y: f32, clip: Canvas.Rect, held: Canvas.Rect, outer_fixed: bool) Allocator.Error!void {
             var x = outer_x + b.x;
             var y = outer_y + b.y;
+            const slice = c.slice;
+            defer c.slice = slice;
+            if (slice) |outer| c.slice = sliceOf(b, y, outer) orelse return;
             if (!b.isLayer()) return c.walk(b, x, y, clip, held, outer_fixed);
             var fixed = outer_fixed;
             if (b.style.position == .fixed and !fixed) {
@@ -135,10 +155,55 @@ pub const Painter = struct {
                 .fixed => c.base,
                 else => clip,
             };
-            try c.list.append(c.p.lib.gpa, .{ .box = b, .x = x, .y = y, .clip = used, .z = b.style.z_index orelse 0, .fixed = fixed });
+            const is_seen = if (c.slice) |v| v.touches(y, y + if (isContext(b)) layout.extentOf(b)[1] else b.height) else true;
+            if (is_seen) try c.list.append(c.p.lib.gpa, .{ .box = b, .x = x, .y = y, .clip = used, .z = b.style.z_index orelse 0, .fixed = fixed, .slice = c.slice });
             if (!isContext(b)) try c.walk(b, x, y, used, used, fixed);
         }
     };
+
+    const Piece = struct { x: f32, y: f32, slice: Slice };
+
+    const Pieces = struct {
+        list: *const columns.Columns,
+        inks: []const columns.Column,
+        x: f32,
+        y: f32,
+        view: [4]f32,
+        outer: ?Slice,
+        index: usize = 0,
+
+        fn init(p: *const Painter, b: *const Box, x: f32, y: f32, clip: Canvas.Rect, outer: ?Slice) Pieces {
+            const list = b.columns.?;
+            const margin = 300;
+            return .{ .list = list, .inks = list.extents(b), .x = x, .y = y, .outer = outer, .view = .{
+                (@as(f32, @floatFromInt(clip.left)) - p.x) / p.scale - margin,
+                (@as(f32, @floatFromInt(clip.top)) - p.y) / p.scale - margin,
+                (@as(f32, @floatFromInt(clip.right)) - p.x) / p.scale + margin,
+                (@as(f32, @floatFromInt(clip.bottom)) - p.y) / p.scale + margin,
+            } };
+        }
+
+        fn next(it: *Pieces) ?Piece {
+            while (it.index < it.inks.len) {
+                const i = it.index;
+                it.index += 1;
+                const by = it.inks[i].move();
+                const x = it.x + by[0];
+                const y = it.y + by[1];
+                const ink = it.inks[i].ink;
+                if (x + ink[2] < it.view[0] or x + ink[0] > it.view[2] or y + ink[3] < it.view[1] or y + ink[1] > it.view[3]) continue;
+                if (it.outer) |o| if (!o.owns(it.y + it.inks[i].y)) continue;
+                return .{ .x = x, .y = y, .slice = it.list.slice(i).moved(y) };
+            }
+            return null;
+        }
+    };
+
+    fn sliceOf(b: *const Box, y: f32, outer: Slice) ?(?Slice) {
+        const lift = columns.relativeShift(b)[1];
+        if (!columns.isWhole(b) and b.style.transform.len == 0) return outer.moved(lift);
+        return if (outer.owns(y - lift)) @as(?Slice, null) else null;
+    }
 
     fn isContext(b: *const Box) bool {
         const s = b.style;
@@ -153,7 +218,7 @@ pub const Painter = struct {
         defer p.canvas.clip = outer_clip;
         try p.decorations(b, x, y, how);
         if (!b.has_layers) return p.inside(b, x, y, how);
-        var collector: Collector = .{ .p = p, .base = outer_clip };
+        var collector: Collector = .{ .p = p, .base = outer_clip, .slice = p.slice };
         defer collector.list.deinit(p.lib.gpa);
         try collector.walk(b, x, y, outer_clip, outer_clip, how.fixed);
         const list = collector.list.items;
@@ -172,6 +237,9 @@ pub const Painter = struct {
     fn layer(p: *Painter, l: Layer) Allocator.Error!void {
         p.canvas.clip = l.clip;
         if (l.clip.isEmpty()) return;
+        const outer_slice = p.slice;
+        defer p.slice = outer_slice;
+        p.slice = l.slice;
         const b = l.box;
         const s = b.style;
         const how: Situation = .{ .fixed = l.fixed };
@@ -246,24 +314,48 @@ pub const Painter = struct {
     }
 
     fn decorations(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {
+        if (!b.style.visible) return;
+        const slice = p.slice orelse return p.wholeDecorations(b, x, y, how);
+        if (b.marker) |m| if (slice.owns(y + (firstBaseline(b) orelse 0))) try p.marker(b, m, x, y);
+        if (!slice.touches(y, y + b.height)) return;
+        const outer = p.canvas.clip;
+        defer p.canvas.clip = outer;
+        p.clipTo(slice, y, y + b.height);
+        if (!p.canvas.clip.isEmpty()) try p.wholeDecorations(b, x, y, how);
+        p.canvas.clip = outer;
+        const top = @max(y, slice.start);
+        try p.outlineOf(b, x, top, @min(y + b.height, slice.end) - top);
+    }
+
+    fn clipTo(p: *Painter, slice: Slice, top: f32, bottom: f32) void {
+        const clip = &p.canvas.clip;
+        if (top < slice.start) clip.top = @max(clip.top, Canvas.snap(slice.start * p.scale + p.y));
+        if (bottom > slice.end) clip.bottom = @min(clip.bottom, Canvas.snap(slice.end * p.scale + p.y));
+        clip.bottom = @max(clip.bottom, clip.top);
+    }
+
+    fn wholeDecorations(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {
         const s = b.style;
-        if (!s.visible) return;
         for (s.shadows) |shadow| if (!shadow.inset) try p.dropShadow(s, shadow, x, y, b.width, b.height);
         if (how.backdrop != b) try p.background(b, x, y);
         for (s.shadows) |shadow| if (shadow.inset) try p.insetShadow(s, shadow, x, y, b.width, b.height);
         try p.borders(s, x, y, b.width, b.height, .{ true, true });
-        if (b.marker) |m| try p.marker(b, m, x, y);
+        if (p.slice == null) if (b.marker) |m| try p.marker(b, m, x, y);
         if (b.replaced) |r| try p.replaced(b, r, x, y);
+        if (p.slice == null) try p.outlineOf(b, x, y, b.height);
+    }
+
+    fn outlineOf(p: *Painter, b: *const Box, x: f32, y: f32, height: f32) Allocator.Error!void {
+        const s = b.style;
         const outline = s.outline.used();
-        if (outline > 0) {
-            var around = s.*;
-            around.border = @splat(s.outline);
-            const grow = outline + s.outline_offset;
-            for (&around.radius) |*r| if (r.resolve(1) > 0) {
-                r.* = .px(r.resolve(b.width) + grow);
-            };
-            try p.borders(&around, x - grow, y - grow, b.width + 2 * grow, b.height + 2 * grow, .{ true, true });
-        }
+        if (outline <= 0) return;
+        var around = s.*;
+        around.border = @splat(s.outline);
+        const grow = outline + s.outline_offset;
+        for (&around.radius) |*r| if (r.resolve(1) > 0) {
+            r.* = .px(r.resolve(b.width) + grow);
+        };
+        try p.borders(&around, x - grow, y - grow, b.width + 2 * grow, height + 2 * grow, .{ true, true });
     }
 
     fn hidesEdge(b: *const Box) bool {
@@ -294,30 +386,86 @@ pub const Painter = struct {
         const s = b.scrollOf();
         const x = outer_x - s[0];
         const y = outer_y - s[1];
-        for (b.fragments) |*f| try p.fragment(b, f, x, y);
-        for (b.children) |c| if (!c.isLayer()) try p.box(c, x + c.x, y + c.y, how);
-        if (b.table) |t| if (t.edges) |e| p.collapsedBorders(t.columns, e, x, y);
+        if (b.columns != null) return p.columnsIn(b, x, y, how);
+        try p.contentsOf(b, x, y, how);
+        if (b.table) |t| if (t.edges) |e| {
+            if (p.slice) |slice| p.clipTo(slice, y, y + b.height);
+            if (!p.canvas.clip.isEmpty()) p.collapsedBorders(t.columns, e, x, y);
+        };
     }
 
-    fn collapsedBorders(p: *Painter, columns: usize, e: @import("layout/table.zig").Edges, x: f32, y: f32) void {
+    fn contentsOf(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {
+        for (b.fragments) |*f| try p.fragment(b, f, x, y);
+        for (b.children) |c| if (!c.isLayer() and c.home == null) try p.box(c, x + c.x, y + c.y, how);
+    }
+
+    fn columnsIn(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {
+        const outer = p.slice;
+        defer p.slice = outer;
+        const list = b.columns.?;
+        if (b.style.visible and b.style.column_rule.used() > 0) p.columnRules(b, x, y);
+        var it: Pieces = .init(p, b, x, y, p.canvas.clip, outer);
+        while (it.next()) |piece| {
+            p.slice = piece.slice;
+            try p.contentsOf(b, piece.x, piece.y, how);
+        }
+        p.slice = outer;
+        for (list.outside.items) |o| if (!o.isLayer()) try p.box(o, x + o.x, y + o.y, how);
+    }
+
+    fn columnRules(p: *Painter, b: *const Box, x: f32, y: f32) void {
+        const rule = b.style.column_rule;
+        const list = b.columns.?;
+        const width = rule.used();
+        const ink = p.color(rule.color orelse b.style.color);
+        for (list.rows) |row| {
+            if (p.slice) |s| if (!s.owns(y + row.y)) continue;
+            for (list.list[row.first..][0..row.count -| 1], list.list[row.first + 1 ..][0..row.count -| 1]) |one, two| {
+                const middle = x + list.left + (@min(one.x, two.x) + list.shape.width + @max(one.x, two.x)) / 2;
+                const r = p.deviceRect(middle - width / 2, y + row.y, width, row.height);
+                if (r.intersect(p.canvas.clip).isEmpty()) continue;
+                if (rule.style == .dashed) p.dashes(r, ink) else p.borderLine(r, false, r.right - r.left, rule.style, ink);
+            }
+        }
+    }
+
+    fn dashes(p: *Painter, r: Canvas.Rect, ink: Color) void {
+        const length: f32 = @floatFromInt(r.bottom - r.top);
+        const thick: f32 = @floatFromInt(r.right - r.left);
+        if (thick <= 0 or length <= 0) return;
+        const dash: f32 = if (thick >= 3) thick * 2 else thick * 3;
+        const wanted: f32 = if (thick >= 3) thick else thick * 2;
+        const fewest = @floor((length + wanted) / (dash + wanted));
+        const wide = if (fewest > 1) (length - fewest * dash) / (fewest - 1) else length;
+        const narrow = if (fewest > 0) (length - (fewest + 1) * dash) / fewest else length;
+        const gap = if (narrow <= 0 or @abs(wide - wanted) < @abs(narrow - wanted)) wide else narrow;
+        var at: f32 = @max(0, @floor(@as(f32, @floatFromInt(p.canvas.clip.top - r.top)) / (dash + gap)) * (dash + gap));
+        while (at < length) : (at += dash + gap) {
+            const top = r.top + Canvas.snap(at);
+            if (top >= p.canvas.clip.bottom) break;
+            p.canvas.fill(.{ .left = r.left, .right = r.right, .top = top, .bottom = @min(r.bottom, r.top + Canvas.snap(at + dash)) }, ink);
+        }
+    }
+
+    fn collapsedBorders(p: *Painter, across_count: usize, e: @import("layout/table.zig").Edges, x: f32, y: f32) void {
         const across, const down = e.lines;
         for (e.vertical, 0..) |b, i| {
             const w = b.used() / 2;
             if (w == 0) continue;
-            const row = i / (columns + 1);
-            const at = x + across[i % (columns + 1)];
+            const row = i / (across_count + 1);
+            const at = x + across[i % (across_count + 1)];
             const r = p.deviceRect(at - w, y + down[row], w * 2, down[row + 1] - down[row]);
             p.borderLine(r, false, r.right - r.left, b.style, p.color(b.color.?));
         }
         for (e.horizontal, 0..) |b, i| {
             const w = b.used() / 2;
             if (w == 0) continue;
-            const column = i % columns;
-            const row = i / columns;
+            const column = i % across_count;
+            const row = i / across_count;
             const rows = down.len - 1;
             const near = @min(row, rows - 1);
-            const before = e.vertical[near * (columns + 1) + column].used() / 2;
-            const after = e.vertical[near * (columns + 1) + column + 1].used() / 2;
+            const before = e.vertical[near * (across_count + 1) + column].used() / 2;
+            const after = e.vertical[near * (across_count + 1) + column + 1].used() / 2;
             const left = x + if (across[column] <= across[column + 1]) across[column] - before else across[column + 1] - after;
             const r = p.deviceRect(left, y + down[row] - w, @abs(across[column + 1] - across[column]) + before + after, w * 2);
             p.borderLine(r, true, r.bottom - r.top, b.style, p.color(b.color.?));
@@ -388,6 +536,9 @@ pub const Painter = struct {
     }
 
     fn box(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {
+        const outer_slice = p.slice;
+        defer p.slice = outer_slice;
+        if (outer_slice) |outer| p.slice = sliceOf(b, y, outer) orelse return;
         const clip = p.canvas.clip;
         const top = y * p.scale + p.y;
         if (b.clip and (top > @as(f32, @floatFromInt(clip.bottom)) + 64 or top + b.height * p.scale < @as(f32, @floatFromInt(clip.top)) - 64)) return;
@@ -401,8 +552,9 @@ pub const Painter = struct {
     fn fragment(p: *Painter, b: *const Box, f: *const layout.Fragment, x: f32, y: f32) Allocator.Error!void {
         if (f.content == .box) {
             const c = f.content.box;
-            return if (c.isLayer()) {} else p.box(c, x + c.x, y + c.y, .{});
+            return if (c.isLayer() or c.home != null) {} else p.box(c, x + c.x, y + c.y, .{});
         }
+        if (p.slice) |slice| if (!slice.owns(y + f.top + f.height / 2)) return;
         const s = f.origin.style;
         const top = (y + f.top) * p.scale + p.y;
         const bottom = (y + f.top + f.height) * p.scale + p.y;

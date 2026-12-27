@@ -45,7 +45,8 @@ pixels wide, and check it against one from Chromium:
 
 - Keyboard layouts other than US, moving tabs by dragging, writing into a window from `window.open` with `document.write`
 - An optimising JavaScript compiler, most of `Intl`, WebAssembly SIMD and threads
-- Shared workers, memory shared between workers (`SharedArrayBuffer`, `Atomics`), multi-column layout
+- Shared workers, memory shared between workers (`SharedArrayBuffer`, `Atomics`)
+- In multi-column layout, some of the finer rules for where a column breaks, and scrolling sideways to a column that overflows
 - `::part()`, `round()` in CSS, and `TextDecoder` for Chinese, Japanese and Korean encodings
 - Moving or layered AVIF images, colour profiles, HDR, fullscreen video, and video or audio other than 8-bit VP9, progressive 8-bit H.264,
   Opus and AAC-LC in WebM or MP4
