@@ -1163,6 +1163,16 @@ test "Web Crypto and interfaces that pages cannot construct" {
     try h.expect("log.join()", "a9993e364706816a,ba7816bf8f01cfea,cb00753f45a35e8b,ddaf35a193617aba,5bdcc146bf60754e,false,0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf,00000000000000000000000000000000,altered OperationError,64,true,false,export InvalidAccessError,wrong use InvalidAccessError,key TypeError,true,64,true,navigator TypeError,getter TypeError,screen TypeError,permission TypeError,[object Screen],0,geolocation,done");
 }
 
+test "WebGL draws like other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const code = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/webgl.js", gpa, .limited(1 << 20));
+    defer gpa.free(code);
+    _ = try h.open("<p>x", 100, 100);
+    _ = try h.eval(code);
+    try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("webgl.txt"));
+}
+
 test "IndexedDB" {
     const h = try Harness.init();
     defer h.deinit();

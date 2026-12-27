@@ -103,6 +103,7 @@ pub const Context = struct {
     state: State,
     stack: std.ArrayList(State) = .empty,
     path: Path,
+    is_flat: bool = true,
 
     pub fn target(c: *Context) Canvas {
         var canvas: Canvas = .init(c.pixels, c.width, c.height);
@@ -271,17 +272,49 @@ fn traceContext(o: *Object, h: *js.Heap) void {
 
 fn getContext(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    if (!std.mem.eql(u8, try b.string(vm, c.arg(0)), "2d")) return .null;
-    if (contextOf(n)) |x| return .object(x.object);
+    const kind = try b.string(vm, c.arg(0));
+    const is_flat = std.mem.eql(u8, kind, "2d");
+    if (!is_flat and !std.mem.eql(u8, kind, "webgl") and !std.mem.eql(u8, kind, "experimental-webgl")) return .null;
+    if (contextOf(n)) |x| return if (x.is_flat == is_flat) .object(x.object) else .null;
     const page = b.pageOfNode(n);
-    const o = try vm.newObjectWith(page.prototype(.CanvasRenderingContext2D), .platform);
+    const o = if (is_flat) try vm.newObjectWith(page.prototype(.CanvasRenderingContext2D), .platform) else blk: {
+        const made = try vm.call(try vm.getNamed(page.prelude, "createWebgl"), .undefined, &.{ try b.wrap(n), c.arg(1) });
+        if (!made.isObject()) return .null;
+        break :blk made.asObject();
+    };
     const x = try page.arena.allocator().create(Context);
-    x.* = .{ .node = n, .page = page, .object = o, .pixels = &.{}, .width = 0, .height = 0, .state = .{ .clip = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } }, .path = .{ .gpa = page.gpa } };
+    x.* = .{ .is_flat = is_flat, .node = n, .page = page, .object = o, .pixels = &.{}, .width = 0, .height = 0, .state = .{ .clip = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } }, .path = .{ .gpa = page.gpa } };
     try x.resize();
-    o.data = .{ .host = .{ .class = &context_class, .ptr = x } };
+    if (is_flat) o.data = .{ .host = .{ .class = &context_class, .ptr = x } };
     (try n.ensureState()).canvas = x;
     try page.contexts.append(page.arena.allocator(), x);
     return .object(o);
+}
+
+fn flush(vm: *Vm, x: *Context) Error!void {
+    if (x.is_flat) return;
+    _ = try vm.call(try vm.getNamed(x.page.prelude, "flushGl"), .undefined, &.{try b.wrap(x.node)});
+}
+
+pub fn unpack(pixel: u32) [4]u8 {
+    const alpha = pixel >> 24;
+    if (alpha == 0) return .{ 0, 0, 0, 0 };
+    var out: [4]u8 = .{ 0, 0, 0, @intCast(alpha) };
+    for (out[0..3], [_]u5{ 16, 8, 0 }) |*channel, shift| channel.* = @intCast(@min(255, ((pixel >> shift & 0xFF) * 255 + alpha / 2) / alpha));
+    return out;
+}
+
+pub fn pixelsOf(n: *Node, a: Allocator) Allocator.Error!?struct { [2]u32, []const u32 } {
+    if (contextOf(n)) |x| return .{ .{ x.width, x.height }, x.pixels };
+    const page = b.pageOfNode(n);
+    const image = page.imageOf(n) orelse return null;
+    const natural: [2]f32 = .{ image.natural.width orelse 300, image.natural.height orelse 150 };
+    const size: [2]u32 = .{ @intFromFloat(@min(8192, natural[0])), @intFromFloat(@min(8192, natural[1])) };
+    const pixels = try a.alloc(u32, @as(usize, size[0]) * size[1]);
+    @memset(pixels, 0);
+    var to: Canvas = .init(pixels, size[0], size[1]);
+    if (pixels.len > 0) try image.draw(page.engine.lib, &to, natural, 0, 0, natural[0], natural[1], false);
+    return .{ size, pixels };
 }
 
 fn this(vm: *Vm, c: *const Call) Error!*Context {
@@ -302,6 +335,7 @@ fn setCanvasSize(vm: *Vm, c: *const Call) Error!Value {
 fn toDataUrl(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     const x = contextOf(n) orelse return b.text(vm, "data:,");
+    try flush(vm, x);
     const a = b.scratch(vm);
     var out: std.Io.Writer.Allocating = .init(a);
     x.target().writePng(a, &out.writer) catch return error.OutOfMemory;
@@ -806,6 +840,7 @@ fn drawImage(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(n);
     var natural: [2]f32 = undefined;
     const source = contextOf(n);
+    if (source) |s| try flush(vm, s);
     const image = if (source == null) page.imageOf(n) orelse return .undefined else null;
     if (source) |s| natural = .{ @floatFromInt(s.width), @floatFromInt(s.height) } else natural = .{ image.?.natural.width orelse 300, image.?.natural.height orelse 150 };
     if (natural[0] <= 0 or natural[1] <= 0) return .undefined;

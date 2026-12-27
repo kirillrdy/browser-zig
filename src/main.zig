@@ -106,6 +106,8 @@ test {
     _ = @import("net/Http2.zig");
     _ = @import("net/Tls.zig");
     _ = @import("net/hpack.zig");
+    _ = @import("gl/Compiler.zig");
+    _ = @import("gl/Drawing.zig");
     _ = @import("dom.zig");
     _ = @import("html/entities.zig");
     _ = @import("html/Tokenizer.zig");

@@ -67,6 +67,7 @@ quiet: bool = false,
 graph_mark: u32 = 0,
 last_error: f64 = 0,
 activated_at: ?f64 = null,
+frames: u64 = 0,
 quit: bool = false,
 full_layout: bool = false,
 sound: ?*const Player.Sound = null,
@@ -770,6 +771,7 @@ pub fn wantsFrame(e: *const Engine) bool {
 
 fn frame(e: *Engine) Error!void {
     const at = e.now();
+    e.frames += 1;
     e.next_frame = @max(e.next_frame + 1000.0 / 60.0, at + 2);
     const list = try e.gpa.dupe(*Page, e.pages.items);
     defer e.gpa.free(list);

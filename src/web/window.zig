@@ -12,6 +12,7 @@ const events = @import("events.zig");
 const nodes = @import("nodes.zig");
 const range = @import("range.zig");
 const url_parser = @import("url.zig");
+const webgl = @import("webgl.zig");
 const parser = @import("../css/parser.zig");
 const Vm = b.Vm;
 const Value = b.Value;
@@ -619,6 +620,16 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "sessionStorage", .{ .magic = 1 }, getStorage },
         .{ "databases", .{ .magic = 2 }, getStorage },
         .{ "isLive", .{}, isLive },
+        .{ "glCheck", .{}, webgl.check },
+        .{ "glLink", .{}, webgl.link },
+        .{ "glDraw", .{}, webgl.draw },
+        .{ "glClear", .{}, webgl.clear },
+        .{ "glUnpack", .{}, webgl.unpack },
+        .{ "glRestrict", .{}, webgl.restrict },
+        .{ "glShrink", .{}, webgl.shrink },
+        .{ "glPicture", .{}, webgl.picture },
+        .{ "glPresent", .{}, webgl.present },
+        .{ "glFrame", .{}, webgl.frame },
         .{ "submitForm", .{}, formEntries },
         .{ "media", .{}, @import("media.zig").create },
     });
