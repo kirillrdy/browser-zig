@@ -173,18 +173,24 @@
       if (isA(v, "Set")) { out = keep(new Set()); for (const a of [...v]) out.add(copy(a)); return out; }
       if (isA(v, "ArrayBuffer")) return keep(new Uint8Array(new Uint8Array(v)).buffer);
       if (ArrayBuffer.isView(v)) { const buffer = copy(v.buffer); return keep(new (window[v.constructor.name] ?? v.constructor)(buffer, v.byteOffset, v instanceof DataView ? v.byteLength : v.length)); }
-      if (v instanceof Error) { out = keep(new (window[v.name] ?? Error)(v.message)); out.stack = v.stack; return out; }
+      if (isA(v, "ImageData")) return keep(new ImageData(new Uint8ClampedArray(v.data), v.width, v.height));
+      if (v instanceof Error || Object.prototype.toString.call(v) === "[object Error]") { out = keep(new (window[v.name] ?? Error)(v.message)); out.stack = v.stack; return out; }
       if (v instanceof Boolean || v instanceof Number || v instanceof String) return keep(Object(v.valueOf()));
-      if (isA(v, "Blob") || isA(v, "File")) return keep(v);
-      if (v instanceof MessagePort) return keep(v);
+      if (v instanceof Blob) return keep(v);
+      if (isA(v, "File")) return keep(new File([v._bytes], v.name, { type: v.type, lastModified: v.lastModified }));
+      if (isA(v, "Blob")) return keep(new Blob([v._bytes], { type: v.type }));
+      if (isA(v, "MessagePort")) return keep(adopt(v));
       if (v instanceof EventTarget) fail(Object.prototype.toString.call(v));
       out = keep({});
       for (const k of Object.keys(v)) out[k] = copy(v[k]);
       return out;
     };
-    return copy(value);
+    const out = copy(value);
+    for (const v of Array.isArray(options) ? options : options?.transfer ?? []) if (isA(v, "ArrayBuffer")) v.transfer();
+    return out;
   };
   define("structuredClone", clone);
+  define("reportError", function reportError(e) { host.report(e); });
 
   class AbortSignal extends EventTarget {
     aborted = false; reason = undefined;
@@ -504,38 +510,56 @@
   handler(XMLHttpRequest, "readystatechange");
   tag(XMLHttpRequest);
 
+  const portsOf = (options) => [...(Array.isArray(options) ? options : options?.transfer ?? [])].filter((p) => Object.prototype.toString.call(p) === "[object MessagePort]");
   class MessagePort extends EventTarget {
-    _other = null; _started = false; _queue = []; #handler = null;
-    postMessage(data, transfer) { const to = this._other; if (to) { data = clone(data); host.task(deliver, [to, data]); } }
-    start() { if (this._started) return; this._started = true; const q = this._queue; this._queue = []; for (const d of q) host.task(deliver, [this, d]); }
+    _other = null; _started = false; _queue = []; _moved = null; #handler = null;
+    postMessage(data, options) { if (this._other) host.task(deliver, [this, clone(data, options), portsOf(options)]); }
+    start() { if (this._started) return; this._started = true; const q = this._queue; this._queue = []; for (const m of q) host.task(() => this._receive(...m)); }
     close() { this._other = null; }
     get onmessage() { return this.#handler; }
     set onmessage(f) { this.#handler = f; this.start(); }
-    _receive(data) {
-      if (!this._started) { this._queue.push(data); return; }
-      const e = new MessageEvent("message", { data, ports: [] });
+    _receive(data, ports) {
+      if (this._moved) return this._moved._receive(data, ports);
+      if (!this._started) { this._queue.push([data, ports]); return; }
+      if (!host.isLive(window)) return;
+      const e = new MessageEvent("message", { data: clone(data), ports: ports.map(adopt) });
       if (typeof this.#handler === "function") this.#handler.call(this, e);
       this.dispatchEvent(e);
     }
   }
-  const deliver = ([port, data]) => port._receive(data);
+  const deliver = ([from, data, ports]) => from._other?._receive(data, ports);
+  const adopt = (port) => {
+    while (port._moved) port = port._moved;
+    if (port instanceof MessagePort) return port;
+    const own = new MessagePort();
+    own._other = port._other; own._queue = port._queue; port._moved = own;
+    if (own._other) own._other._other = own;
+    return own;
+  };
   tag(MessagePort);
   class MessageChannel {
     port1 = new MessagePort(); port2 = new MessagePort();
     constructor() { this.port1._other = this.port2; this.port2._other = this.port1; }
   }
   tag(MessageChannel);
-  const channels = new Set();
+  const channels = () => (host.registrations().channels ??= new Set());
   class BroadcastChannel extends EventTarget {
-    constructor(name) { super(); this.name = String(name); channels.add(this); }
-    postMessage(data) { for (const c of channels) if (c !== this && c.name === this.name) host.task(() => c.dispatchEvent(new MessageEvent("message", { data: clone(data) }))); }
-    close() { channels.delete(this); }
+    #entry;
+    constructor(name) {
+      super(); this.name = String(name);
+      this.#entry = { name: this.name, isLive: () => host.isLive(window), receive: (data) => host.task(() => { if (channels().has(this.#entry)) this.dispatchEvent(new MessageEvent("message", { data: clone(data), origin: window.origin })); }) };
+      channels().add(this.#entry);
+    }
+    postMessage(data) {
+      const all = channels();
+      if (!all.has(this.#entry)) throw new DOMException("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", "InvalidStateError");
+      data = clone(data);
+      for (const c of [...all]) if (!c.isLive()) all.delete(c); else if (c !== this.#entry && c.name === this.name) c.receive(data);
+    }
+    close() { channels().delete(this.#entry); }
   }
-  handler(BroadcastChannel, "message");
+  handler(BroadcastChannel, "message", "messageerror");
   tag(BroadcastChannel);
-  class Worker extends EventTarget { constructor() { super(); host.task(() => this.dispatchEvent(new Event("error"))); } postMessage() {} terminate() {} }
-  handler(Worker, "message", "error");
-  tag(Worker);
   class WebSocket extends EventTarget { constructor(url) { super(); this.url = String(url); this.readyState = 3; host.task(() => { this.dispatchEvent(new Event("error")); this.dispatchEvent(new CloseEvent("close")); }); } send() {} close() {} }
   handler(WebSocket, "open", "message", "error", "close");
   tag(WebSocket);
@@ -3493,7 +3517,6 @@
   const guard = (key) => { if (key !== secret) throw new TypeError("Illegal constructor"); };
   const isScript = (type) => /^\s*(text|application)\/(x-)?(java|ecma)script\s*(;|$)/i.test(type);
   const dirOf = (url) => url.replace(/[?#].*$/, "").replace(/[^/]*$/, "");
-  const portsOf = (options) => [...(Array.isArray(options) ? options : options?.transfer ?? [])].filter((p) => Object.prototype.toString.call(p) === "[object MessagePort]");
   const wrappers = new WeakMap();
 
   class ServiceWorker extends EventTarget {
@@ -3658,9 +3681,83 @@
 
   const exposed = new Set("Object Function Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError SuppressedError globalThis JSON Math Intl ArrayBuffer SharedArrayBuffer Atomics Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float16Array Float32Array Float64Array Uint8ClampedArray BigUint64Array BigInt64Array DataView Map BigInt Set WeakMap WeakSet WeakRef FinalizationRegistry Iterator Proxy Reflect decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape eval isFinite isNaN console WebAssembly DisposableStack AsyncDisposableStack self location navigator setTimeout setInterval clearTimeout clearInterval queueMicrotask structuredClone atob btoa fetch caches indexedDB crypto performance origin isSecureContext crossOriginIsolated reportError Event EventTarget CustomEvent MessageEvent ErrorEvent PromiseRejectionEvent CloseEvent ProgressEvent AbortController AbortSignal Blob File FileReader FormData Headers Request Response URL URLSearchParams TextEncoder TextDecoder DOMException MessageChannel MessagePort BroadcastChannel WebSocket EventSource Crypto CryptoKey SubtleCrypto Cache CacheStorage Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRequest IDBTransaction IDBVersionChangeEvent ImageData DOMMatrix DOMMatrixReadOnly DOMPoint DOMPointReadOnly DOMRect DOMRectReadOnly ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration".split(" "));
 
+  const scriptUrl = (url) => { try { return new URL(String(url), location.href).href; } catch { throw new DOMException(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '${url}' is invalid.`, "SyntaxError"); } };
+  const ownOrigin = () => new URL(location.href).origin;
+  const children = new Map();
+  class Worker extends EventTarget {
+    #id;
+    constructor(url, options = {}) {
+      super();
+      let u;
+      try { u = new URL(String(url), host.baseUrl()); } catch { throw new DOMException(`Failed to construct 'Worker': '${url}' is not a valid URL.`, "SyntaxError"); }
+      const type = options?.type ?? "classic";
+      if (type !== "classic" && type !== "module") throw new TypeError(`Failed to construct 'Worker': The provided value '${type}' is not a valid enum value of type WorkerType.`);
+      if (u.protocol !== "data:" && u.origin !== ownOrigin()) throw new DOMException(`Failed to construct 'Worker': Script at '${u.href}' cannot be accessed from origin '${ownOrigin()}'.`, "SecurityError");
+      const job = { url: u.href.split("#")[0], type, name: String(options?.name ?? ""), source: null, module: "" };
+      if (u.protocol === "blob:" || u.protocol === "data:") {
+        job.source = host.fetchNow(job.url) ?? [];
+        if (type === "module" && job.source[0] && !isScript(job.source[1])) job.source = [];
+        else if (type === "module" && job.source[0]) job.module = host.registerBlob(job.source[0], "text/javascript");
+      }
+      this.#id = host.spawn(job.url, job, true);
+      children.set(this.#id, this);
+      if (!this.#id) host.task(() => this.dispatchEvent(new Event("error")));
+    }
+    postMessage(message, options) { const data = clone(message, options); if (children.has(this.#id)) host.send(this.#id, "dedicatedMessage", [data, portsOf(options)]); }
+    terminate() { children.delete(this.#id); host.terminate(this.#id); }
+  }
+  handler(Worker, "message", "messageerror", "error");
+  tag(Worker);
+  const besides = new Set(["Worker", "XMLHttpRequest", "XMLHttpRequestEventTarget", "XMLHttpRequestUpload"]);
+
+  let dedicatedMessage;
+  const becomeDedicated = (isTrusted) => {
+    const waiting = [];
+    let isReady = false;
+    delete Navigator.prototype.serviceWorker;
+    if (!isTrusted) for (const n of ["caches", "Cache", "CacheStorage"]) delete window[n];
+    for (const n of ["ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration"]) delete window[n];
+    class WorkerGlobalScope extends EventTarget { constructor() { throw new TypeError("Illegal constructor"); } }
+    handler(WorkerGlobalScope, "error", "unhandledrejection", "rejectionhandled", "languagechange", "online", "offline");
+    tag(WorkerGlobalScope);
+    class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
+    handler(DedicatedWorkerGlobalScope, "message", "messageerror");
+    tag(DedicatedWorkerGlobalScope);
+    Object.setPrototypeOf(window, DedicatedWorkerGlobalScope.prototype);
+    const receive = ([data, ports]) => EventTarget.prototype.dispatchEvent.call(window, new MessageEvent("message", { data: clone(data), ports: ports.map(adopt) }));
+    dedicatedMessage = (message) => { if (isReady) receive(message); else waiting.push(message); };
+    boot = async (job) => {
+      const tell = (name, a) => host.send(host.ownerId(), name, [host.pageId(), ...a]);
+      const fail = () => { tell("workerFailed", [null]); host.terminate(host.pageId()); };
+      window.name = job.name;
+      define("postMessage", function postMessage(message, options = undefined) { tell("fromWorker", [clone(message, options), portsOf(options)]); });
+      define("close", function close() { host.terminate(host.pageId()); });
+      define("importScripts", function importScripts(...urls) {
+        if (job.type === "module") throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
+        for (const url of urls.map(scriptUrl)) {
+          const got = host.fetchNow(url);
+          if (!got || (/^http/.test(url) && !isScript(got[1]))) throw new DOMException(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${url}' failed to load.`, "NetworkError");
+          host.runScript(got[0], url);
+        }
+      });
+      let bytes = job.source?.[0];
+      if (!job.source && job.type === "classic") {
+        const r = await new Promise((resolve) => host.request("GET", job.url, [], null, resolve, "same-origin", "same-origin", "worker"));
+        if (!r[0] || (r[1] || 200) > 299 || /^\s*(image|audio|video)\/|^\s*text\/csv/i.test(r[4])) return fail();
+        bytes = r[5];
+      }
+      if (job.source && !bytes) return fail();
+      try { if (job.type === "module") await host.importModule(job.module || job.url); else host.runScript(bytes, job.url); }
+      catch (e) { host.report(e); }
+      isReady = true;
+      for (const m of waiting.splice(0)) host.task(receive, m);
+    };
+  };
+
   let boot, becomeWorker, handleFetch, workerMessage, released, visited;
-  becomeWorker = () => {
-    for (const key of Reflect.ownKeys(window)) if (typeof key === "string" && !exposed.has(key)) delete window[key];
+  becomeWorker = (isDedicated, isTrusted) => {
+    for (const key of Reflect.ownKeys(window)) if (typeof key === "string" && !exposed.has(key) && !(isDedicated && besides.has(key))) delete window[key];
+    if (isDedicated) return becomeDedicated(isTrusted);
     let me = null, isActive = false, evaluating = false, updating = false;
     const early = [];
     const task = () => new Promise((resolve) => host.task(resolve));
@@ -3707,7 +3804,7 @@
       get url() { return this.#info[1]; }
       get type() { return "window"; }
       get frameType() { return this.#info[2] ? "nested" : "top-level"; }
-      postMessage(message, options) { host.send(this.#info[0], "clientMessage", [clone(message), me, location.origin, portsOf(options)]); }
+      postMessage(message, options) { host.send(this.#info[0], "clientMessage", [clone(message, options), me, location.origin, portsOf(options)]); }
     }
     tag(Client);
     class WindowClient extends Client {
@@ -3751,7 +3848,7 @@
     define("skipWaiting", async function skipWaiting() { me.skip = true; me.advance(); });
     define("importScripts", function importScripts(...urls) {
       if (me.type === "module") throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
-      for (const url of urls.map((u) => new URL(String(u), location.href).href)) {
+      for (const url of urls.map(scriptUrl)) {
         let bytes = me.sources.get(url);
         if (!bytes) {
           const got = evaluating || me.state === "installing" ? host.fetchNow(url) : null;
@@ -3827,7 +3924,7 @@
     };
     workerMessage = async ([data, id, origin, ports]) => {
       const source = clientAt(id) ?? workerFor(registrations().workers.get(id));
-      await settle(new ExtendableMessageEvent("message", { data: clone(data), origin, source, ports }));
+      await settle(new ExtendableMessageEvent("message", { data: clone(data), origin, source, ports: ports.map(adopt) }));
     };
     const answerWith = (id, r) => {
       const state = responseState(r);
@@ -3855,8 +3952,11 @@
   };
   workerHooks = {
     becomeWorker,
+    dedicatedMessage: (m) => dedicatedMessage(m),
+    fromWorker([id, data, ports]) { children.get(id)?.dispatchEvent(new MessageEvent("message", { data: clone(data), ports: ports.map(adopt) })); },
+    workerFailed([id, message, filename]) { children.get(id)?.dispatchEvent(message === null ? new Event("error") : new ErrorEvent("error", { message, filename, cancelable: true })); },
     boot: (job) => boot(job), handleFetch: (a) => handleFetch(a), workerMessage: (a) => workerMessage(a), released: () => released(), visited: () => visited(),
-    clientMessage([data, record, origin, ports]) { takeMessage(container, new MessageEvent("message", { data: clone(data), origin, source: workerFor(record), ports })); },
+    clientMessage([data, record, origin, ports]) { takeMessage(container, new MessageEvent("message", { data: clone(data), origin, source: workerFor(record), ports: ports.map(adopt) })); },
     controllerChanged() { container.dispatchEvent(new Event("controllerchange")); },
     hideWorkers() { delete Navigator.prototype.serviceWorker; for (const n of ["caches", "Cache", "CacheStorage", "ServiceWorker", "ServiceWorkerContainer", "ServiceWorkerRegistration"]) delete window[n]; },
   };
@@ -3865,7 +3965,7 @@
   return {
     ...workerHooks,
     createWebgl, flushGl, clone, history, loadMedia, updateMedia, controlMedia,
-    receive([data, origin, source, ports]) { window.dispatchEvent(new MessageEvent("message", { data, origin, source, ports: ports ? [...ports] : [] })); },
+    receive([data, origin, source, ports]) { window.dispatchEvent(new MessageEvent("message", { data, origin, source, ports: portsOf(ports).map(adopt) })); },
     animation(frames, options) {
       const duration = typeof options === "number" ? options : Number(options?.duration) || 0;
       const a = new EventTarget();

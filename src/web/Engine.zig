@@ -483,6 +483,7 @@ pub fn report(e: *Engine, exception: Value) Error!void {
             .{ "error", exception },
         } });
         if (!fine) return;
+        try workers.failed(page, message);
     };
     e.print("error", try std.fmt.allocPrint(e.scratch.allocator(), "Uncaught {s}", .{text}));
     e.last_error = e.now();
@@ -743,8 +744,7 @@ pub fn storage(e: *Engine, vm: *Vm, key: []const u8) Error!Value {
 }
 
 fn reap(e: *Engine) void {
-    for (e.ending.items) |page| page.detach();
-    e.ending.clearRetainingCapacity();
+    while (e.ending.pop()) |page| page.detach();
     for (e.dead.items) |page| {
         e.forget(page);
         for (e.pages.items, 0..) |p, i| if (p == page) {
@@ -782,7 +782,13 @@ pub fn enter(e: *Engine, page: *Page) void {
 
 fn runTask(e: *Engine, t: Task) Error!void {
     e.nesting = 0;
-    if (t.page) |p| e.enter(p);
+    if (t.page) |p| {
+        if (p.is_ending) {
+            if (t.work == .notify) t.work.notify.resource.release();
+            return;
+        }
+        e.enter(p);
+    }
     switch (t.work) {
         .callback => |c| _ = try e.callback(c.function, .undefined, if (c.argument == .empty) &.{} else &.{c.argument}),
         .notify => |n| {
@@ -820,6 +826,7 @@ fn runTimers(e: *Engine) Error!void {
             slot.at = @max(limit, t.at) + wait;
             slot.nesting += 1;
         } else _ = e.timers.orderedRemove(i);
+        if (t.page.is_ending) continue;
         const args: []const Value = if (t.args.isObject()) blk: {
             const o = t.args.asObject();
             const n: usize = @intCast(try e.vm.lengthOf(o));

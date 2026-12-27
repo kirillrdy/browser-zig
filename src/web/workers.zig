@@ -40,7 +40,7 @@ pub fn match(e: *const Engine, url: []const u8) ?*Page {
 }
 
 pub fn handlerFor(e: *Engine, options: net.Request, page: *const Page) Allocator.Error!?*Page {
-    if (page.is_worker or !isRemote(options.url)) return null;
+    if ((page.is_worker and page.owner == null) or !isRemote(options.url)) return null;
     const worker = (if (isNavigation(options)) match(e, options.url) else page.controller) orelse return null;
     if (worker.is_ending) return null;
     const kind: Value = .string(try e.vm.intern("fetch"));
@@ -210,6 +210,22 @@ pub fn left(page: *Page) Error!void {
     try send(page.engine, w, "released", .empty);
 }
 
+pub fn end(owner: *Page) Allocator.Error!void {
+    const e = owner.engine;
+    for (e.pages.items) |p| if (p.owner == owner) {
+        p.owner = null;
+        if (p.detached or p.is_ending) continue;
+        p.is_ending = true;
+        try e.ending.append(e.gpa, p);
+    };
+}
+
+pub fn failed(page: *Page, message: []const u8) Error!void {
+    const owner = page.owner orelse return;
+    const vm = page.engine.vm;
+    try send(page.engine, owner, "workerFailed", .object(try vm.newArray(&.{ .int(@intCast(page.id)), try b.text(vm, message), try b.text(vm, page.url) })));
+}
+
 fn pageAt(vm: *Vm, c: *const Call, i: usize) Error!?*Page {
     const id = try vm.toUint32(c.arg(i));
     for (b.engineOf(vm).pages.items) |p| if (p.id == id and !p.detached) return p;
@@ -218,6 +234,10 @@ fn pageAt(vm: *Vm, c: *const Call, i: usize) Error!?*Page {
 
 fn pageId(vm: *Vm, _: *const Call) Error!Value {
     return .int(@intCast(b.pageOf(vm).id));
+}
+
+fn ownerId(vm: *Vm, _: *const Call) Error!Value {
+    return .int(if (b.pageOf(vm).owner) |o| @intCast(o.id) else 0);
 }
 
 fn controller(vm: *Vm, _: *const Call) Error!Value {
@@ -237,7 +257,10 @@ fn setController(vm: *Vm, c: *const Call) Error!Value {
 
 fn spawn(vm: *Vm, c: *const Call) Error!Value {
     const e = b.engineOf(vm);
-    const page = try Page.createWorker(e, try b.string(vm, c.arg(0)));
+    const url = try b.string(vm, c.arg(0));
+    const owner = if (c.arg(2) == .true) b.pageOf(vm) else null;
+    if (owner) |o| if (o.detached or !net.mayAccess(o.ownUrl(), url)) return .int(0);
+    const page = try Page.createWorker(e, url, owner);
     try send(e, page, "boot", c.arg(1));
     return .int(@intCast(page.id));
 }
@@ -311,6 +334,11 @@ fn importModule(vm: *Vm, c: *const Call) Error!Value {
     return loading.importModule(page, page.base_url, url);
 }
 
+fn report(vm: *Vm, c: *const Call) Error!Value {
+    try b.engineOf(vm).report(c.arg(0));
+    return .undefined;
+}
+
 fn vault(vm: *Vm, c: *const Call) Error!Value {
     const e = b.engineOf(vm);
     if (e.vault == .undefined) e.vault = try vm.call(c.arg(0), .undefined, &.{});
@@ -329,20 +357,26 @@ fn fetchNow(vm: *Vm, c: *const Call) Error!Value {
     var arena: std.heap.ArenaAllocator = .init(e.gpa);
     defer arena.deinit();
     const url = try b.string(vm, c.arg(0));
-    if (!isRemote(url)) return .null;
-    const response = net.send(arena.allocator(), e.client, &e.cookies, .{ .url = url, .initiator = page.url, .destination = .script }) catch |err| switch (err) {
+    if (e.blobs.get(url)) |blob| return bytesAndType(vm, blob.bytes, blob.content_type);
+    if (std.ascii.startsWithIgnoreCase(url, "blob:") or !net.mayAccess(page.ownUrl(), url)) return .null;
+    const response = net.send(arena.allocator(), e.client, &e.cookies, .{ .url = url, .initiator = page.ownUrl(), .is_third_party = try page.isThirdParty(), .destination = .script }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .null,
     };
-    if (response.status < 200 or response.status > 299) return .null;
-    const array = try js.typed_array.newArray(vm, .uint8, response.body.len);
-    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..response.body.len], response.body);
-    return .object(try vm.newArray(&.{ .object(array), try b.text(vm, response.content_type) }));
+    if (isRemote(url) and (response.status < 200 or response.status > 299)) return .null;
+    return bytesAndType(vm, response.body, response.content_type);
+}
+
+fn bytesAndType(vm: *Vm, bytes: []const u8, content_type: []const u8) Error!Value {
+    const array = try js.typed_array.newArray(vm, .uint8, bytes.len);
+    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..bytes.len], bytes);
+    return .object(try vm.newArray(&.{ .object(array), try b.text(vm, content_type) }));
 }
 
 pub const functions = [_]@import("window.zig").NativeEntry{
     .{ "pageId", .{}, pageId },
     .{ "controller", .{}, controller },
+    .{ "ownerId", .{}, ownerId },
     .{ "setController", .{}, setController },
     .{ "spawn", .{}, spawn },
     .{ "send", .{}, sendTo },
@@ -354,6 +388,7 @@ pub const functions = [_]@import("window.zig").NativeEntry{
     .{ "importModule", .{}, importModule },
     .{ "fetchNow", .{}, fetchNow },
     .{ "vault", .{}, vault },
+    .{ "report", .{}, report },
     .{ "sameBytes", .{}, sameBytes },
     .{ "answer", .{}, answer },
 };

@@ -320,7 +320,7 @@ fn isForbidden(name: []const u8) bool {
 
 fn registerBlob(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOf(vm);
-    return b.text(vm, try page.engine.registerBlob(js.typed_array.bytesOf(c.arg(0)) orelse "", try b.string(vm, c.arg(1)), page.url));
+    return b.text(vm, try page.engine.registerBlob(js.typed_array.bytesOf(c.arg(0)) orelse "", try b.string(vm, c.arg(1)), page.ownUrl()));
 }
 
 fn revokeBlob(vm: *Vm, c: *const Call) Error!Value {
@@ -504,7 +504,7 @@ fn getStorage(vm: *Vm, c: *const Call) Error!Value {
         2 => "databases:",
         3 => "registrations:",
         else => "caches:",
-    }, if (try url_parser.parse(b.scratch(vm), page.url, null)) |u| (if (std.mem.eql(u8, u.scheme, "file:")) "file:" else try u.origin(b.scratch(vm))) else "null" });
+    }, if (try url_parser.parse(b.scratch(vm), page.ownUrl(), null)) |u| (if (std.mem.eql(u8, u.scheme, "file:")) "file:" else try u.origin(b.scratch(vm))) else "null" });
     return page.engine.storage(vm, key);
 }
 

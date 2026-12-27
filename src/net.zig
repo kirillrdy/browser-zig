@@ -29,7 +29,7 @@ pub const Request = struct {
     credentials: Credentials = .include,
 };
 
-pub const Destination = enum { empty, document, iframe, script, style, image, audio, video };
+pub const Destination = enum { empty, document, iframe, script, style, image, audio, video, worker };
 
 pub const Mode = enum { navigate, cors, no_cors, same_origin };
 

@@ -48,6 +48,8 @@ realm: *js.Realm,
 id: u32,
 is_worker: bool = false,
 is_ending: bool = false,
+owner: ?*Page = null,
+origin_url: ?[]const u8 = null,
 controller: ?*Page = null,
 window: ?*Object = null,
 document: *dom.Document,
@@ -114,12 +116,18 @@ pub fn create(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.View
     return createAs(engine, parent, frame, viewport, false);
 }
 
-pub fn createWorker(engine: *Engine, url: []const u8) Error!*Page {
+pub fn createWorker(engine: *Engine, url: []const u8, owner: ?*Page) Error!*Page {
     const page = try createAs(engine, null, null, .{ .width = 0, .height = 0 }, true);
     page.url = try page.keep(url);
     page.base_url = page.url;
+    if (owner) |o| {
+        page.owner = o;
+        if (std.ascii.startsWithIgnoreCase(url, "blob:")) page.origin_url = try page.keep(o.ownUrl());
+        page.controller = workers.match(engine, url) orelse if (page.origin_url != null) o.controller else null;
+    }
     const vm = engine.vm;
-    _ = try vm.call(try vm.getNamed(page.prelude, "becomeWorker"), .undefined, &.{});
+    const is_trusted = try workers.isTrusted(engine.scratch.allocator(), page.ownUrl());
+    _ = try vm.call(try vm.getNamed(page.prelude, "becomeWorker"), .undefined, &.{ .boolean(owner != null), .boolean(is_trusted) });
     return page;
 }
 
@@ -222,6 +230,7 @@ pub fn detach(page: *Page) void {
     page.frame_callbacks.clearRetainingCapacity();
     for (page.players.items) |m| m.stop();
     workers.left(page) catch {};
+    workers.end(page) catch {};
     page.engine.forget(page);
 }
 
@@ -290,12 +299,14 @@ pub fn readyState(page: *const Page) []const u8 {
 }
 
 pub fn ownUrl(page: *const Page) []const u8 {
+    if (page.origin_url) |u| return u;
     var p = page;
     while (std.mem.startsWith(u8, p.url, "about:")) p = p.parent orelse break;
     return p.url;
 }
 
 pub fn isThirdParty(page: *const Page) Allocator.Error!bool {
+    if (page.owner) |o| return o.isThirdParty();
     if (page.parent == null) return false;
     const a = page.engine.scratch.allocator();
     const own = try url_parser.parse(a, page.ownUrl(), null) orelse return true;

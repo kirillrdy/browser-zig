@@ -1232,7 +1232,9 @@ test "service workers behave like in other browsers" {
         if (std.mem.eql(u8, try h.eval("String(log.at(-1))"), "done")) break;
         try io.sleep(.fromMilliseconds(2), .awake);
     }
-    try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("workers.txt"));
+    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/workers/app/expected.txt", gpa, .limited(1 << 16));
+    defer gpa.free(wanted);
+    try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
 
     _ = try h.eval(
         \\var tried = []; (async () => {
@@ -1262,6 +1264,35 @@ test "service workers behave like in other browsers" {
     try h.expect("[document.title, location.pathname, p.textContent, !!navigator.serviceWorker.controller].join()", "app,/app/offline,hello,true");
     try h.load(.{ .url = "data:text/html,<p>x" });
     try h.expect("['serviceWorker' in navigator, typeof caches].join()", "false,undefined");
+}
+
+test "workers behave like in other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    var serving = try io.concurrent(serveFiles, .{&server});
+    defer serving.cancel(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/own/index.html", .{server.socket.address.getPort()});
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    for (0..4000) |_| {
+        try h.settle();
+        if (std.mem.eql(u8, try h.eval("String(log.at(-1))"), "done")) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/workers/own/expected.txt", gpa, .limited(1 << 16));
+    defer gpa.free(wanted);
+    try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
+
+    const before = h.engine.pages.items.len;
+    try std.testing.expect(before > 3);
+    try h.load(.{ .url = "data:text/html,<p>x" });
+    for (0..5) |_| {
+        h.engine.vm.collect();
+        try h.settle();
+    }
+    for (h.engine.pages.items) |p| try std.testing.expect(!p.is_worker or p.detached);
 }
 
 test "WebGL draws the same on many threads as on one" {

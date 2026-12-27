@@ -17,6 +17,11 @@ pub const Url = struct {
     }
 
     pub fn origin(u: *const Url, a: Allocator) Allocator.Error![]const u8 {
+        if (std.mem.eql(u8, u.scheme, "blob:") and std.mem.startsWith(u8, u.path, "http")) {
+            const inner = try parse(a, u.path, null) orelse return "null";
+            const is_web = std.mem.eql(u8, inner.scheme, "http:") or std.mem.eql(u8, inner.scheme, "https:");
+            return if (is_web) inner.origin(a) else "null";
+        }
         if (defaultPort(u.scheme) == null) return "null";
         return std.fmt.allocPrint(a, "{s}//{s}", .{ u.scheme, try u.hostWithPort(a) });
     }

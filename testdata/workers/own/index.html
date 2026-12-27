@@ -1,0 +1,29 @@
+<!doctype html><title>own</title><script>
+var log = [];
+var finished = (async () => {
+  const next = (w, type = "message") => new Promise((r) => w.addEventListener(type, r, { once: true })), said = async (w) => (await next(w)).data;
+  const ask = (w, op, x, transfer) => { const p = said(w); w.postMessage({ op, x }, transfer); return p; };
+  const refuse = (f) => { try { f(); return "allowed"; } catch (e) { return e.name; } };
+  const w = new Worker("basic.js", { name: "n" });
+  log.push(await said(w));
+  const map = new Map([["k", 1]]), pixels = document.createElement("canvas").getContext("2d").createImageData(3, 2);
+  log.push(await ask(w, "types", { list: [1], bytes: new Uint8Array([1, 2]), map, date: new Date(0), blob: new Blob(["hi"]), error: new TypeError("bad"), pixels }));
+  const b = await ask(w, "back"); log.push([b instanceof Object, b.list instanceof Array, b.bytes instanceof Uint8Array, b.bytes.join(), b.error instanceof RangeError, b.error.message, b.blob instanceof Blob, await b.blob.text(), b.file instanceof File, b.file.name].join(" "));
+  const buffer = new Uint8Array(9).buffer, first = ask(w, "take", buffer, [buffer]); log.push("sent " + buffer.byteLength); log.push("returned " + (await first).byteLength); log.push(await said(w));
+  const c = new MessageChannel(); w.postMessage({ op: "port" }, [c.port2]); c.port1.postMessage("early"); log.push(await new Promise((r) => (c.port1.onmessage = (e) => r(e.data))));
+  const d = new MessageChannel(); w.postMessage({ op: "inside", x: { port: d.port2 } }, { transfer: [d.port2] }); log.push(await new Promise((r) => (d.port1.onmessage = (e) => r(e.data))));
+  const err = next(w, "error"); w.postMessage({ op: "throw" }); const e = await err; e.preventDefault(); log.push([e instanceof ErrorEvent, e.message, new URL(e.filename).pathname].join(" "));
+  for (const op of ["fetch", "nested", "timer"]) log.push(await ask(w, op));
+  const heard = []; w.onmessage = (e) => heard.push(e.data); w.postMessage({ op: "close" }); await new Promise((r) => setTimeout(r, 200)); log.push(heard.join());
+  const m = new Worker("module.js", { type: "module" }); m.postMessage("one"); log.push(await said(m), await said(m));
+  const url = URL.createObjectURL(new Blob(["onmessage = async (e) => postMessage([e.data, location.protocol, self.origin === '" + origin + "', await fetch(e.data).then((r) => r.status), typeof caches].join(' ')); let x; try { importScripts('lib.js') } catch (e) { x = e.name } postMessage('blob ' + x)"])), bw = new Worker(url); URL.revokeObjectURL(url);
+  log.push(await said(bw)); const target = new URL("../lib.js", location).href; const r = said(bw); bw.postMessage(target); log.push((await r).replace(target, "lib"));
+  const mu = URL.createObjectURL(new Blob(["export {}; postMessage('blob module ' + typeof importScripts)"], { type: "text/javascript" })), mw = new Worker(mu, { type: "module" }); URL.revokeObjectURL(mu); log.push(await said(mw));
+  const dw = new Worker("data:text/javascript,postMessage('data ' + self.origin + ' ' + typeof indexedDB)"); log.push(await said(dw));
+  const broken = new Worker("broken.js"), be = await next(broken, "error"); be.preventDefault(); log.push([be instanceof ErrorEvent, be.message].join(" "));
+  for (const u of ["missing.js", "index.html"]) { const x = await next(new Worker(u), "error"); log.push([u, x instanceof ErrorEvent, x.type].join(" ")); }
+  log.push(refuse(() => new Worker("https://example.com/x.js")), refuse(() => new Worker("http://:x")), refuse(() => new Worker("a.js", { type: "odd" })), refuse(() => w.postMessage(() => 1)), refuse(() => new Worker("file:///etc/hostname")));
+  const t = new Worker("nested.js"); let late = 0; t.onmessage = () => late++; t.terminate(); await new Promise((r) => setTimeout(r, 100)); log.push("terminated " + late);
+  const x1 = new BroadcastChannel("c"), chat = new Worker(URL.createObjectURL(new Blob(["const c = new BroadcastChannel('c'); c.onmessage = (e) => c.postMessage(e.data + ' back'); postMessage(1)"]))); await said(chat); const got = said(x1); x1.postMessage("there"); log.push(await got);
+})().catch((e) => log.push("threw " + e.name + ": " + e.message + " " + e.stack)).then(() => log.push("done"));
+</script>

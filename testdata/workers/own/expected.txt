@@ -1,0 +1,30 @@
+scope undefined undefined function true true n library /own/basic.js undefined function object function false
+true true 1,2 true 1 true true hi true TypeErrorbad true 3 true
+true true true 7,8 true far true made there true n.txt
+sent 0
+returned 9
+left 0
+port got early true
+inside true
+true Uncaught TypeError: thrown there /own/basic.js
+self.fromLibrary = "library"; 404
+via nested /own/nested.js
+ticked 3
+closing,after
+module from a module function /own/module.js
+queued one
+blob SyntaxError
+lib blob: true 200 object
+blob module function
+data null object
+true Uncaught Error: at start
+missing.js false error
+index.html true error
+SecurityError
+SyntaxError
+TypeError
+DataCloneError
+SecurityError
+terminated 0
+there back
+done
