@@ -104,6 +104,7 @@ pub const Context = struct {
     stack: std.ArrayList(State) = .empty,
     path: Path,
     is_flat: bool = true,
+    is_second: bool = false,
 
     pub fn target(c: *Context) Canvas {
         var canvas: Canvas = .init(c.pixels, c.width, c.height);
@@ -274,16 +275,17 @@ fn getContext(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     const kind = try b.string(vm, c.arg(0));
     const is_flat = std.mem.eql(u8, kind, "2d");
-    if (!is_flat and !std.mem.eql(u8, kind, "webgl") and !std.mem.eql(u8, kind, "experimental-webgl")) return .null;
-    if (contextOf(n)) |x| return if (x.is_flat == is_flat) .object(x.object) else .null;
+    if (!is_flat and !std.mem.eql(u8, kind, "webgl") and !std.mem.eql(u8, kind, "webgl2") and !std.mem.eql(u8, kind, "experimental-webgl")) return .null;
+    const is_second = std.mem.eql(u8, kind, "webgl2");
+    if (contextOf(n)) |x| return if (x.is_flat == is_flat and x.is_second == is_second) .object(x.object) else .null;
     const page = b.pageOfNode(n);
     const o = if (is_flat) try vm.newObjectWith(page.prototype(.CanvasRenderingContext2D), .platform) else blk: {
-        const made = try vm.call(try vm.getNamed(page.prelude, "createWebgl"), .undefined, &.{ try b.wrap(n), c.arg(1) });
+        const made = try vm.call(try vm.getNamed(page.prelude, "createWebgl"), .undefined, &.{ try b.wrap(n), c.arg(1), .from(is_second) });
         if (!made.isObject()) return .null;
         break :blk made.asObject();
     };
     const x = try page.arena.allocator().create(Context);
-    x.* = .{ .is_flat = is_flat, .node = n, .page = page, .object = o, .pixels = &.{}, .width = 0, .height = 0, .state = .{ .clip = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } }, .path = .{ .gpa = page.gpa } };
+    x.* = .{ .is_flat = is_flat, .is_second = is_second, .node = n, .page = page, .object = o, .pixels = &.{}, .width = 0, .height = 0, .state = .{ .clip = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } }, .path = .{ .gpa = page.gpa } };
     try x.resize();
     if (is_flat) o.data = .{ .host = .{ .class = &context_class, .ptr = x } };
     (try n.ensureState()).canvas = x;

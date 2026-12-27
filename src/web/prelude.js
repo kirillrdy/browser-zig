@@ -2287,7 +2287,7 @@
   const GL = {};
   for (let i = 0; i < glValues.length; i += 2) GL[glValues[i]] = parseInt(glValues[i + 1], 16);
   for (let i = 0; i < 32; i++) GL["TEXTURE" + i] = 0x84c0 + i;
-  const glTypes = { float: GL.FLOAT, vec2: 0x8b50, vec3: 0x8b51, vec4: 0x8b52, int: GL.INT, ivec2: 0x8b53, ivec3: 0x8b54, ivec4: 0x8b55, bool: 0x8b56, bvec2: 0x8b57, bvec3: 0x8b58, bvec4: 0x8b59, mat2: 0x8b5a, mat3: 0x8b5b, mat4: 0x8b5c, sampler2D: 0x8b5e, samplerCube: 0x8b60 };
+  const glTypes = { float: GL.FLOAT, vec2: 0x8b50, vec3: 0x8b51, vec4: 0x8b52, int: GL.INT, ivec2: 0x8b53, ivec3: 0x8b54, ivec4: 0x8b55, bool: 0x8b56, bvec2: 0x8b57, bvec3: 0x8b58, bvec4: 0x8b59, mat2: 0x8b5a, mat3: 0x8b5b, mat4: 0x8b5c, sampler2D: 0x8b5e, samplerCube: 0x8b60, uint: GL.UNSIGNED_INT, uvec2: 0x8dc6, uvec3: 0x8dc7, uvec4: 0x8dc8, mat2x3: 0x8b65, mat2x4: 0x8b66, mat3x2: 0x8b67, mat3x4: 0x8b68, mat4x2: 0x8b69, mat4x3: 0x8b6a, sampler3D: 0x8b5f, sampler2DArray: 0x8dc1, sampler2DShadow: 0x8b62, samplerCubeShadow: 0x8dc5, sampler2DArrayShadow: 0x8dc4, isampler2D: 0x8dca, isampler3D: 0x8dcb, isamplerCube: 0x8dcc, isampler2DArray: 0x8dcf, usampler2D: 0x8dd2, usampler3D: 0x8dd3, usamplerCube: 0x8dd4, usampler2DArray: 0x8dd7 };
   const glKey = Symbol("gl");
   let mayMakeGl = false;
   const makeGl = (c, state) => { mayMakeGl = true; const o = new c(); mayMakeGl = false; Object.defineProperty(o, glKey, { value: state }); return o; };
@@ -2300,21 +2300,22 @@
 
   const maxSize = 4096;
   const isPowerOfTwo = (n) => n > 0 && (n & (n - 1)) === 0;
-  const newAttributes = () => Array.from({ length: 16 }, () => ({ on: false, size: 4, type: GL.FLOAT, normalized: false, stride: 0, offset: 0, buffer: null, divisor: 0 }));
-  const newState = (canvas, attributes) => ({
+  const newAttributes = () => Array.from({ length: 16 }, () => ({ on: false, size: 4, type: GL.FLOAT, normalized: false, stride: 0, offset: 0, buffer: null, divisor: 0, whole: false }));
+  const newState = (canvas, attributes, two) => ({
+    two, bound: two ? { 0x8f36: null, 0x8f37: null, 0x88eb: null, 0x88ec: null, 0x8c8e: null, 0x8a11: null } : {}, uniformBuffers: [], queries: {}, reading: null, readPoint: GL.BACK, drawPoint: GL.BACK, valueTypes: [],
     canvas, attributes, error: 0, lost: false, frame: -1, dirty: false, width: 0, height: 0,
     enabled: { [GL.DITHER]: true }, buffer: null, vao: null, plain: { attributes: newAttributes(), elements: null }, values: Array.from({ length: 16 }, () => [0, 0, 0, 1]),
-    program: null, framebuffer: null, renderbuffer: null, unit: 0, units: Array.from({ length: 32 }, () => ({ [GL.TEXTURE_2D]: null, [GL.TEXTURE_CUBE_MAP]: null })),
+    program: null, framebuffer: null, renderbuffer: null, unit: 0, units: Array.from({ length: 32 }, () => ({ [GL.TEXTURE_2D]: null, [GL.TEXTURE_CUBE_MAP]: null, ...(two && { 0x806f: null, 0x8c1a: null }) })),
     viewport: [0, 0, 0, 0], scissor: [0, 0, 0, 0], range: [0, 1], clearColor: [0, 0, 0, 0], clearDepth: 1, clearStencil: 0, colorMask: [true, true, true, true], depthMask: true, depthFunc: GL.LESS,
     cull: GL.BACK, front: GL.CCW, equations: [GL.FUNC_ADD, GL.FUNC_ADD], factors: [1, 0, 1, 0], blendColor: [0, 0, 0, 0], offset: [0, 0], lineWidth: 1, coverage: [1, false], hint: GL.DONT_CARE,
     stencils: [0, 1].map(() => ({ func: GL.ALWAYS, ref: 0, read: 0xffffffff, write: 0xffffffff, fail: GL.KEEP, zfail: GL.KEEP, zpass: GL.KEEP })),
-    unpack: { [GL.UNPACK_ALIGNMENT]: 4, [GL.PACK_ALIGNMENT]: 4, [GL.UNPACK_FLIP_Y_WEBGL]: false, [GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL]: false, [GL.UNPACK_COLORSPACE_CONVERSION_WEBGL]: GL.BROWSER_DEFAULT_WEBGL },
+    unpack: { [GL.UNPACK_ALIGNMENT]: 4, [GL.PACK_ALIGNMENT]: 4, [GL.UNPACK_FLIP_Y_WEBGL]: false, [GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL]: false, [GL.UNPACK_COLORSPACE_CONVERSION_WEBGL]: GL.BROWSER_DEFAULT_WEBGL, ...(two && { 0x0cf2: 0, 0x0cf3: 0, 0x0cf4: 0, 0x806d: 0, 0x806e: 0, 0x0d02: 0, 0x0d03: 0, 0x0d04: 0 }) },
     color: null, depth: null, stencil: null, packed: new Float64Array(256), extensions: {}, handled: new WeakSet(),
   });
   const own = (g, o, c) => { if (o === null || o === undefined) return null; if (!(o instanceof c)) throw new TypeError(`parameter 1 is not of type '${c.name}'.`); if (o[glKey].context !== g) { g.fail(GL.INVALID_OPERATION); return null; } return o; };
 
   class GlState {
-    constructor(canvas, attributes) { Object.assign(this, newState(canvas, attributes)); this.resize(); this.viewport = [0, 0, this.width, this.height]; this.scissor = [0, 0, this.width, this.height]; }
+    constructor(canvas, attributes, two) { Object.assign(this, newState(canvas, attributes, two)); this.feedback = this.plainFeedback = newFeedback(this); this.resize(); this.viewport = [0, 0, this.width, this.height]; this.scissor = [0, 0, this.width, this.height]; }
     fail(code) { if (!this.error) this.error = code; return null; }
     resize() {
       const { width, height } = this.canvas;
@@ -2346,55 +2347,102 @@
       host.glPresent(this.canvas, this.color, this.attributes.alpha, this.attributes.premultipliedAlpha);
     }
     target() {
-      if (!this.framebuffer) { this.begin(); return this; }
+      if (!this.framebuffer) { this.begin(); return { width: this.width, height: this.height, colors: [this.drawPoint ? this.own() : null], depth: this.depth, stencil: this.stencil }; }
       const f = this.framebuffer[glKey];
       if (statusOf(f) !== GL.FRAMEBUFFER_COMPLETE) return this.fail(GL.INVALID_FRAMEBUFFER_OPERATION);
       return targetOf(f);
     }
+    own() { const { alpha } = this.attributes; return { data: this.color, kind: 0, format: glFormats.get(alpha ? 0x8058 : 0x8051), mask: alpha ? 15 : 7, width: this.width, height: this.height }; }
+    source() {
+      if (!this.reading) { this.begin(); return this.readPoint ? this.own() : this.fail(GL.INVALID_OPERATION); }
+      const f = this.reading[glKey], a = f.attachments[f.read];
+      if (statusOf(f) !== GL.FRAMEBUFFER_COMPLETE) return this.fail(GL.INVALID_FRAMEBUFFER_OPERATION);
+      return a ? colorOf(a) : this.fail(GL.INVALID_OPERATION);
+    }
     vertices() { return this.vao ? this.vao[glKey] : this.plain; }
     texture(target) {
       const cube = target >= GL.TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL.TEXTURE_CUBE_MAP_NEGATIVE_Z;
-      if (!cube && target !== GL.TEXTURE_2D && target !== GL.TEXTURE_CUBE_MAP) return this.fail(GL.INVALID_ENUM);
+      if (!cube && !(target in this.units[0])) return this.fail(GL.INVALID_ENUM);
       return this.units[this.unit][cube ? GL.TEXTURE_CUBE_MAP : target]?.[glKey] ?? this.fail(GL.INVALID_OPERATION);
     }
   }
-  const imageAt = (a) => (a.renderbuffer ? a.renderbuffer[glKey] : a.texture[glKey].faces[a.face][a.level]);
+  const glFormats = new Map();
+  for (const line of "8229 1903 0 1401 1|8f94 1903 2 1400 0|822d 1903 2 140b,1406 2|822e 1903 2 1406 3|8232 8d94 3 1401 1|8231 8d94 3 1400 1|8234 8d94 3 1403 1|8233 8d94 3 1402 1|8236 8d94 3 1405 1|8235 8d94 3 1404 1|822b 8227 0 1401 1|8f95 8227 2 1400 0|822f 8227 2 140b,1406 2|8230 8227 2 1406 3|8238 8228 3 1401 1|8237 8228 3 1400 1|823a 8228 3 1403 1|8239 8228 3 1402 1|823c 8228 3 1405 1|823b 8228 3 1404 1|8051 1907 0 1401 1|8c41 1907 1 1401 0|8d62 1907 0 1401,8363 1|8f96 1907 2 1400 0|8c3a 1907 2 8c3b,140b,1406 3|8c3d 1907 2 8c3e,140b,1406 0|881b 1907 2 140b,1406 0|8815 1907 2 1406 0|8d7d 8d98 3 1401 0|8d8f 8d98 3 1400 0|8d77 8d98 3 1403 0|8d89 8d98 3 1402 0|8d71 8d98 3 1405 0|8d83 8d98 3 1404 0|8058 1908 0 1401 1|8c43 1908 1 1401 1|8f97 1908 2 1400 0|8057 1908 0 1401,8034,8368 1|8056 1908 0 1401,8033 1|8059 1908 0 8368 1|881a 1908 2 140b,1406 2|8814 1908 2 1406 3|8d7c 8d99 3 1401 1|8d8e 8d99 3 1400 1|906f 8d99 3 8368 1|8d76 8d99 3 1403 1|8d88 8d99 3 1402 1|8d70 8d99 3 1405 1|8d82 8d99 3 1404 1|81a5 1902 4 1403,1405 0|81a6 1902 4 1405 0|8cac 1902 4 1406 0|88f0 84f9 4 84fa 0|8cad 84f9 4 8dad 0|1908 1908 0 1401,8033,8034 1|1907 1907 0 1401,8363 1|1909 1909 0 1401 0|190a 190a 0 1401 0|1906 1906 0 1401 0".split("|")) {
+    const [internal, base, kind, types, drawn] = line.split(" ");
+    glFormats.set(parseInt(internal, 16), { internal: parseInt(internal, 16), base: parseInt(base, 16), kind: Number(kind), types: types.split(",").map((x) => parseInt(x, 16)), drawn: Number(drawn) });
+  }
+  const isUnsignedFormat = new Set([0x8232, 0x8234, 0x8236, 0x8238, 0x823a, 0x823c, 0x8d7d, 0x8d77, 0x8d71, 0x8d7c, 0x906f, 0x8d76, 0x8d70]);
+  const masksOf = { 0x1903: 1, 0x8d94: 1, 0x8227: 3, 0x8228: 3, 0x1907: 7, 0x8d98: 7, 0x1908: 15, 0x8d99: 15 };
+  const channelsOf = { 0x1903: 1, 0x8d94: 1, 0x8227: 2, 0x8228: 2, 0x1907: 3, 0x8d98: 3, 0x1908: 4, 0x8d99: 4, 0x1909: 1, 0x190a: 2, 0x1906: 1, 0x1902: 1, 0x84f9: 1 };
+  const packedSizes = { 0x8033: 2, 0x8034: 2, 0x8363: 2, 0x8368: 4, 0x8c3b: 4, 0x8c3e: 4, 0x84fa: 4, 0x8dad: 8 };
+  const viewsOf = { 0x1400: [Int8Array], 0x1401: [Uint8Array, Uint8ClampedArray], 0x1402: [Int16Array], 0x1403: [Uint16Array], 0x1404: [Int32Array], 0x1405: [Uint32Array], 0x1406: [Float32Array], 0x140b: [Uint16Array], 0x8033: [Uint16Array], 0x8034: [Uint16Array], 0x8363: [Uint16Array], 0x8368: [Uint32Array], 0x8c3b: [Uint32Array], 0x8c3e: [Uint32Array], 0x84fa: [Uint32Array], 0x8dad: [] };
+  const unitOf = (type) => (type === GL.FLOAT || type === GL.INT || type === GL.UNSIGNED_INT ? 4 : type === 0x140b || type === GL.SHORT || type === GL.UNSIGNED_SHORT ? 2 : 1);
+  const texelSize = (format, type) => packedSizes[type] ?? channelsOf[format] * unitOf(type);
+  const texels = (kind, n) => new [Uint8Array, Uint8Array, Float32Array, Uint32Array, Float32Array][kind](kind === 4 ? n : n * 4);
+  const blankImage = (format, width, height, depth = 1) => {
+    const n = width * height * depth, data = texels(format.kind, n);
+    if (format.kind === 4) data.fill(1); else host.glRestrict(data, format.base, format.kind);
+    return { width, height, depth, data, format, stencil: format.base === 0x84f9 ? new Uint8Array(n) : null };
+  };
+  const colorPoints = [0, 1, 2, 3].map((i) => GL.COLOR_ATTACHMENT0 + i);
+  const imageAt = (a) => (a.renderbuffer ? a.renderbuffer[glKey].image : a.texture[glKey].faces[a.face][a.level]);
+  const sliceOf = (a, name) => {
+    const image = imageAt(a), all = image[name];
+    if (!all || image.depth === 1) return all;
+    const n = image.width * image.height * (name === "data" && image.format.kind !== 4 ? 4 : 1);
+    return all.subarray(n * a.layer, n * (a.layer + 1));
+  };
+  const isDrawable = (g, f) => f.drawn === 1 || (f.drawn > 1 && !!(g.extensions.EXT_color_buffer_float || (f.drawn === 2 && g.extensions.EXT_color_buffer_half_float)));
   const statusOf = (f) => {
-    const list = Object.entries(f.attachments);
-    if (!list.length) return GL.FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+    const g = f.context, points = Object.keys(f.attachments);
+    if (!points.length) return GL.FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
     let size = null;
-    for (const [point, a] of list) {
-      const image = imageAt(a);
-      if (!image || !image.width || !image.height) return GL.FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
-      if (Number(point) === GL.COLOR_ATTACHMENT0 ? !image.data || (a.texture && image.format !== GL.RGBA && image.format !== GL.RGB) : Number(point) === GL.STENCIL_ATTACHMENT ? !image.stencil : Number(point) === GL.DEPTH_ATTACHMENT ? !image.depth : !image.depth || !image.stencil) return GL.FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+    for (const point of points) {
+      const a = f.attachments[point], image = imageAt(a), p = Number(point);
+      if (!image || !image.width || !image.height || a.layer >= image.depth) return GL.FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+      const depth = image.format?.kind === 4 && image.data;
+      if (p === GL.DEPTH_ATTACHMENT ? !depth : p === GL.STENCIL_ATTACHMENT ? !image.stencil : p === GL.DEPTH_STENCIL_ATTACHMENT ? !depth || !image.stencil : !image.data || depth || !isDrawable(g, image.format)) return GL.FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
       if (size && (size[0] !== image.width || size[1] !== image.height)) return GL.FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
       size = [image.width, image.height];
     }
-    if (list.length - (f.attachments[GL.COLOR_ATTACHMENT0] ? 1 : 0) > 1) return GL.FRAMEBUFFER_UNSUPPORTED;
+    const [d, s, both] = [GL.DEPTH_ATTACHMENT, GL.STENCIL_ATTACHMENT, GL.DEPTH_STENCIL_ATTACHMENT].map((p) => f.attachments[p]);
+    if ((both && (d || s)) || (d && s && (!g.two || imageAt(d) !== imageAt(s)))) return GL.FRAMEBUFFER_UNSUPPORTED;
     return GL.FRAMEBUFFER_COMPLETE;
   };
+  const colorOf = (a) => { const { format, width, height } = imageAt(a); return { data: sliceOf(a, "data"), kind: format.kind, format, mask: masksOf[format.base], width, height }; };
   const targetOf = (f) => {
-    const at = (...points) => { for (const p of points) if (f.attachments[p]) return imageAt(f.attachments[p]); return null; };
-    const color = at(GL.COLOR_ATTACHMENT0), depth = at(GL.DEPTH_ATTACHMENT, GL.DEPTH_STENCIL_ATTACHMENT), stencil = at(GL.STENCIL_ATTACHMENT, GL.DEPTH_STENCIL_ATTACHMENT);
-    const any = color ?? depth ?? stencil;
-    return { width: any.width, height: any.height, color: color?.data ?? null, depth: depth?.depth ?? null, stencil: stencil?.stencil ?? null, format: color?.format };
+    const { attachments: list } = f, { width, height } = imageAt(Object.values(list)[0]);
+    const depth = list[GL.DEPTH_ATTACHMENT] ?? list[GL.DEPTH_STENCIL_ATTACHMENT], stencil = list[GL.STENCIL_ATTACHMENT] ?? list[GL.DEPTH_STENCIL_ATTACHMENT];
+    return { width, height, colors: colorPoints.map((p, i) => (f.draws[i] === p && list[p] ? colorOf(list[p]) : null)), depth: depth ? sliceOf(depth, "data") : null, stencil: stencil ? sliceOf(stencil, "stencil") : null };
   };
-  const nativeTexture = (t) => {
-    if (t.native !== undefined) return t.native;
-    const base = t.faces[0][0], small = t.parameters[GL.TEXTURE_MIN_FILTER], mips = small !== GL.NEAREST && small !== GL.LINEAR;
-    t.native = null;
-    if (!base) return null;
-    const { width, height } = base;
-    const wraps = [GL.REPEAT, GL.CLAMP_TO_EDGE, GL.MIRRORED_REPEAT], s = wraps.indexOf(t.parameters[GL.TEXTURE_WRAP_S]), v = wraps.indexOf(t.parameters[GL.TEXTURE_WRAP_T]);
-    if ((!isPowerOfTwo(width) || !isPowerOfTwo(height)) && (mips || (!t.cube && (s !== 1 || v !== 1)))) return null;
-    if (t.cube && width !== height) return null;
-    const levels = mips ? 32 - Math.clz32(Math.max(width, height)) : 1, data = [];
-    for (let f = 0; f < (t.cube ? 6 : 1); f++) for (let l = 0; l < levels; l++) {
-      const image = t.faces[f][l];
-      if (!image || image.format !== base.format || image.width !== Math.max(1, width >> l) || image.height !== Math.max(1, height >> l)) return null;
-      data.push(image.data);
-    }
-    return (t.native = [Float64Array.of(t.cube ? 1 : 0, levels, width, height, small, t.parameters[GL.TEXTURE_MAG_FILTER], s, v), ...data]);
+  const wrapModes = [GL.REPEAT, GL.CLAMP_TO_EDGE, GL.MIRRORED_REPEAT];
+  const shapes = { [GL.TEXTURE_2D]: 0, [GL.TEXTURE_CUBE_MAP]: 1, 0x806f: 2, 0x8c1a: 3 };
+  const levelsOf = (t, mips) => { const p = t.parameters, low = t.immutable ? Math.min(p[0x813c], t.immutable - 1) : p[0x813c], base = t.faces[0][low]; if (!base) return null; const most = 31 - Math.clz32(Math.max(base.width, base.height, t.target === 0x806f ? base.depth : 1)); return [base, low, mips ? Math.max(1, Math.min(most, p[0x813d] - low, t.immutable ? t.immutable - 1 - low : 99) + 1) : 1]; };
+  const nativeTexture = (g, t, sampler) => {
+    const key = sampler?.[glKey] ?? t, held = t.native?.get(key);
+    if (held && held.version === key.version) return held.value;
+    const make = () => {
+      const p = key.parameters, small = p[GL.TEXTURE_MIN_FILTER], big = p[GL.TEXTURE_MAG_FILTER], mips = small !== GL.NEAREST && small !== GL.LINEAR;
+      const found = levelsOf(t, mips);
+      if (!found) return null;
+      const [base, low, levels] = found, { width, height, depth, format } = base;
+      if (!width || !height || !depth) return null;
+      const wraps = [GL.TEXTURE_WRAP_S, GL.TEXTURE_WRAP_T, 0x8072].map((n) => wrapModes.indexOf(p[n] ?? GL.REPEAT));
+      if (!g.two && (!isPowerOfTwo(width) || !isPowerOfTwo(height)) && (mips || (!t.cube && (wraps[0] !== 1 || wraps[1] !== 1)))) return null;
+      if (t.cube && width !== height) return null;
+      const compares = p[0x884c] === 0x884e, smooth = big === GL.LINEAR || (small !== GL.NEAREST && small !== GL.NEAREST_MIPMAP_NEAREST);
+      if (smooth && (format.kind === 3 || (format.kind === 4 && !compares))) return null;
+      const data = [];
+      for (let f = 0; f < (t.cube ? 6 : 1); f++) for (let l = 0; l < levels; l++) {
+        const image = t.faces[f][low + l];
+        if (!image || image.format !== format || image.width !== Math.max(1, width >> l) || image.height !== Math.max(1, height >> l) || image.depth !== (t.target === 0x806f ? Math.max(1, depth >> l) : depth)) return null;
+        data.push(image.data);
+      }
+      return [Float64Array.of(shapes[t.target], levels, width, height, small, big, ...wraps, depth, format.kind, compares ? p[0x884d] : 0, g.two ? 1 : 0, p[0x813a] ?? -1000, p[0x813b] ?? 1000), ...data];
+    };
+    const value = make();
+    (t.native ??= new Map()).set(key, { version: key.version, value });
+    return value;
   };
 
   const glEnums = (...names) => { const s = new Set(names.map((n) => GL[n])); return (v) => s.has(v); };
@@ -2403,45 +2451,108 @@
   const isCapability = glEnums("BLEND", "CULL_FACE", "DEPTH_TEST", "DITHER", "POLYGON_OFFSET_FILL", "SAMPLE_ALPHA_TO_COVERAGE", "SAMPLE_COVERAGE", "SCISSOR_TEST", "STENCIL_TEST"), isFormat = glEnums("ALPHA", "RGB", "RGBA", "LUMINANCE", "LUMINANCE_ALPHA"), isUsage = glEnums("STREAM_DRAW", "STATIC_DRAW", "DYNAMIC_DRAW");
   const isTexelType = glEnums("UNSIGNED_BYTE", "UNSIGNED_SHORT_4_4_4_4", "UNSIGNED_SHORT_5_5_5_1", "UNSIGNED_SHORT_5_6_5"), isAttributeType = glEnums("BYTE", "UNSIGNED_BYTE", "SHORT", "UNSIGNED_SHORT", "FLOAT"), isAttachment = glEnums("COLOR_ATTACHMENT0", "DEPTH_ATTACHMENT", "STENCIL_ATTACHMENT", "DEPTH_STENCIL_ATTACHMENT");
   const sidesOf = (face) => (face === GL.FRONT ? [0] : face === GL.BACK ? [1] : [0, 1]);
-  const channelsOf = { [GL.ALPHA]: 1, [GL.RGB]: 3, [GL.RGBA]: 4, [GL.LUMINANCE]: 1, [GL.LUMINANCE_ALPHA]: 2 };
-  const texelSize = (format, type) => (type === GL.UNSIGNED_BYTE ? channelsOf[format] : 2);
   const clamp01 = (x) => Math.min(1, Math.max(0, +x || 0));
-  const unpackPixels = (g, w, h, format, type, source) => {
-    const row = Math.ceil((w * texelSize(format, type)) / g.unpack[GL.UNPACK_ALIGNMENT]) * g.unpack[GL.UNPACK_ALIGNMENT];
-    if (source === null) return new Uint8Array(w * h * 4);
+  const sourceBytes = (g, source, type, offset) => {
+    const buffer = g.bound[0x88ec];
+    if (typeof source === "number") {
+      if (!buffer) return g.fail(GL.INVALID_OPERATION);
+      if (source % (packedSizes[type] ?? unitOf(type))) return g.fail(GL.INVALID_OPERATION);
+      const { data } = buffer[glKey];
+      return source > data.length ? g.fail(GL.INVALID_OPERATION) : data.subarray(source);
+    }
+    if (buffer) return g.fail(GL.INVALID_OPERATION);
     if (!ArrayBuffer.isView(source)) throw new TypeError("parameter 9 is not of type 'ArrayBufferView'.");
-    if (type === GL.UNSIGNED_BYTE ? !(source instanceof Uint8Array || source instanceof Uint8ClampedArray) : !(source instanceof Uint16Array)) return g.fail(GL.INVALID_OPERATION);
-    if (w && h && source.byteLength < row * (h - 1) + w * texelSize(format, type)) return g.fail(GL.INVALID_OPERATION);
-    return host.glUnpack(bytesOf(source), w, h, format, type, row, g.unpack[GL.UNPACK_FLIP_Y_WEBGL], g.unpack[GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL]);
+    if (!viewsOf[type].some((c) => source instanceof c)) return g.fail(GL.INVALID_OPERATION);
+    if (offset > source.length) return g.fail(GL.INVALID_VALUE);
+    return bytesOf(offset ? source.subarray(offset) : source);
   };
-  const unpackImage = (g, source, format) => {
+  const unpackPixels = (g, to, w, h, d, format, type, source, offset) => {
+    if (source === null || source === undefined) return g.bound[0x88ec] ? g.fail(GL.INVALID_OPERATION) : blankImage(to, w, h, d);
+    const bytes = sourceBytes(g, source, type, offset | 0);
+    if (!bytes) return null;
+    const u = g.unpack, size = texelSize(format, type), align = u[GL.UNPACK_ALIGNMENT];
+    const row = Math.ceil(((u[0x0cf2] || w) * size) / align) * align, slice = row * (u[0x806e] || h), start = (u[0x806d] ?? 0) * slice + (u[0x0cf3] ?? 0) * row + (u[0x0cf4] ?? 0) * size;
+    const image = { width: w, height: h, depth: d, data: null, format: to, stencil: to.base === 0x84f9 ? new Uint8Array(w * h * d) : null };
+    if (w && h && d && bytes.length < start + slice * (d - 1) + row * (h - 1) + w * size) return g.fail(GL.INVALID_OPERATION);
+    if (d !== 1) image.data = texels(to.kind, w * h * d);
+    for (let z = 0; z < d; z++) {
+      const from = start || z ? bytes.subarray(start + z * slice) : bytes;
+      const part = host.glUnpack(from, w, h, format, type, row, u[GL.UNPACK_FLIP_Y_WEBGL], u[GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL], to.kind);
+      if (d === 1) image.data = part; else image.data.set(part, part.length * z);
+      if (image.stencil) for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) image.stencil[(z * h + y) * w + x] = from[y * row + x * size + (type === 0x84fa ? 0 : 4)];
+    }
+    if (masksOf[format] !== masksOf[to.base]) host.glRestrict(image.data, to.base, to.kind);
+    return image;
+  };
+  const unpackImage = (g, to, source, w, h) => {
     let picture;
+    if (g.bound[0x88ec] || to.kind > 2) return g.fail(GL.INVALID_OPERATION);
     if (source instanceof ImageData) picture = [source.width, source.height, bytesOf(source.data)];
     else if (source instanceof HTMLImageElement || source instanceof HTMLCanvasElement || source instanceof HTMLVideoElement) { flushGl(source); picture = host.glPicture(source); }
     else throw new TypeError("Overload resolution failed.");
-    if (!picture) return { width: 0, height: 0, data: new Uint8Array(0) };
-    const [width, height, raw] = picture;
-    const data = host.glUnpack(raw, width, height, GL.RGBA, GL.UNSIGNED_BYTE, width * 4, g.unpack[GL.UNPACK_FLIP_Y_WEBGL], g.unpack[GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL]);
-    host.glRestrict(data, format);
-    return { width, height, data };
+    const [across, down, raw] = picture ?? [0, 0, new Uint8Array(0)], width = w ?? across, height = h ?? down;
+    if (width > across || height > down) return g.fail(GL.INVALID_VALUE);
+    const data = host.glUnpack(raw, width, height, GL.RGBA, GL.UNSIGNED_BYTE, across * 4, g.unpack[GL.UNPACK_FLIP_Y_WEBGL], g.unpack[GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL], to.kind);
+    host.glRestrict(data, to.base, to.kind);
+    return { width, height, depth: 1, data, format: to, stencil: null };
   };
-  const checkTexture = (g, target, level, format, type, w, h) => {
-    if (!isFormat(format) || !isTexelType(type)) return g.fail(GL.INVALID_ENUM);
-    if ((type === GL.UNSIGNED_SHORT_5_6_5 && format !== GL.RGB) || ((type === GL.UNSIGNED_SHORT_4_4_4_4 || type === GL.UNSIGNED_SHORT_5_5_5_1) && format !== GL.RGBA)) return g.fail(GL.INVALID_OPERATION);
-    if (level < 0 || level > 12 || w < 0 || h < 0 || w > maxSize >> level || h > maxSize >> level) return g.fail(GL.INVALID_VALUE);
+  const formatFor = (g, internal, format, type) => {
+    if (!g.two && (!isFormat(format) || !isTexelType(type))) return g.fail(GL.INVALID_ENUM);
+    const to = glFormats.get(internal);
+    if (!to || (!g.two && internal !== to.base)) return g.fail(to || !g.two ? GL.INVALID_OPERATION : GL.INVALID_VALUE);
+    if (!(format in channelsOf) || !(type in viewsOf)) return g.fail(GL.INVALID_ENUM);
+    return to.base === format && to.types.includes(type) ? to : g.fail(GL.INVALID_OPERATION);
+  };
+  const checkTexture = (g, target, level, w, h, d = 1) => {
     if (target === GL.TEXTURE_CUBE_MAP) return g.fail(GL.INVALID_ENUM);
     const t = g.texture(target);
-    return t && { t, face: t.cube ? target - GL.TEXTURE_CUBE_MAP_POSITIVE_X : 0 };
+    if (!t) return null;
+    if (level < 0 || level > 12 || w < 0 || h < 0 || d < 0 || w > maxSize >> level || h > maxSize >> level || d > (target === 0x806f ? 512 : 1024)) return g.fail(GL.INVALID_VALUE);
+    return { t, face: t.cube ? target - GL.TEXTURE_CUBE_MAP_POSITIVE_X : 0 };
   };
-  const copyRows = (from, fw, fh, x, y, to, tw, left, bottom, w, h) => {
+  const setImage = ({ t, face }, level, image) => { t.faces[face][level] = image; t.native = undefined; };
+  const copyRows = (from, fw, fh, x, y, to, tw, left, bottom, w, h, n = 4) => {
     const x0 = Math.max(0, -x), x1 = Math.min(w, fw - x);
-    if (x1 > x0) for (let r = Math.max(0, -y); r < Math.min(h, fh - y); r++) to.set(from.subarray(((y + r) * fw + x + x0) * 4, ((y + r) * fw + x + x1) * 4), ((bottom + r) * tw + left + x0) * 4);
+    if (x1 > x0) for (let r = Math.max(0, -y); r < Math.min(h, fh - y); r++) to.set(from.subarray(((y + r) * fw + x + x0) * n, ((y + r) * fw + x + x1) * n), ((bottom + r) * tw + left + x0) * n);
+  };
+  const putImage = (g, to, image, x, y, z) => {
+    if (x < 0 || y < 0 || z < 0 || x + image.width > to.width || y + image.height > to.height || z + image.depth > to.depth) return g.fail(GL.INVALID_VALUE);
+    const n = to.format.kind === 4 ? 1 : 4, area = image.width * image.height * n, whole = to.width * to.height * n;
+    for (let i = 0; i < image.depth; i++) copyRows(image.data.subarray(i * area, (i + 1) * area), image.width, image.height, 0, 0, to.data.subarray((z + i) * whole, (z + i + 1) * whole), to.width, x, y, image.width, image.height, n);
+  };
+  const copyImage = (g, format, x, y, w, h) => {
+    const from = g.source();
+    if (!from) return null;
+    if ((from.kind === 3) !== (format.kind === 3) || format.kind === 4) return g.fail(GL.INVALID_OPERATION);
+    const image = blankImage(format, w, h);
+    if (w && h) host.glBlit(from.data, image.data, Float64Array.of(from.width, from.height, w, h, x, y, x + w, y + h, 0, 0, w, h, 0, 0, w, h), false, from.kind, format.kind, 15);
+    host.glRestrict(image.data, format.base, format.kind);
+    return image;
+  };
+  const samplerTargets = { 0x8b5e: GL.TEXTURE_2D, 0x8b60: GL.TEXTURE_CUBE_MAP, 0x8b5f: 0x806f, 0x8dc1: 0x8c1a, 0x8b62: GL.TEXTURE_2D, 0x8dc5: GL.TEXTURE_CUBE_MAP, 0x8dc4: 0x8c1a, 0x8dca: GL.TEXTURE_2D, 0x8dcc: GL.TEXTURE_CUBE_MAP, 0x8dcb: 0x806f, 0x8dcf: 0x8c1a, 0x8dd2: GL.TEXTURE_2D, 0x8dd4: GL.TEXTURE_CUBE_MAP, 0x8dd3: 0x806f, 0x8dd7: 0x8c1a };
+  const attributeUnit = (type) => (type === 0x8368 || type === 0x8d9f ? 0 : unitOf(type));
+  const attributeSize = (x) => attributeUnit(x.type) * x.size || 4;
+  const store = (g, captured) => {
+    const f = g.feedback[glKey], p = f.program[glKey], sizes = p.captured.map((c) => c.size * Math.max(1, c.len) * 4), stride = sizes.reduce((a, b) => a + b, 0), count = captured.length / stride;
+    const put = (i, size, write) => {
+      const at = f.buffers[i], data = at?.buffer?.[glKey].data;
+      if (!data) return;
+      const end = at.size ? Math.min(data.length, at.offset + at.size) : data.length, start = at.offset + f.written[i];
+      if (start + size * count > end) return g.fail(GL.INVALID_OPERATION);
+      write(data, start);
+      at.buffer[glKey].maxima.clear();
+      f.written[i] += size * count;
+    };
+    if (p.captureMode === 0x8c8c) return put(0, stride, (data, start) => data.set(captured, start));
+    let from = 0;
+    sizes.forEach((size, i) => { const skip = from; put(i, size, (data, start) => { for (let k = 0; k < count; k++) data.set(captured.subarray(k * stride + skip, k * stride + skip + size), start + k * size); }); from += size; });
   };
   const drawGl = (g, mode, first, count, size, offset, instances) => {
     if (!(mode >= 0 && mode <= 6)) return g.fail(GL.INVALID_ENUM);
     if (first < 0 || count < 0 || offset < 0 || instances < 0) return g.fail(GL.INVALID_VALUE);
-    const p = g.program?.[glKey], v = g.vertices();
+    const p = g.program?.[glKey], v = g.vertices(), f = g.feedback[glKey], captures = f.active && !f.paused;
     if (!p?.linked) return g.fail(GL.INVALID_OPERATION);
+    if (captures && (f.program !== g.program || size || (f.mode === GL.POINTS ? mode !== GL.POINTS : f.mode === GL.LINES ? mode < 1 || mode > 3 : mode < 4))) return g.fail(GL.INVALID_OPERATION);
     if (size && (!v.elements || offset % size)) return g.fail(GL.INVALID_OPERATION);
     if (size && offset + count * size > v.elements[glKey].data.length) return g.fail(GL.INVALID_OPERATION);
     const [a, b] = g.stencils;
@@ -2451,43 +2562,106 @@
     if (!size) limit = first + count;
     else if (p.slots.some((i) => v.attributes[i].on && !v.attributes[i].divisor)) {
       const { data } = v.elements[glKey], n = Math.min(count, (data.length - offset) / size), list = new (size === 1 ? Uint8Array : size === 2 ? Uint16Array : Uint32Array)(data.buffer, offset, n);
-      const e = v.elements[glKey], key = `${size} ${offset} ${n}`;
+      const e = v.elements[glKey], key = `${size} ${offset} ${n} ${g.two}`, restart = g.two ? 2 ** (size * 8) - 1 : -1;
       if (e.maxima.has(key)) limit = e.maxima.get(key);
-      else { limit = 0; for (let i = 0; i < n; i++) if (list[i] >= limit) limit = list[i] + 1; e.maxima.set(key, limit); }
+      else { limit = 0; for (let i = 0; i < n; i++) if (list[i] >= limit && list[i] !== restart) limit = list[i] + 1; e.maxima.set(key, limit); }
     } else limit = 0;
     for (let k = 0; k < 16; k++) s[64 + k * 12] = 0;
-    for (const i of p.slots) {
+    p.slots.forEach((i, k) => {
       const x = v.attributes[i];
       if (x.on) {
-        if (!x.buffer) return g.fail(GL.INVALID_OPERATION);
-        const unit = x.type === GL.FLOAT ? 4 : x.type >= GL.SHORT ? 2 : 1, last = x.divisor ? Math.ceil(instances / x.divisor) : limit;
-        if (count && last > 0 && x.offset + (last - 1) * (x.stride || unit * x.size) + unit * x.size > x.buffer[glKey].data.length) return g.fail(GL.INVALID_OPERATION);
+        if (!x.buffer || x.whole !== !!p.wholes[k]) { limit = -1; return; }
+        const last = x.divisor ? Math.ceil(instances / x.divisor) : limit;
+        if (count && last > 0 && x.offset + (last - 1) * (x.stride || attributeSize(x)) + attributeSize(x) > x.buffer[glKey].data.length) limit = -1;
       }
       buffers.push(x.on ? x.buffer[glKey].data : null);
-      s.set([x.on ? 1 : 0, x.size, x.type, x.normalized ? 1 : 0, x.stride, x.offset, ...g.values[i], x.divisor, 0], at);
+      s.set([x.on ? 1 : 0, x.size, x.type, x.normalized ? 1 : 0, x.stride, x.offset, ...g.values[i], x.divisor, p.wholes[k]], at);
       at += 12;
+    });
+    if (limit < 0) return g.fail(GL.INVALID_OPERATION);
+    const blocks = [];
+    for (const { binding, size: needed } of p.blocks) {
+      const u = g.uniformBuffers[binding], data = u?.buffer?.[glKey].data;
+      const bytes = data && data.subarray(u.offset, u.size ? u.offset + u.size : data.length);
+      if (!bytes || bytes.length < needed) return g.fail(GL.INVALID_OPERATION);
+      blocks.push(bytes);
     }
     const target = g.target();
     if (!target || !count || !instances) return;
-    const textures = new Array(32).fill(null);
-    const kinds = new Map();
-    for (const u of p.uniforms) if (u.type === GL.SAMPLER_2D || u.type === GL.SAMPLER_CUBE) for (let i = 0; i < Math.max(1, u.len); i++) {
-      const unit = p.values[u.at + i], kind = u.type === GL.SAMPLER_2D ? GL.TEXTURE_2D : GL.TEXTURE_CUBE_MAP;
+    const textures = new Array(32).fill(null), kinds = new Map();
+    for (const u of p.uniforms) if (u.type in samplerTargets) for (let i = 0; i < Math.max(1, u.len); i++) {
+      const unit = p.values[u.at + i], kind = samplerTargets[u.type];
       if (kinds.has(unit) && kinds.get(unit) !== kind) return g.fail(GL.INVALID_OPERATION);
       kinds.set(unit, kind);
       const t = g.units[unit][kind]?.[glKey];
       if (!t) continue;
-      if (g.framebuffer && Object.values(g.framebuffer[glKey].attachments).some((x) => x.texture?.[glKey] === t)) return g.fail(GL.INVALID_OPERATION);
-      textures[unit] = nativeTexture(t);
+      const native = nativeTexture(g, t, g.units[unit].sampler);
+      textures[unit] = native;
+      if (g.framebuffer) for (const x of Object.values(g.framebuffer[glKey].attachments)) {
+        const low = t.parameters[0x813c];
+        if (x.texture?.[glKey] === t && (!native || (x.level >= low && x.level < low + native[0][1]))) return g.fail(GL.INVALID_OPERATION);
+      }
     }
-    const mask = g.framebuffer ? (target.format === GL.RGB ? [1, 1, 1, 0] : [1, 1, 1, 1]) : g.attributes.alpha ? [1, 1, 1, 1] : [1, 1, 1, 0];
-    s.set([mode, first, count, size, offset, target.width, target.height, ...g.viewport, ...g.range, on(GL.SCISSOR_TEST), ...g.scissor, on(GL.CULL_FACE) && (g.cull === GL.FRONT ? 1 : g.cull === GL.BACK ? 2 : 3), g.front === GL.CW ? 1 : 0, on(GL.DEPTH_TEST), g.depthFunc, g.depthMask ? 1 : 0, on(GL.BLEND), ...g.equations, g.factors[0], g.factors[1], g.factors[2], g.factors[3], ...g.blendColor, ...mask.map((m, i) => (m && g.colorMask[i] ? 1 : 0)), on(GL.STENCIL_TEST)], 0);
+    const blends = on(GL.BLEND), allowed = g.colorMask.reduce((m, x, i) => (x ? m | (1 << i) : m), 0);
+    const targets = target.colors.map((c) => c && [c.data, c.kind, c.mask & allowed]);
+    s.set([mode, first, count, size, offset, target.width, target.height, ...g.viewport, ...g.range, on(GL.SCISSOR_TEST), ...g.scissor, on(GL.CULL_FACE) && (g.cull === GL.FRONT ? 1 : g.cull === GL.BACK ? 2 : 3), g.front === GL.CW ? 1 : 0, on(GL.DEPTH_TEST), g.depthFunc, g.depthMask ? 1 : 0, blends, ...g.equations, g.factors[0], g.factors[1], g.factors[2], g.factors[3], ...g.blendColor, 1, 1, 1, 1, on(GL.STENCIL_TEST)], 0);
     let i = 39;
     for (const x of g.stencils) { s.set([x.func, x.ref, x.read & 255, x.write & 255, x.fail, x.zfail, x.zpass], i); i += 7; }
-    s.set([on(GL.POLYGON_OFFSET_FILL), ...g.offset, g.lineWidth, instances], i);
-    host.glDraw(p.handle, s, p.values, buffers, textures, target.color, target.depth, target.stencil, size ? v.elements[glKey].data : null);
-    g.touched();
+    s.set([on(GL.POLYGON_OFFSET_FILL), ...g.offset, g.lineWidth, instances, on(0x8c89), g.two && size ? 1 : 0], i);
+    const result = host.glDraw(p.handle, s, p.values, buffers, textures, targets, target.depth, target.stencil, size ? v.elements[glKey].data : null, blocks);
+    if (result) {
+      if (captures && result[2]) store(g, result[2]);
+      for (const k of [0x8c2f, 0x8d6a]) if (g.queries[k]) g.queries[k][glKey].count += result[0];
+      if (captures && g.queries[0x8c88]) g.queries[0x8c88][glKey].count += result[1];
+    }
+    if (!on(0x8c89)) g.touched();
   };
+  const fillColor = (g, t, c, color, mask) => fillBox(g, t, c.data, [...color, ...[0, 1, 2, 3].map((i) => ((c.mask & mask) >> i) & 1), 0, 0, 0, 0], [0, 5, 3, 4][c.kind]);
+  const fillBox = (g, t, data, values, code) => {
+    let box = [0, 0, t.width, t.height];
+    if (g.enabled[GL.SCISSOR_TEST]) { const [x, y, w, h] = g.scissor; box = [Math.max(0, x), Math.max(0, y), Math.min(t.width, x + w), Math.min(t.height, y + h)]; }
+    if (box[2] > box[0] && box[3] > box[1]) host.glClear(bytesOf(data), Float64Array.of(t.width, t.height, ...box, ...values), code);
+  };
+  const fillDepth = (g, t, v) => { if (t.depth && g.depthMask) fillBox(g, t, t.depth, [0, 0, 0, 0, 0, 0, 0, 0, clamp01(v), 0, 0, 0], 1); };
+  const fillStencil = (g, t, v) => { if (t.stencil) fillBox(g, t, t.stencil, [0, 0, 0, 0, 0, 0, 0, 0, 0, v & 255, g.stencils[0].write & 255, 0], 2); };
+  const allowedMask = (g) => g.colorMask.reduce((m, x, i) => (x ? m | (1 << i) : m), 0);
+
+  const isPicture = (x) => x instanceof ImageData || x instanceof HTMLImageElement || x instanceof HTMLCanvasElement || x instanceof HTMLVideoElement;
+  const oldParameters = { [GL.TEXTURE_MIN_FILTER]: 1, [GL.TEXTURE_MAG_FILTER]: 1, [GL.TEXTURE_WRAP_S]: 1, [GL.TEXTURE_WRAP_T]: 1 };
+  const samplerDefaults = () => ({ [GL.TEXTURE_MIN_FILTER]: GL.NEAREST_MIPMAP_LINEAR, [GL.TEXTURE_MAG_FILTER]: GL.LINEAR, [GL.TEXTURE_WRAP_S]: GL.REPEAT, [GL.TEXTURE_WRAP_T]: GL.REPEAT, 0x8072: GL.REPEAT, 0x813a: -1000, 0x813b: 1000, 0x884c: 0, 0x884d: GL.LEQUAL });
+  const isPoint = (g, p) => isAttachment(p) || (g.two && colorPoints.includes(p));
+  const framebufferAt = (g, target) => (target === GL.FRAMEBUFFER || (g.two && target === 0x8ca9) ? g.framebuffer : g.two && target === 0x8ca8 ? g.reading : undefined);
+  const attach = (g, f, point, a) => {
+    const list = f[glKey].attachments, points = g.two && point === GL.DEPTH_STENCIL_ATTACHMENT ? [GL.DEPTH_ATTACHMENT, GL.STENCIL_ATTACHMENT] : [point];
+    for (const p of points) if (a) list[p] = a; else delete list[p];
+  };
+  const partOf = (g, source, offset, length) => {
+    if (!offset && !length) return bytesOf(source);
+    const from = source instanceof DataView || !ArrayBuffer.isView(source) ? bytesOf(source) : source;
+    if (offset + length > from.length || offset > from.length) return g.fail(GL.INVALID_VALUE);
+    return bytesOf(from.subarray(offset, length ? offset + length : from.length));
+  };
+  const copyInto = (g, target, level, left, bottom, layer, x, y, w, h) => {
+    const at = checkTexture(g, target, level, w, h), to = at?.t.faces[at.face][level];
+    if (!at) return;
+    if (!to) return g.fail(GL.INVALID_OPERATION);
+    if (left < 0 || bottom < 0 || layer < 0 || left + w > to.width || bottom + h > to.height || layer >= to.depth) return g.fail(GL.INVALID_VALUE);
+    const image = copyImage(g, to.format, x, y, w, h);
+    if (image) putImage(g, to, image, left, bottom, layer);
+  };
+  const storeRenderbuffer = (g, target, samples, internal, width, height) => {
+    const format = glFormats.get({ [GL.RGBA4]: 0x8058, [GL.RGB5_A1]: 0x8058, [GL.RGB565]: 0x8051, [GL.DEPTH_STENCIL]: 0x88f0 }[internal] ?? internal);
+    const old = [GL.RGBA4, GL.RGB565, GL.RGB5_A1, GL.DEPTH_COMPONENT16, GL.STENCIL_INDEX8, GL.DEPTH_STENCIL].includes(internal);
+    if (target !== GL.RENDERBUFFER || (!old && (!g.two || !format || (format.kind !== 4 && !isDrawable(g, format)) || (internal === format.base)))) return g.fail(GL.INVALID_ENUM);
+    if (width < 0 || height < 0 || width > maxSize || height > maxSize || samples < 0) return g.fail(GL.INVALID_VALUE);
+    if (!g.renderbuffer || samples > (format?.kind === 3 ? 0 : 4)) return g.fail(GL.INVALID_OPERATION);
+    const image = internal === GL.STENCIL_INDEX8 ? { width, height, depth: 1, format: null, data: null, stencil: new Uint8Array(width * height) } : blankImage(format, width, height);
+    if (image.data && format.kind !== 4) image.data.fill(0);
+    if (image.data && masksOf[format.base] < 15) host.glRestrict(image.data, format.base, format.kind);
+    Object.assign(g.renderbuffer[glKey], { samples: samples ? 4 : 0, named: internal, image });
+  };
+  const kindOf = (t) => (t === GL.INT || (t >= GL.INT_VEC2 && t <= GL.INT_VEC4) ? "i" : t === GL.UNSIGNED_INT || (t >= 0x8dc6 && t <= 0x8dc8) ? "ui" : t >= GL.BOOL && t <= GL.BOOL_VEC4 ? "b" : t in samplerTargets ? "s" : "f");
+  const matrixShapes = { 0x8b5a: "2x2", 0x8b5b: "3x3", 0x8b5c: "4x4", 0x8b65: "2x3", 0x8b66: "2x4", 0x8b67: "3x2", 0x8b68: "3x4", 0x8b69: "4x2", 0x8b6a: "4x3" };
 
   const glMethods = {
     getContextAttributes() { return this.lost ? null : { ...this.attributes }; },
@@ -2496,7 +2670,7 @@
     finish() {}, flush() {},
     getSupportedExtensions() { return ["ANGLE_instanced_arrays", "EXT_shader_texture_lod", "OES_element_index_uint", "OES_standard_derivatives", "OES_vertex_array_object", "WEBGL_lose_context"]; },
     getExtension(name) {
-      const g = this, wanted = glMethods.getSupportedExtensions().find((n) => n.toLowerCase() === String(name).toLowerCase());
+      const g = this, wanted = (g.two ? newMethods : glMethods).getSupportedExtensions().find((n) => n.toLowerCase() === String(name).toLowerCase());
       if (!wanted) return null;
       return (g.extensions[wanted] ??= {
         ANGLE_instanced_arrays: () => ({ VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE: 0x88fe, drawArraysInstancedANGLE: (mode, first, count, n) => drawGl(g, mode, first | 0, count | 0, 0, 0, n | 0), drawElementsInstancedANGLE: (mode, count, type, offset, n) => elements(g, mode, count, type, offset, n | 0), vertexAttribDivisorANGLE: (i, d) => { if ((i >>>= 0) >= 16) g.fail(GL.INVALID_VALUE); else g.vertices().attributes[i].divisor = d >>> 0; } }),
@@ -2510,101 +2684,32 @@
         }),
         WEBGL_lose_context: () => ({
           loseContext: () => { if (g.lost) return g.fail(GL.INVALID_OPERATION); g.lost = true; host.task(() => (g.restorable = !g.canvas.dispatchEvent(new WebGLContextEvent("webglcontextlost", { cancelable: true })))); },
-          restoreContext: () => { if (!g.lost || !g.restorable) return g.fail(GL.INVALID_OPERATION); host.task(() => { const { canvas, attributes, extensions } = g; Object.assign(g, newState(canvas, attributes), { extensions }); g.resize(); g.viewport = [0, 0, g.width, g.height]; g.scissor = [...g.viewport]; g.canvas.dispatchEvent(new WebGLContextEvent("webglcontextrestored")); }); },
+          restoreContext: () => { if (!g.lost || !g.restorable) return g.fail(GL.INVALID_OPERATION); host.task(() => { const { canvas, attributes, extensions, two } = g; Object.assign(g, newState(canvas, attributes, two), { extensions }); g.feedback = g.plainFeedback = newFeedback(g); g.resize(); g.viewport = [0, 0, g.width, g.height]; g.scissor = [...g.viewport]; g.canvas.dispatchEvent(new WebGLContextEvent("webglcontextrestored")); }); },
         }),
       }[wanted]?.() ?? {});
     },
 
     createBuffer() { return makeGl(WebGLBuffer, { context: this, data: new Uint8Array(0), usage: GL.STATIC_DRAW, target: 0, maxima: new Map() }); },
-    bindBuffer(target, o) {
-      if (target !== GL.ARRAY_BUFFER && target !== GL.ELEMENT_ARRAY_BUFFER) return this.fail(GL.INVALID_ENUM);
-      if (o && !own(this, o, WebGLBuffer)) return;
-      const b = o?.[glKey];
-      if (b && (b.deleted || (b.target && b.target !== target))) return this.fail(GL.INVALID_OPERATION);
-      if (b) b.target = target;
-      if (target === GL.ARRAY_BUFFER) this.buffer = o ?? null; else this.vertices().elements = o ?? null;
-    },
-    bufferData(target, source, usage) {
-      const b = boundBuffer(this, target);
-      if (!b) return;
-      if (!isUsage(usage)) return this.fail(GL.INVALID_ENUM);
-      if (source === null || source === undefined) return this.fail(GL.INVALID_VALUE);
-      if (typeof source === "number") { if (source < 0) return this.fail(GL.INVALID_VALUE); b.data = new Uint8Array(source); } else b.data = bytesOf(source).slice();
-      b.usage = usage; b.maxima.clear();
-    },
-    bufferSubData(target, offset, source) {
-      const b = boundBuffer(this, target);
-      if (!b) return;
-      const from = bytesOf(source);
-      if (offset < 0 || offset + from.length > b.data.length) return this.fail(GL.INVALID_VALUE);
-      b.data.set(from, offset); b.maxima.clear();
-    },
     getBufferParameter(target, name) { const b = boundBuffer(this, target); return !b ? null : name === GL.BUFFER_SIZE ? b.data.length : name === GL.BUFFER_USAGE ? b.usage : this.fail(GL.INVALID_ENUM); },
-    deleteBuffer(o) {
-      if (!own(this, o, WebGLBuffer)) return;
-      o[glKey].deleted = true;
-      if (this.buffer === o) this.buffer = null;
-      const v = this.vertices();
-      if (v.elements === o) v.elements = null;
-      for (const a of v.attributes) if (a.buffer === o) a.buffer = null;
-    },
-    isBuffer(o) { return o instanceof WebGLBuffer && o[glKey].context === this && !!o[glKey].target && !o[glKey].deleted; },
 
     createShader(type) { return type === GL.VERTEX_SHADER || type === GL.FRAGMENT_SHADER ? makeGl(WebGLShader, { context: this, type, source: "", compiled: null, log: "", users: 0 }) : this.fail(GL.INVALID_ENUM); },
     shaderSource(o, text) { if (own(this, o, WebGLShader)) o[glKey].source = String(text); },
     getShaderSource(o) { return own(this, o, WebGLShader) && o[glKey].source; },
-    compileShader(o) { if (!own(this, o, WebGLShader)) return; const s = o[glKey], log = host.glCheck(s.type === GL.FRAGMENT_SHADER, s.source); s.log = log ?? ""; s.compiled = log === null ? s.source : null; },
     getShaderParameter(o, name) { if (!own(this, o, WebGLShader)) return null; const s = o[glKey]; return name === GL.SHADER_TYPE ? s.type : name === GL.DELETE_STATUS ? !!s.deleted : name === GL.COMPILE_STATUS ? s.compiled !== null : this.fail(GL.INVALID_ENUM); },
     getShaderInfoLog(o) { return own(this, o, WebGLShader) && o[glKey].log; },
     deleteShader(o) { if (own(this, o, WebGLShader)) o[glKey].deleted = true; },
     isShader(o) { return o instanceof WebGLShader && o[glKey].context === this && !(o[glKey].deleted && !o[glKey].users); },
     getShaderPrecisionFormat(shader, kind) { return (shader !== GL.VERTEX_SHADER && shader !== GL.FRAGMENT_SHADER) || !(kind >= GL.LOW_FLOAT && kind <= GL.HIGH_INT) ? this.fail(GL.INVALID_ENUM) : kind <= GL.HIGH_FLOAT ? makeInfo(window.WebGLShaderPrecisionFormat, 127, 127, 23) : makeInfo(window.WebGLShaderPrecisionFormat, 24, 24, 0); },
 
-    createProgram() { return makeGl(WebGLProgram, { context: this, shaders: [], bindings: {}, linked: false, log: "", uniforms: [], actives: [], slots: [], values: null, handle: null, version: 0 }); },
     attachShader(p, o) { if (!own(this, p, WebGLProgram) || !own(this, o, WebGLShader)) return; const list = p[glKey].shaders; if (list.some((x) => x[glKey].type === o[glKey].type)) return this.fail(GL.INVALID_OPERATION); list.push(o); o[glKey].users++; },
     detachShader(p, o) { if (!own(this, p, WebGLProgram) || !own(this, o, WebGLShader)) return; const i = p[glKey].shaders.indexOf(o); if (i < 0) return this.fail(GL.INVALID_OPERATION); p[glKey].shaders.splice(i, 1); o[glKey].users--; },
     getAttachedShaders(p) { return own(this, p, WebGLProgram) && [...p[glKey].shaders]; },
     bindAttribLocation(p, i, name) { if (!own(this, p, WebGLProgram)) return; if ((i >>>= 0) >= 16) return this.fail(GL.INVALID_VALUE); if (String(name).startsWith("gl_")) return this.fail(GL.INVALID_OPERATION); p[glKey].bindings[name] = i; },
-    linkProgram(o) {
-      if (!own(this, o, WebGLProgram)) return;
-      const p = o[glKey], source = (type) => p.shaders.find((s) => s[glKey].type === type)?.[glKey].compiled ?? null;
-      p.linked = false; p.version++;
-      const vertex = source(GL.VERTEX_SHADER), fragment = source(GL.FRAGMENT_SHADER);
-      if (vertex === null || fragment === null) { p.log = "Attached shaders are missing or not compiled.\n"; return; }
-      const result = host.glLink(vertex, fragment);
-      if (typeof result === "string") { p.log = result; return; }
-      const list = result[1].map(([name, type]) => ({ name, type: glTypes[type], columns: { mat2: 2, mat3: 3, mat4: 4 }[type] ?? 1, at: p.bindings[name] ?? -1 }));
-      const taken = new Set();
-      for (const a of list) if (a.at >= 0) for (let i = 0; i < a.columns; i++) { if (taken.has(a.at + i) || a.at + i >= 16) { p.log = `Attribute '${a.name}' aliases attribute at location ${a.at + i}\n`; return; } taken.add(a.at + i); }
-      for (const a of list) if (a.at < 0) {
-        let at = 0;
-        while (at + a.columns <= 16 && Array.from({ length: a.columns }, (_, i) => at + i).some((i) => taken.has(i))) at++;
-        if (at + a.columns > 16) { p.log = "Too many attributes.\n"; return; }
-        a.at = at;
-        for (let i = 0; i < a.columns; i++) taken.add(at + i);
-      }
-      Object.assign(p, { log: "", linked: true, handle: result[0], actives: list, slots: list.flatMap((a) => Array.from({ length: a.columns }, (_, i) => a.at + i)), uniforms: result[2].map(([name, type, len, at, size]) => ({ name, type: glTypes[type], len, at, size })), values: new Float32Array(result[3]) });
-    },
-    getProgramParameter(o, name) {
-      if (!own(this, o, WebGLProgram)) return null;
-      const p = o[glKey];
-      switch (name) {
-        case GL.DELETE_STATUS: return !!p.deleted;
-        case GL.LINK_STATUS: return p.linked;
-        case GL.VALIDATE_STATUS: return !!p.valid;
-        case GL.ATTACHED_SHADERS: return p.shaders.length;
-        case GL.ACTIVE_ATTRIBUTES: return p.actives.length;
-        case GL.ACTIVE_UNIFORMS: return p.uniforms.length;
-      }
-      return this.fail(GL.INVALID_ENUM);
-    },
     getProgramInfoLog(o) { return own(this, o, WebGLProgram) && o[glKey].log; },
     validateProgram(o) { if (own(this, o, WebGLProgram)) o[glKey].valid = o[glKey].linked; },
-    useProgram(o) { if (o && !own(this, o, WebGLProgram)) return; if (o && !o[glKey].linked) return this.fail(GL.INVALID_OPERATION); this.program = o ?? null; },
     deleteProgram(o) { if (own(this, o, WebGLProgram)) o[glKey].deleted = true; },
     isProgram(o) { return o instanceof WebGLProgram && o[glKey].context === this && (!o[glKey].deleted || this.program === o); },
     getActiveAttrib(o, i) { if (!own(this, o, WebGLProgram)) return null; const a = o[glKey].actives[i]; return a ? makeInfo(window.WebGLActiveInfo, a.name, 1, a.type) : this.fail(GL.INVALID_VALUE); },
-    getActiveUniform(o, i) { if (!own(this, o, WebGLProgram)) return null; const u = o[glKey].uniforms[i]; return u ? makeInfo(window.WebGLActiveInfo, u.len ? u.name + "[0]" : u.name, Math.max(1, u.len), u.type) : this.fail(GL.INVALID_VALUE); },
     getAttribLocation(o, name) { if (!own(this, o, WebGLProgram)) return -1; if (!o[glKey].linked) { this.fail(GL.INVALID_OPERATION); return -1; } return o[glKey].actives.find((a) => a.name === String(name))?.at ?? -1; },
     getUniformLocation(o, name) {
       if (!own(this, o, WebGLProgram)) return null;
@@ -2616,164 +2721,23 @@
       if (!u && m) { u = p.uniforms.find((x) => x.name === m[1] && x.len > 0); index = Number(m[2]); if (u && index >= u.len) return null; }
       return u ? makeGl(WebGLUniformLocation, { program: o, version: p.version, u, index }) : null;
     },
-    getUniform(o, l) { if (!own(this, o, WebGLProgram)) return null; const s = l[glKey], p = o[glKey]; if (s.program !== o || s.version !== p.version) return this.fail(GL.INVALID_OPERATION); const v = p.values.slice(s.u.at + s.index * s.u.size, s.u.at + (s.index + 1) * s.u.size), t = s.u.type; if (t >= GL.BOOL && t <= GL.BOOL_VEC4) return s.u.size === 1 ? !!v[0] : [...v].map(Boolean); return s.u.size === 1 ? v[0] : t >= GL.INT_VEC2 && t <= GL.INT_VEC4 ? new Int32Array(v) : v; },
 
     enableVertexAttribArray(i) { if ((i >>>= 0) >= 16) return this.fail(GL.INVALID_VALUE); this.vertices().attributes[i].on = true; },
     disableVertexAttribArray(i) { if ((i >>>= 0) >= 16) return this.fail(GL.INVALID_VALUE); this.vertices().attributes[i].on = false; },
-    vertexAttribPointer(i, size, type, normalized, stride, offset) {
-      offset = Math.trunc(offset) || 0; stride |= 0;
-      if (!isAttributeType(type)) return this.fail(GL.INVALID_ENUM);
-      const unit = type === GL.FLOAT ? 4 : type >= GL.SHORT ? 2 : 1;
-      if ((i >>>= 0) >= 16 || size < 1 || size > 4 || stride < 0 || stride > 255 || offset < 0) return this.fail(GL.INVALID_VALUE);
-      if (stride % unit || offset % unit || (!this.buffer && offset)) return this.fail(GL.INVALID_OPERATION);
-      Object.assign(this.vertices().attributes[i], { size, type, normalized: !!normalized, stride, offset, buffer: this.buffer });
-    },
-    getVertexAttrib(i, name) {
-      if ((i >>>= 0) >= 16) return this.fail(GL.INVALID_VALUE);
-      const a = this.vertices().attributes[i];
-      switch (name) {
-        case GL.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: return a.buffer;
-        case GL.VERTEX_ATTRIB_ARRAY_ENABLED: return a.on;
-        case GL.VERTEX_ATTRIB_ARRAY_SIZE: return a.size;
-        case GL.VERTEX_ATTRIB_ARRAY_STRIDE: return a.stride;
-        case GL.VERTEX_ATTRIB_ARRAY_TYPE: return a.type;
-        case GL.VERTEX_ATTRIB_ARRAY_NORMALIZED: return a.normalized;
-        case GL.CURRENT_VERTEX_ATTRIB: return new Float32Array(this.values[i]);
-        case 0x88fe: return a.divisor;
-      }
-      return this.fail(GL.INVALID_ENUM);
-    },
     getVertexAttribOffset(i, name) { return (i >>>= 0) >= 16 ? this.fail(GL.INVALID_VALUE) ?? 0 : name === GL.VERTEX_ATTRIB_ARRAY_POINTER ? this.vertices().attributes[i].offset : this.fail(GL.INVALID_ENUM) ?? 0; },
 
-    createTexture() { return makeGl(WebGLTexture, { context: this, target: 0, cube: false, faces: [[], [], [], [], [], []], native: undefined, parameters: { [GL.TEXTURE_MIN_FILTER]: GL.NEAREST_MIPMAP_LINEAR, [GL.TEXTURE_MAG_FILTER]: GL.LINEAR, [GL.TEXTURE_WRAP_S]: GL.REPEAT, [GL.TEXTURE_WRAP_T]: GL.REPEAT } }); },
     activeTexture(unit) { if (!(unit >= GL.TEXTURE0 && unit < GL.TEXTURE0 + 32)) return this.fail(GL.INVALID_ENUM); this.unit = unit - GL.TEXTURE0; },
-    bindTexture(target, o) {
-      if (target !== GL.TEXTURE_2D && target !== GL.TEXTURE_CUBE_MAP) return this.fail(GL.INVALID_ENUM);
-      if (o && !own(this, o, WebGLTexture)) return;
-      const t = o?.[glKey];
-      if (t && (t.deleted || (t.target && t.target !== target))) return this.fail(GL.INVALID_OPERATION);
-      if (t) { t.target = target; t.cube = target === GL.TEXTURE_CUBE_MAP; }
-      this.units[this.unit][target] = o ?? null;
-    },
     texParameteri(target, name, value) { setTexture(this, target, name, value); },
     texParameterf(target, name, value) { setTexture(this, target, name, value); },
-    getTexParameter(target, name) { const t = this.texture(target); return t && (t.parameters[name] ?? this.fail(GL.INVALID_ENUM)); },
-    texImage2D(target, level, internal, ...rest) {
-      const direct = rest.length >= 5, [w, h, border, format, type, source] = direct ? rest : [0, 0, 0, ...rest];
-      const at = checkTexture(this, target, level, format, type, w, h);
-      if (!at) return;
-      if (border) return this.fail(GL.INVALID_VALUE);
-      if (internal !== format) return this.fail(GL.INVALID_OPERATION);
-      const image = direct ? { width: w, height: h, data: unpackPixels(this, w, h, format, type, source ?? null) } : unpackImage(this, source, format);
-      if (!image.data) return;
-      if (image.width > maxSize >> level || image.height > maxSize >> level) return this.fail(GL.INVALID_VALUE);
-      if (source === null) host.glRestrict(image.data, format);
-      at.t.faces[at.face][level] = { ...image, format, type };
-      at.t.native = undefined;
-    },
-    texSubImage2D(target, level, x, y, ...rest) {
-      const direct = rest.length >= 5, [w, h, format, type, source] = direct ? rest : [0, 0, ...rest];
-      const at = checkTexture(this, target, level, format, type, w, h);
-      if (!at) return;
-      const to = at.t.faces[at.face][level];
-      if (!to || to.format !== format || to.type !== type) return this.fail(GL.INVALID_OPERATION);
-      if (direct && (source === null || source === undefined)) return this.fail(GL.INVALID_VALUE);
-      const image = direct ? { width: w, height: h, data: unpackPixels(this, w, h, format, type, source) } : unpackImage(this, source, format);
-      if (!image.data) return;
-      if (x < 0 || y < 0 || x + image.width > to.width || y + image.height > to.height) return this.fail(GL.INVALID_VALUE);
-      copyRows(image.data, image.width, image.height, 0, 0, to.data, to.width, x, y, image.width, image.height);
-    },
-    copyTexImage2D(target, level, format, x, y, w, h, border) {
-      const at = checkTexture(this, target, level, format, GL.UNSIGNED_BYTE, w, h), from = at && this.target();
-      if (!from) return;
-      if (border) return this.fail(GL.INVALID_VALUE);
-      const data = new Uint8Array(w * h * 4);
-      copyRows(from.color, from.width, from.height, x, y, data, w, 0, 0, w, h);
-      host.glRestrict(data, format);
-      at.t.faces[at.face][level] = { width: w, height: h, data, format, type: GL.UNSIGNED_BYTE };
-      at.t.native = undefined;
-    },
-    copyTexSubImage2D(target, level, left, bottom, x, y, w, h) {
-      const t = this.texture(target), to = t?.faces[t.cube ? target - GL.TEXTURE_CUBE_MAP_POSITIVE_X : 0][level];
-      if (!t) return;
-      if (!to) return this.fail(GL.INVALID_OPERATION);
-      if (left < 0 || bottom < 0 || w < 0 || h < 0 || left + w > to.width || bottom + h > to.height) return this.fail(GL.INVALID_VALUE);
-      const from = this.target();
-      if (!from) return;
-      const data = new Uint8Array(w * h * 4);
-      copyRows(from.color, from.width, from.height, x, y, data, w, 0, 0, w, h);
-      host.glRestrict(data, to.format);
-      copyRows(data, w, h, 0, 0, to.data, to.width, left, bottom, w, h);
-    },
     compressedTexImage2D() { this.fail(GL.INVALID_ENUM); }, compressedTexSubImage2D() { this.fail(GL.INVALID_ENUM); },
-    generateMipmap(target) {
-      if (target !== GL.TEXTURE_2D && target !== GL.TEXTURE_CUBE_MAP) return this.fail(GL.INVALID_ENUM);
-      const t = this.texture(target);
-      if (!t) return;
-      const faces = t.faces.slice(0, t.cube ? 6 : 1);
-      if (faces.some((f) => !f[0] || !isPowerOfTwo(f[0].width) || !isPowerOfTwo(f[0].height))) return this.fail(GL.INVALID_OPERATION);
-      for (const f of faces) for (let l = 0; f[l].width > 1 || f[l].height > 1; l++) f[l + 1] = { ...f[l], width: Math.max(1, f[l].width >> 1), height: Math.max(1, f[l].height >> 1), data: host.glShrink(f[l].data, f[l].width, f[l].height) };
-      t.native = undefined;
-    },
     deleteTexture(o) { if (!own(this, o, WebGLTexture)) return; o[glKey].deleted = true; for (const u of this.units) for (const k in u) if (u[k] === o) u[k] = null; dropAttachment(this, "texture", o); },
     isTexture(o) { return o instanceof WebGLTexture && o[glKey].context === this && !!o[glKey].target && !o[glKey].deleted; },
-    pixelStorei(name, value) {
-      if (!(name in this.unpack)) return this.fail(GL.INVALID_ENUM);
-      if ((name === GL.UNPACK_ALIGNMENT || name === GL.PACK_ALIGNMENT) && ![1, 2, 4, 8].includes(value)) return this.fail(GL.INVALID_VALUE);
-      this.unpack[name] = typeof this.unpack[name] === "boolean" ? !!value : value;
-    },
 
-    createFramebuffer() { return makeGl(WebGLFramebuffer, { context: this, attachments: {} }); },
-    bindFramebuffer(target, o) { if (target !== GL.FRAMEBUFFER) return this.fail(GL.INVALID_ENUM); if (o && !own(this, o, WebGLFramebuffer)) return; if (o?.[glKey].deleted) return this.fail(GL.INVALID_OPERATION); this.framebuffer = o ?? null; if (o) o[glKey].bound = true; },
-    framebufferTexture2D(target, point, kind, o, level) {
-      if (target !== GL.FRAMEBUFFER || !isAttachment(point) || (o && kind !== GL.TEXTURE_2D && !(kind >= GL.TEXTURE_CUBE_MAP_POSITIVE_X && kind <= GL.TEXTURE_CUBE_MAP_NEGATIVE_Z))) return this.fail(GL.INVALID_ENUM);
-      if (level) return this.fail(GL.INVALID_VALUE);
-      if (!this.framebuffer || (o && (!own(this, o, WebGLTexture) || o[glKey].cube !== (kind !== GL.TEXTURE_2D)))) return this.fail(GL.INVALID_OPERATION);
-      const list = this.framebuffer[glKey].attachments;
-      if (o) list[point] = { texture: o, face: kind === GL.TEXTURE_2D ? 0 : kind - GL.TEXTURE_CUBE_MAP_POSITIVE_X, level: 0 }; else delete list[point];
-    },
-    framebufferRenderbuffer(target, point, kind, o) {
-      if (target !== GL.FRAMEBUFFER || !isAttachment(point) || kind !== GL.RENDERBUFFER) return this.fail(GL.INVALID_ENUM);
-      if (!this.framebuffer || (o && !own(this, o, WebGLRenderbuffer))) return this.fail(GL.INVALID_OPERATION);
-      if (o) this.framebuffer[glKey].attachments[point] = { renderbuffer: o }; else delete this.framebuffer[glKey].attachments[point];
-    },
-    checkFramebufferStatus(target) { return target !== GL.FRAMEBUFFER ? this.fail(GL.INVALID_ENUM) ?? 0 : this.framebuffer ? statusOf(this.framebuffer[glKey]) : GL.FRAMEBUFFER_COMPLETE; },
-    getFramebufferAttachmentParameter(target, point, name) {
-      if (target !== GL.FRAMEBUFFER || !isAttachment(point)) return this.fail(GL.INVALID_ENUM);
-      if (!this.framebuffer) return this.fail(GL.INVALID_OPERATION);
-      const a = this.framebuffer[glKey].attachments[point];
-      if (name === GL.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) return a ? (a.texture ? GL.TEXTURE : GL.RENDERBUFFER) : GL.NONE;
-      if (!a) return this.fail(GL.INVALID_ENUM);
-      if (name === GL.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) return a.texture ?? a.renderbuffer;
-      if (a.texture && name === GL.FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL) return 0;
-      if (a.texture && name === GL.FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE) return a.texture[glKey].cube ? GL.TEXTURE_CUBE_MAP_POSITIVE_X + a.face : 0;
-      return this.fail(GL.INVALID_ENUM);
-    },
-    deleteFramebuffer(o) { if (!own(this, o, WebGLFramebuffer)) return; o[glKey].deleted = true; if (this.framebuffer === o) this.framebuffer = null; },
     isFramebuffer(o) { return o instanceof WebGLFramebuffer && o[glKey].context === this && !!o[glKey].bound && !o[glKey].deleted; },
-    createRenderbuffer() { return makeGl(WebGLRenderbuffer, { context: this, width: 0, height: 0, format: GL.RGBA4, data: null, depth: null, stencil: null }); },
     bindRenderbuffer(target, o) { if (target !== GL.RENDERBUFFER) return this.fail(GL.INVALID_ENUM); if (o && !own(this, o, WebGLRenderbuffer)) return; if (o?.[glKey].deleted) return this.fail(GL.INVALID_OPERATION); this.renderbuffer = o ?? null; if (o) o[glKey].bound = true; },
-    renderbufferStorage(target, format, width, height) {
-      if (target !== GL.RENDERBUFFER || ![GL.RGBA4, GL.RGB565, GL.RGB5_A1, GL.DEPTH_COMPONENT16, GL.STENCIL_INDEX8, GL.DEPTH_STENCIL].includes(format)) return this.fail(GL.INVALID_ENUM);
-      if (width < 0 || height < 0 || width > maxSize || height > maxSize) return this.fail(GL.INVALID_VALUE);
-      if (!this.renderbuffer) return this.fail(GL.INVALID_OPERATION);
-      const n = width * height, isDepth = format === GL.DEPTH_COMPONENT16 || format === GL.DEPTH_STENCIL, isStencil = format === GL.STENCIL_INDEX8 || format === GL.DEPTH_STENCIL;
-      Object.assign(this.renderbuffer[glKey], { width, height, format, depth: isDepth ? new Float32Array(n).fill(1) : null, stencil: isStencil ? new Uint8Array(n) : null, data: isDepth || isStencil ? null : new Uint8Array(n * 4) });
-    },
-    getRenderbufferParameter(target, name) {
-      if (target !== GL.RENDERBUFFER) return this.fail(GL.INVALID_ENUM);
-      const r = this.renderbuffer?.[glKey];
-      if (!r) return this.fail(GL.INVALID_OPERATION);
-      const map = { [GL.RENDERBUFFER_WIDTH]: r.width, [GL.RENDERBUFFER_HEIGHT]: r.height, [GL.RENDERBUFFER_INTERNAL_FORMAT]: r.format, [GL.RENDERBUFFER_DEPTH_SIZE]: r.depth ? 24 : 0, [GL.RENDERBUFFER_STENCIL_SIZE]: r.stencil ? 8 : 0 };
-      for (const n of ["RED", "GREEN", "BLUE", "ALPHA"]) map[GL[`RENDERBUFFER_${n}_SIZE`]] = r.data ? 8 : 0;
-      return map[name] ?? this.fail(GL.INVALID_ENUM);
-    },
     deleteRenderbuffer(o) { if (!own(this, o, WebGLRenderbuffer)) return; o[glKey].deleted = true; if (this.renderbuffer === o) this.renderbuffer = null; dropAttachment(this, "renderbuffer", o); },
     isRenderbuffer(o) { return o instanceof WebGLRenderbuffer && o[glKey].context === this && !!o[glKey].bound && !o[glKey].deleted; },
 
-    enable(n) { if (isCapability(n)) this.enabled[n] = true; else this.fail(GL.INVALID_ENUM); },
-    disable(n) { if (isCapability(n)) this.enabled[n] = false; else this.fail(GL.INVALID_ENUM); },
-    isEnabled(n) { return isCapability(n) ? !!this.enabled[n] : (this.fail(GL.INVALID_ENUM), false); },
     viewport(x, y, w, h) { if (w < 0 || h < 0) return this.fail(GL.INVALID_VALUE); this.viewport = [x | 0, y | 0, Math.min(16384, w | 0), Math.min(16384, h | 0)]; },
     scissor(x, y, w, h) { if (w < 0 || h < 0) return this.fail(GL.INVALID_VALUE); this.scissor = [x | 0, y | 0, w | 0, h | 0]; },
     depthRange(n, f) { if (n > f) return this.fail(GL.INVALID_OPERATION); this.range = [clamp01(n), clamp01(f)]; },
@@ -2786,7 +2750,6 @@
     hint(target, mode) { if ((target !== GL.GENERATE_MIPMAP_HINT && target !== 0x8b8b) || ![GL.FASTEST, GL.NICEST, GL.DONT_CARE].includes(mode)) return this.fail(GL.INVALID_ENUM); this.hint = mode; },
     blendColor(...v) { this.blendColor = v.map(clamp01); },
     blendEquation(e) { glMethods.blendEquationSeparate.call(this, e, e); },
-    blendEquationSeparate(a, b) { if (!isEquation(a) || !isEquation(b)) return this.fail(GL.INVALID_ENUM); this.equations = [a, b]; },
     blendFunc(s, d) { glMethods.blendFuncSeparate.call(this, s, d, s, d); },
     blendFuncSeparate(a, b, c, d) {
       if (![a, b, c, d].every(isFactor) || b === GL.SRC_ALPHA_SATURATE || d === GL.SRC_ALPHA_SATURATE) return this.fail(GL.INVALID_ENUM);
@@ -2801,33 +2764,10 @@
     stencilMask(m) { glMethods.stencilMaskSeparate.call(this, GL.FRONT_AND_BACK, m); },
     stencilMaskSeparate(face, m) { if (!isFace(face)) return this.fail(GL.INVALID_ENUM); for (const i of sidesOf(face)) this.stencils[i].write = m >>> 0; },
 
-    clear(mask) {
-      if (mask & ~0x4500) return this.fail(GL.INVALID_VALUE);
-      const t = this.target();
-      if (!t) return;
-      let box = [0, 0, t.width, t.height];
-      if (this.enabled[GL.SCISSOR_TEST]) { const [x, y, w, h] = this.scissor; box = [Math.max(0, x), Math.max(0, y), Math.min(t.width, x + w), Math.min(t.height, y + h)]; }
-      if (box[2] <= box[0] || box[3] <= box[1]) return;
-      const opaque = this.framebuffer ? t.format === GL.RGB : !this.attributes.alpha;
-      const v = Float64Array.of(t.width, t.height, ...box, ...this.clearColor, ...this.colorMask.map((m, i) => (m && !(opaque && i === 3) ? 1 : 0)), this.clearDepth, this.clearStencil & 255, this.stencils[0].write & 255, 0);
-      if (mask & GL.COLOR_BUFFER_BIT && t.color) host.glClear(t.color, v, 0);
-      if (mask & GL.DEPTH_BUFFER_BIT && t.depth && this.depthMask) host.glClear(bytesOf(t.depth), v, 1);
-      if (mask & GL.STENCIL_BUFFER_BIT && t.stencil) host.glClear(t.stencil, v, 2);
-      this.touched();
-    },
     drawArrays(mode, first, count) { drawGl(this, mode, first | 0, count | 0, 0, 0, 1); },
     drawElements(mode, count, type, offset) { elements(this, mode, count, type, offset, 1); },
-    readPixels(x, y, w, h, format, type, out) {
-      if (out === null || out === undefined || w < 0 || h < 0) return this.fail(GL.INVALID_VALUE);
-      if (format !== GL.RGBA || type !== GL.UNSIGNED_BYTE) return this.fail(isFormat(format) && isTexelType(type) ? GL.INVALID_OPERATION : GL.INVALID_ENUM);
-      if (!(out instanceof Uint8Array || out instanceof Uint8ClampedArray) || out.length < w * h * 4) return this.fail(GL.INVALID_OPERATION);
-      const from = this.target();
-      if (!from) return;
-      if (!from.color) return this.fail(GL.INVALID_FRAMEBUFFER_OPERATION);
-      copyRows(from.color, from.width, from.height, x, y, out, w, 0, 0, w, h);
-    },
     getParameter(name) {
-      const [a, b] = this.stencils, v = this.vertices(), f = this.framebuffer && statusOf(this.framebuffer[glKey]) === GL.FRAMEBUFFER_COMPLETE ? targetOf(this.framebuffer[glKey]) : this.framebuffer ? {} : this;
+      const [a, b] = this.stencils, v = this.vertices(), f = this.framebuffer && statusOf(this.framebuffer[glKey]) === GL.FRAMEBUFFER_COMPLETE ? targetOf(this.framebuffer[glKey]) : this.framebuffer ? {} : this, shown = f.colors ? f.colors.find(Boolean) : f.color && this.own();
       if (name in this.unpack) return this.unpack[name];
       if (isCapability(name)) return !!this.enabled[name];
       switch (name) {
@@ -2840,7 +2780,7 @@
         case GL.ALIASED_POINT_SIZE_RANGE: return new Float32Array([1, 1024]); case GL.ALIASED_LINE_WIDTH_RANGE: return new Float32Array([1, 1]);
         case GL.COMPRESSED_TEXTURE_FORMATS: return new Uint32Array(0);
         case GL.SUBPIXEL_BITS: return 8; case GL.SAMPLES: case GL.SAMPLE_BUFFERS: return 0;
-        case GL.RED_BITS: case GL.GREEN_BITS: case GL.BLUE_BITS: return f.color ? 8 : 0; case GL.ALPHA_BITS: return f.color && (this.framebuffer ? f.format !== GL.RGB : this.attributes.alpha) ? 8 : 0; case GL.DEPTH_BITS: return f.depth ? 24 : 0; case GL.STENCIL_BITS: return f.stencil ? 8 : 0;
+        case GL.RED_BITS: case GL.GREEN_BITS: case GL.BLUE_BITS: return shown ? 8 : 0; case GL.ALPHA_BITS: return shown && shown.mask & 8 ? 8 : 0; case GL.DEPTH_BITS: return f.depth ? 24 : 0; case GL.STENCIL_BITS: return f.stencil ? 8 : 0;
         case GL.IMPLEMENTATION_COLOR_READ_FORMAT: return GL.RGBA; case GL.IMPLEMENTATION_COLOR_READ_TYPE: return GL.UNSIGNED_BYTE;
         case GL.ACTIVE_TEXTURE: return GL.TEXTURE0 + this.unit; case GL.TEXTURE_BINDING_2D: return this.units[this.unit][GL.TEXTURE_2D]; case GL.TEXTURE_BINDING_CUBE_MAP: return this.units[this.unit][GL.TEXTURE_CUBE_MAP];
         case GL.ARRAY_BUFFER_BINDING: return this.buffer; case GL.ELEMENT_ARRAY_BUFFER_BINDING: return v.elements; case GL.CURRENT_PROGRAM: return this.program; case GL.FRAMEBUFFER_BINDING: return this.framebuffer; case GL.RENDERBUFFER_BINDING: return this.renderbuffer; case 0x85b5: return this.vao;
@@ -2853,62 +2793,632 @@
       }
       return this.fail(GL.INVALID_ENUM);
     },
+    bindBuffer(target, o) {
+      const known = target === GL.ARRAY_BUFFER || target === GL.ELEMENT_ARRAY_BUFFER || (this.two && target in this.bound);
+      if (!known) return this.fail(GL.INVALID_ENUM);
+      if (o && !own(this, o, WebGLBuffer)) return;
+      const b = o?.[glKey], copies = target === 0x8f36 || target === 0x8f37, kind = target === GL.ELEMENT_ARRAY_BUFFER ? target : GL.ARRAY_BUFFER;
+      if (b && (b.deleted || (b.target && !copies && b.target !== kind))) return this.fail(GL.INVALID_OPERATION);
+      if (b && !copies) b.target = kind;
+      if (b) b.bound = true;
+      if (target === GL.ARRAY_BUFFER) this.buffer = o ?? null; else if (target === GL.ELEMENT_ARRAY_BUFFER) this.vertices().elements = o ?? null; else this.bound[target] = o ?? null;
+    },
+    bufferData(target, source, usage, offset = 0, length = 0) {
+      const b = boundBuffer(this, target);
+      if (!b) return;
+      if (!isUsage(usage) && !(this.two && usage >= 0x88e1 && usage <= 0x88ea && usage % 4 !== 3)) return this.fail(GL.INVALID_ENUM);
+      if (source === null || source === undefined) return this.fail(GL.INVALID_VALUE);
+      if (typeof source === "number") { if (source < 0) return this.fail(GL.INVALID_VALUE); b.data = new Uint8Array(source); } else { const from = partOf(this, source, offset, length); if (!from) return; b.data = from.slice(); }
+      b.usage = usage; b.maxima.clear();
+    },
+    bufferSubData(target, at, source, offset = 0, length = 0) {
+      const b = boundBuffer(this, target);
+      if (!b) return;
+      const from = partOf(this, source, offset, length);
+      if (!from) return;
+      if (at < 0 || at + from.length > b.data.length) return this.fail(GL.INVALID_VALUE);
+      b.data.set(from, at); b.maxima.clear();
+    },
+    deleteBuffer(o) {
+      if (!own(this, o, WebGLBuffer)) return;
+      o[glKey].deleted = true;
+      if (this.buffer === o) this.buffer = null;
+      for (const k in this.bound) if (this.bound[k] === o) this.bound[k] = null;
+      for (const list of [this.uniformBuffers, this.feedback[glKey].buffers]) list.forEach((x, i) => { if (x?.buffer === o) list[i] = null; });
+      const v = this.vertices();
+      if (v.elements === o) v.elements = null;
+      for (const a of v.attributes) if (a.buffer === o) a.buffer = null;
+    },
+    isBuffer(o) { return o instanceof WebGLBuffer && o[glKey].context === this && !!o[glKey].bound && !o[glKey].deleted; },
+    compileShader(o) { if (!own(this, o, WebGLShader)) return; const s = o[glKey], log = host.glCheck(s.type === GL.FRAGMENT_SHADER, s.source, this.two); s.log = log ?? ""; s.compiled = log === null ? s.source : null; },
+    createProgram() { return makeGl(WebGLProgram, { context: this, shaders: [], bindings: {}, linked: false, log: "", uniforms: [], members: [], blocks: [], outputs: [], captured: [], captures: [], captureNext: [[], 0x8c8c], captureMode: 0x8c8c, actives: [], slots: [], wholes: [], values: null, handle: null, version: 0 }); },
+    linkProgram(o) {
+      if (!own(this, o, WebGLProgram)) return;
+      const p = o[glKey], source = (type) => p.shaders.find((s) => s[glKey].type === type)?.[glKey].compiled ?? null;
+      const f = this.feedback[glKey];
+      if (f.active && f.program === o) return this.fail(GL.INVALID_OPERATION);
+      p.linked = false; p.version++;
+      const vertex = source(GL.VERTEX_SHADER), fragment = source(GL.FRAGMENT_SHADER);
+      if (vertex === null || fragment === null) { p.log = "Attached shaders are missing or not compiled.\n"; return; }
+      const [captures, mode] = p.captureNext, result = host.glLink(vertex, fragment, this.two, captures);
+      if (typeof result === "string") { p.log = result; return; }
+      const [handle, total, modern, attributes, uniforms, members, blocks, outputs, captured] = result;
+      const plain = ([name, type, len, size]) => ({ name, type: glTypes[type], len, size });
+      const list = attributes.map((a) => ({ ...plain(a), at: a[4] >= 0 ? a[4] : p.bindings[a[0]] ?? -1, columns: a[5], whole: a[6] }));
+      const taken = new Set();
+      for (const a of list) if (a.at >= 0) for (let i = 0; i < a.columns; i++) { if (taken.has(a.at + i) || a.at + i >= 16) { p.log = `Attribute '${a.name}' aliases attribute at location ${a.at + i}\n`; return; } taken.add(a.at + i); }
+      for (const a of list) if (a.at < 0) {
+        let at = 0;
+        while (at + a.columns <= 16 && Array.from({ length: a.columns }, (_, i) => at + i).some((i) => taken.has(i))) at++;
+        if (at + a.columns > 16) { p.log = "Too many attributes.\n"; return; }
+        a.at = at;
+        for (let i = 0; i < a.columns; i++) taken.add(at + i);
+      }
+      const values = new Float32Array(total);
+      Object.assign(p, {
+        log: "", linked: true, handle, modern, actives: list, slots: list.flatMap((a) => Array.from({ length: a.columns }, (_, i) => a.at + i)), wholes: list.flatMap((a) => Array(a.columns).fill(a.whole)),
+        uniforms: uniforms.map((u) => ({ ...plain(u), at: u[4], block: -1, offset: -1, arrayStride: -1, matrixStride: -1, byRows: false })),
+        members: members.map((u) => ({ ...plain(u), at: -1, block: u[4], offset: u[5], arrayStride: u[6], matrixStride: u[7], byRows: !!u[8] })),
+        blocks: blocks.map(([name, size, inVertex, inFragment]) => ({ name, size, inVertex, inFragment, binding: 0 })),
+        outputs: outputs.map((x) => ({ ...plain(x), at: x[4] })), captured: captured.map(plain), captureMode: mode, values, ints: modern ? new Int32Array(values.buffer) : null,
+      });
+    },
+    getProgramParameter(o, name) {
+      if (!own(this, o, WebGLProgram)) return null;
+      const p = o[glKey];
+      switch (name) {
+        case GL.DELETE_STATUS: return !!p.deleted;
+        case GL.LINK_STATUS: return p.linked;
+        case GL.VALIDATE_STATUS: return !!p.valid;
+        case GL.ATTACHED_SHADERS: return p.shaders.length;
+        case GL.ACTIVE_ATTRIBUTES: return p.actives.length;
+        case GL.ACTIVE_UNIFORMS: return p.uniforms.length + p.members.length;
+      }
+      if (this.two) switch (name) { case 0x8a36: return p.blocks.length; case 0x8c83: return p.captured.length; case 0x8c7f: return p.captureMode; }
+      return this.fail(GL.INVALID_ENUM);
+    },
+    useProgram(o) { if (o && !own(this, o, WebGLProgram)) return; const f = this.feedback[glKey]; if ((o && !o[glKey].linked) || (f.active && !f.paused)) return this.fail(GL.INVALID_OPERATION); this.program = o ?? null; },
+    getActiveUniform(o, i) { if (!own(this, o, WebGLProgram)) return null; const p = o[glKey], u = p.uniforms[i] ?? p.members[i - p.uniforms.length]; return u ? makeInfo(window.WebGLActiveInfo, u.len ? u.name + "[0]" : u.name, Math.max(1, u.len), u.type) : this.fail(GL.INVALID_VALUE); },
+    getUniform(o, l) {
+      if (!own(this, o, WebGLProgram)) return null;
+      const s = l[glKey], p = o[glKey];
+      if (s.program !== o || s.version !== p.version) return this.fail(GL.INVALID_OPERATION);
+      const { type: t, size } = s.u, from = s.u.at + s.index * size, kind = kindOf(t), v = (kind === "i" || kind === "ui") && p.ints ? p.ints.slice(from, from + size) : p.values.slice(from, from + size);
+      if (kind === "b") return size === 1 ? !!v[0] : [...v].map(Boolean);
+      const out = kind === "ui" ? new Uint32Array(v) : kind === "i" ? new Int32Array(v) : v;
+      return size === 1 ? out[0] : out;
+    },
+    vertexAttribPointer(i, size, type, normalized, stride, offset) {
+      const packed = this.two && (type === 0x8368 || type === 0x8d9f), more = this.two && (type === GL.INT || type === GL.UNSIGNED_INT || type === 0x140b);
+      offset = Math.trunc(offset) || 0; stride |= 0;
+      if (!isAttributeType(type) && !packed && !more) return this.fail(GL.INVALID_ENUM);
+      const unit = packed ? 4 : unitOf(type);
+      if ((i >>>= 0) >= 16 || size < 1 || size > 4 || stride < 0 || stride > 255 || offset < 0) return this.fail(GL.INVALID_VALUE);
+      if (stride % unit || offset % unit || (!this.buffer && offset) || (packed && size !== 4)) return this.fail(GL.INVALID_OPERATION);
+      Object.assign(this.vertices().attributes[i], { size, type, normalized: !!normalized, stride, offset, buffer: this.buffer, whole: false });
+    },
+    getVertexAttrib(i, name) {
+      if ((i >>>= 0) >= 16) return this.fail(GL.INVALID_VALUE);
+      const a = this.vertices().attributes[i];
+      switch (name) {
+        case GL.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: return a.buffer;
+        case GL.VERTEX_ATTRIB_ARRAY_ENABLED: return a.on;
+        case GL.VERTEX_ATTRIB_ARRAY_SIZE: return a.size;
+        case GL.VERTEX_ATTRIB_ARRAY_STRIDE: return a.stride;
+        case GL.VERTEX_ATTRIB_ARRAY_TYPE: return a.type;
+        case GL.VERTEX_ATTRIB_ARRAY_NORMALIZED: return a.normalized;
+        case GL.CURRENT_VERTEX_ATTRIB: return new (this.valueTypes[i] ?? Float32Array)(this.values[i]);
+        case 0x88fe: return a.divisor;
+        case 0x88fd: if (this.two) return a.whole;
+      }
+      return this.fail(GL.INVALID_ENUM);
+    },
+    createTexture() { return makeGl(WebGLTexture, { context: this, target: 0, cube: false, immutable: 0, faces: [[], [], [], [], [], []], native: undefined, parameters: { ...samplerDefaults(), [0x813c]: 0, [0x813d]: 1000 } }); },
+    bindTexture(target, o) {
+      if (!(target in this.units[0])) return this.fail(GL.INVALID_ENUM);
+      if (o && !own(this, o, WebGLTexture)) return;
+      const t = o?.[glKey];
+      if (t && (t.deleted || (t.target && t.target !== target))) return this.fail(GL.INVALID_OPERATION);
+      if (t) { t.target = target; t.cube = target === GL.TEXTURE_CUBE_MAP; }
+      this.units[this.unit][target] = o ?? null;
+    },
+    getTexParameter(target, name) {
+      const t = this.texture(target);
+      if (!t) return null;
+      if (this.two && name === 0x912f) return !!t.immutable;
+      if (this.two && name === 0x82df) return t.immutable;
+      return name in t.parameters && (this.two || name in oldParameters) ? t.parameters[name] : this.fail(GL.INVALID_ENUM);
+    },
+    texImage2D(target, level, internal, ...rest) {
+      const direct = rest.length >= 5, [w, h, border, format, type, source, offset] = direct ? rest : [null, null, 0, ...rest];
+      const at = checkTexture(this, target, level, w ?? 0, h ?? 0), to = at && formatFor(this, internal, format, type);
+      if (!to) return;
+      if (border || (at.t.cube && w !== h)) return this.fail(GL.INVALID_VALUE);
+      if (at.t.immutable) return this.fail(GL.INVALID_OPERATION);
+      const image = isPicture(source) || !direct ? unpackImage(this, to, source, w, h) : unpackPixels(this, to, w, h, 1, format, type, source, offset);
+      if (!image) return;
+      if (image.width > maxSize >> level || image.height > maxSize >> level) return this.fail(GL.INVALID_VALUE);
+      setImage(at, level, { ...image, type });
+    },
+    texSubImage2D(target, level, x, y, ...rest) {
+      const direct = rest.length >= 5, [w, h, format, type, source, offset] = direct ? rest : [null, null, ...rest];
+      const at = checkTexture(this, target, level, w ?? 0, h ?? 0);
+      if (!at) return;
+      const to = at.t.faces[at.face][level];
+      if (!to || !formatFor(this, to.format.internal, format, type) || (!this.two && to.type !== type)) return this.fail(GL.INVALID_OPERATION);
+      if (direct && (source === null || source === undefined)) return this.fail(GL.INVALID_VALUE);
+      const image = isPicture(source) || !direct ? unpackImage(this, to.format, source, w, h) : unpackPixels(this, to.format, w, h, 1, format, type, source, offset);
+      if (image) putImage(this, to, image, x, y, 0);
+    },
+    copyTexImage2D(target, level, internal, x, y, w, h, border) {
+      const at = checkTexture(this, target, level, w, h), format = glFormats.get(internal);
+      if (!at) return;
+      if (!format || (!this.two && !isFormat(internal))) return this.fail(GL.INVALID_ENUM);
+      if (border) return this.fail(GL.INVALID_VALUE);
+      if (at.t.immutable) return this.fail(GL.INVALID_OPERATION);
+      const image = copyImage(this, format, x, y, w, h);
+      if (image) setImage(at, level, { ...image, type: format.types[0] });
+    },
+    copyTexSubImage2D(target, level, left, bottom, x, y, w, h) { copyInto(this, target, level, left, bottom, 0, x, y, w, h); },
+    generateMipmap(target) {
+      if (!(target in this.units[0])) return this.fail(GL.INVALID_ENUM);
+      const t = this.texture(target);
+      if (!t) return;
+      const faces = t.faces.slice(0, t.cube ? 6 : 1), low = t.parameters[0x813c], volume = target === 0x806f;
+      if (faces.some((f) => !f[low] || (!this.two && (!isPowerOfTwo(f[low].width) || !isPowerOfTwo(f[low].height))) || f[low].format.kind > 2 || !f[low].format.drawn && f[low].format.internal !== f[low].format.base)) return this.fail(GL.INVALID_OPERATION);
+      const most = t.immutable ? t.immutable - 1 : Math.max(low, t.parameters[0x813d]);
+      for (const f of faces) for (let l = low; l < most && (f[l].width > 1 || f[l].height > 1 || (volume && f[l].depth > 1)); l++) f[l + 1] = { ...f[l], width: Math.max(1, f[l].width >> 1), height: Math.max(1, f[l].height >> 1), depth: volume ? Math.max(1, f[l].depth >> 1) : f[l].depth, data: host.glShrink(f[l].data, f[l].width, f[l].height, f[l].depth, f[l].format.kind, volume) };
+      t.native = undefined;
+    },
+    pixelStorei(name, value) {
+      if (!(name in this.unpack)) return this.fail(GL.INVALID_ENUM);
+      if (((name === GL.UNPACK_ALIGNMENT || name === GL.PACK_ALIGNMENT) && ![1, 2, 4, 8].includes(value)) || value < 0) return this.fail(GL.INVALID_VALUE);
+      this.unpack[name] = typeof this.unpack[name] === "boolean" ? !!value : value;
+    },
+    createFramebuffer() { return makeGl(WebGLFramebuffer, { context: this, attachments: {}, draws: [GL.COLOR_ATTACHMENT0, 0, 0, 0], read: GL.COLOR_ATTACHMENT0 }); },
+    bindFramebuffer(target, o) {
+      const draws = target === GL.FRAMEBUFFER || (this.two && target === 0x8ca9), reads = target === GL.FRAMEBUFFER || (this.two && target === 0x8ca8);
+      if (!draws && !reads) return this.fail(GL.INVALID_ENUM);
+      if (o && !own(this, o, WebGLFramebuffer)) return;
+      if (o?.[glKey].deleted) return this.fail(GL.INVALID_OPERATION);
+      if (draws) this.framebuffer = o ?? null;
+      if (reads) this.reading = o ?? null;
+      if (o) o[glKey].bound = true;
+    },
+    framebufferTexture2D(target, point, kind, o, level) {
+      const f = framebufferAt(this, target);
+      if (f === undefined || !isPoint(this, point) || (o && kind !== GL.TEXTURE_2D && !(kind >= GL.TEXTURE_CUBE_MAP_POSITIVE_X && kind <= GL.TEXTURE_CUBE_MAP_NEGATIVE_Z))) return this.fail(GL.INVALID_ENUM);
+      if (level < 0 || level > 12 || (level && !this.two)) return this.fail(GL.INVALID_VALUE);
+      if (!f || (o && (!own(this, o, WebGLTexture) || o[glKey].cube !== (kind !== GL.TEXTURE_2D)))) return this.fail(GL.INVALID_OPERATION);
+      attach(this, f, point, o && { texture: o, face: kind === GL.TEXTURE_2D ? 0 : kind - GL.TEXTURE_CUBE_MAP_POSITIVE_X, level, layer: 0 });
+    },
+    framebufferRenderbuffer(target, point, kind, o) {
+      const f = framebufferAt(this, target);
+      if (f === undefined || !isPoint(this, point) || kind !== GL.RENDERBUFFER) return this.fail(GL.INVALID_ENUM);
+      if (!f || (o && !own(this, o, WebGLRenderbuffer))) return this.fail(GL.INVALID_OPERATION);
+      attach(this, f, point, o && { renderbuffer: o, layer: 0 });
+    },
+    checkFramebufferStatus(target) { const f = framebufferAt(this, target); return f === undefined ? this.fail(GL.INVALID_ENUM) ?? 0 : f ? statusOf(f[glKey]) : GL.FRAMEBUFFER_COMPLETE; },
+    getFramebufferAttachmentParameter(target, point, name) {
+      const f = framebufferAt(this, target);
+      if (f === undefined || (!isPoint(this, point) && !(this.two && !f))) return this.fail(GL.INVALID_ENUM);
+      if (!f && !this.two) return this.fail(GL.INVALID_OPERATION);
+      const list = f?.[glKey].attachments, a = f && (list[point] ?? (point === GL.DEPTH_ATTACHMENT || point === GL.STENCIL_ATTACHMENT ? list[GL.DEPTH_STENCIL_ATTACHMENT] : undefined));
+      if (name === GL.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) return !f ? 0x8218 : a ? (a.texture ? GL.TEXTURE : GL.RENDERBUFFER) : GL.NONE;
+      if (f && !a) return this.fail(this.two ? GL.INVALID_OPERATION : GL.INVALID_ENUM);
+      if (this.two && name >= 0x8210 && name <= 0x8217) {
+        const format = f ? imageAt(a)?.format : glFormats.get(0x8058), kind = format?.kind ?? 0, bits = kind === 2 ? 32 : kind === 3 ? 32 : 8, mask = f ? masksOf[format?.base] ?? 0 : this.attributes.alpha ? 15 : 7;
+        if (name === 0x8210) return kind === 1 ? 0x8c40 : GL.LINEAR;
+        if (name === 0x8211) return kind === 2 ? GL.FLOAT : kind === 3 ? (isUnsignedFormat.has(format.internal) ? GL.UNSIGNED_INT : GL.INT) : 0x8c17;
+        return name === 0x8216 ? (kind === 4 ? 24 : 0) : name === 0x8217 ? (format?.base === 0x84f9 ? 8 : 0) : (mask >> (name - 0x8212)) & 1 ? bits : 0;
+      }
+      if (!f) return this.fail(GL.INVALID_ENUM);
+      if (name === GL.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) return a.texture ?? a.renderbuffer;
+      if (a.texture && name === GL.FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL) return a.level;
+      if (a.texture && this.two && name === 0x8cd4) return a.layer;
+      if (a.texture && name === GL.FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE) return a.texture[glKey].cube ? GL.TEXTURE_CUBE_MAP_POSITIVE_X + a.face : 0;
+      return this.fail(GL.INVALID_ENUM);
+    },
+    deleteFramebuffer(o) { if (!own(this, o, WebGLFramebuffer)) return; o[glKey].deleted = true; if (this.framebuffer === o) this.framebuffer = null; if (this.reading === o) this.reading = null; },
+    createRenderbuffer() { return makeGl(WebGLRenderbuffer, { context: this, samples: 0, image: { width: 0, height: 0, depth: 1, format: null, data: null, stencil: null } }); },
+    renderbufferStorage(target, format, width, height) { storeRenderbuffer(this, target, 0, format, width, height); },
+    getRenderbufferParameter(target, name) {
+      if (target !== GL.RENDERBUFFER) return this.fail(GL.INVALID_ENUM);
+      const r = this.renderbuffer?.[glKey];
+      if (!r) return this.fail(GL.INVALID_OPERATION);
+      const { width, height, format, stencil } = r.image, kind = format?.kind ?? 0, mask = masksOf[format?.base] ?? 0;
+      const map = { [GL.RENDERBUFFER_WIDTH]: width, [GL.RENDERBUFFER_HEIGHT]: height, [GL.RENDERBUFFER_INTERNAL_FORMAT]: r.named ?? GL.RGBA4, [GL.RENDERBUFFER_DEPTH_SIZE]: kind === 4 ? 24 : 0, [GL.RENDERBUFFER_STENCIL_SIZE]: stencil ? 8 : 0 };
+      ["RED", "GREEN", "BLUE", "ALPHA"].forEach((n, i) => (map[GL[`RENDERBUFFER_${n}_SIZE`]] = (mask >> i) & 1 ? (kind > 1 ? 32 : 8) : 0));
+      if (this.two) map[0x8cab] = r.samples;
+      return map[name] ?? this.fail(GL.INVALID_ENUM);
+    },
+    clear(mask) {
+      if (mask & ~0x4500) return this.fail(GL.INVALID_VALUE);
+      const t = this.target();
+      if (!t || this.enabled[0x8c89]) return;
+      if (mask & GL.COLOR_BUFFER_BIT) for (const c of t.colors) if (c && c.kind !== 3) fillColor(this, t, c, this.clearColor, allowedMask(this)); else if (c) return this.fail(GL.INVALID_OPERATION);
+      if (mask & GL.DEPTH_BUFFER_BIT) fillDepth(this, t, this.clearDepth);
+      if (mask & GL.STENCIL_BUFFER_BIT) fillStencil(this, t, this.clearStencil);
+      this.touched();
+    },
+    readPixels(x, y, w, h, format, type, out, start = 0) {
+      const pack = this.bound[0x88eb];
+      if (out === null || out === undefined || w < 0 || h < 0) return this.fail(GL.INVALID_VALUE);
+      if ((typeof out === "number") !== !!pack) return this.fail(GL.INVALID_OPERATION);
+      if (!(format in channelsOf) || !(type in viewsOf)) return this.fail(GL.INVALID_ENUM);
+      const from = this.source();
+      if (!from) return;
+      const view = [Uint8Array, Uint8Array, Float32Array, null][from.kind] ?? (isUnsignedFormat.has(from.format.internal) ? Uint32Array : Int32Array);
+      const fits = from.kind < 2 ? format === GL.RGBA && type === GL.UNSIGNED_BYTE : from.kind === 2 ? format === GL.RGBA && (type === GL.FLOAT || type === 0x140b) : format === 0x8d99 && type === (view === Uint32Array ? GL.UNSIGNED_INT : GL.INT);
+      if (!fits) return this.fail(GL.INVALID_OPERATION);
+      if (!pack && (!ArrayBuffer.isView(out) || !viewsOf[type].some((c) => out instanceof c))) return this.fail(GL.INVALID_OPERATION);
+      const size = 4 * unitOf(type), to = pack ? pack[glKey].data.subarray(out) : bytesOf(out).subarray(start * out.BYTES_PER_ELEMENT), row = this.unpack[0x0d02] || w, skip = (this.unpack[0x0d03] ?? 0) * row + (this.unpack[0x0d04] ?? 0);
+      if (w && h && (skip + (h - 1) * row + w) * size > to.length) return this.fail(GL.INVALID_OPERATION);
+      let data = from.data;
+      if (type === 0x140b) { data = new Uint16Array(from.data.length); host.glHalve(from.data, bytesOf(data)); }
+      copyRows(bytesOf(data), from.width, from.height, x, y, to.subarray(skip * size), row, 0, 0, w, h, size);
+      pack?.[glKey].maxima.clear();
+    },
+    blendEquationSeparate(a, b) { const fits = (e) => isEquation(e) || (this.two && (e === 0x8007 || e === 0x8008)); if (!fits(a) || !fits(b)) return this.fail(GL.INVALID_ENUM); this.equations = [a, b]; },
+    enable(n) { if (isCapability(n) || (this.two && n === 0x8c89)) this.enabled[n] = true; else this.fail(GL.INVALID_ENUM); },
+    disable(n) { if (isCapability(n) || (this.two && n === 0x8c89)) this.enabled[n] = false; else this.fail(GL.INVALID_ENUM); },
+    isEnabled(n) { return isCapability(n) || (this.two && n === 0x8c89) ? !!this.enabled[n] : (this.fail(GL.INVALID_ENUM), false); },
   };
-  const elements = (g, mode, count, type, offset, n) => { const size = { [GL.UNSIGNED_BYTE]: 1, [GL.UNSIGNED_SHORT]: 2, [GL.UNSIGNED_INT]: g.extensions.OES_element_index_uint ? 4 : 0 }[type]; if (!size) return g.fail(GL.INVALID_ENUM); drawGl(g, mode, 0, count | 0, size, Math.trunc(offset) || 0, n); };
-  const boundBuffer = (g, target) => { if (target !== GL.ARRAY_BUFFER && target !== GL.ELEMENT_ARRAY_BUFFER) return g.fail(GL.INVALID_ENUM); return (target === GL.ARRAY_BUFFER ? g.buffer : g.vertices().elements)?.[glKey] ?? g.fail(GL.INVALID_OPERATION); };
-  const dropAttachment = (g, kind, o) => { const list = g.framebuffer?.[glKey].attachments; for (const k in list) if (list[k][kind] === o) delete list[k]; };
+  const elements = (g, mode, count, type, offset, n) => { const size = { [GL.UNSIGNED_BYTE]: 1, [GL.UNSIGNED_SHORT]: 2, [GL.UNSIGNED_INT]: g.two || g.extensions.OES_element_index_uint ? 4 : 0 }[type]; if (!size) return g.fail(GL.INVALID_ENUM); drawGl(g, mode, 0, count | 0, size, Math.trunc(offset) || 0, n); };
+  const boundBuffer = (g, target) => { if (target !== GL.ARRAY_BUFFER && target !== GL.ELEMENT_ARRAY_BUFFER && !(g.two && target in g.bound)) return g.fail(GL.INVALID_ENUM); return (target === GL.ARRAY_BUFFER ? g.buffer : target === GL.ELEMENT_ARRAY_BUFFER ? g.vertices().elements : g.bound[target])?.[glKey] ?? g.fail(GL.INVALID_OPERATION); };
+  const dropAttachment = (g, kind, o) => { for (const f of new Set([g.framebuffer, g.reading])) { const list = f?.[glKey].attachments; for (const k in list) if (list[k][kind] === o) delete list[k]; } };
+  const isParameter = (g, name, value, isSampler) => {
+    const allowed = { [GL.TEXTURE_MIN_FILTER]: [GL.NEAREST, GL.LINEAR, 0x2700, 0x2701, 0x2702, 0x2703], [GL.TEXTURE_MAG_FILTER]: [GL.NEAREST, GL.LINEAR], [GL.TEXTURE_WRAP_S]: wrapModes, [GL.TEXTURE_WRAP_T]: wrapModes, ...(g.two && { 0x8072: wrapModes, 0x884c: [0, 0x884e], 0x884d: [0x200, 0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207] }) }[name];
+    if (allowed) return allowed.includes(value);
+    return g.two && (name === 0x813a || name === 0x813b || (!isSampler && (name === 0x813c || name === 0x813d)));
+  };
   const setTexture = (g, target, name, value) => {
     const t = g.texture(target);
     if (!t) return;
-    const allowed = { [GL.TEXTURE_MIN_FILTER]: [GL.NEAREST, GL.LINEAR, 0x2700, 0x2701, 0x2702, 0x2703], [GL.TEXTURE_MAG_FILTER]: [GL.NEAREST, GL.LINEAR], [GL.TEXTURE_WRAP_S]: [GL.REPEAT, GL.CLAMP_TO_EDGE, GL.MIRRORED_REPEAT], [GL.TEXTURE_WRAP_T]: [GL.REPEAT, GL.CLAMP_TO_EDGE, GL.MIRRORED_REPEAT] }[name];
-    if (!allowed?.includes(value)) return g.fail(GL.INVALID_ENUM);
+    if (!isParameter(g, name, value, false)) return g.fail(GL.INVALID_ENUM);
+    if ((name === 0x813c || name === 0x813d) && value < 0) return g.fail(GL.INVALID_VALUE);
     t.parameters[name] = value; t.native = undefined;
   };
-  const setUniform = (g, l, n, whole, isArray, values, isMatrix) => {
+  const setUniform = (g, l, n, kind, isArray, values, shape, transpose) => {
     if (l === null || l === undefined) return;
     if (!(l instanceof WebGLUniformLocation)) throw new TypeError("parameter 1 is not of type 'WebGLUniformLocation'.");
     const { program, version, u, index } = l[glKey], p = program[glKey];
     if (program !== g.program || version !== p.version) return g.fail(GL.INVALID_OPERATION);
-    const sampler = u.type === GL.SAMPLER_2D || u.type === GL.SAMPLER_CUBE, bool = u.type >= GL.BOOL && u.type <= GL.BOOL_VEC4, matrix = u.type >= GL.FLOAT_MAT2 && u.type <= GL.FLOAT_MAT4, integer = u.type === GL.INT || (u.type >= GL.INT_VEC2 && u.type <= GL.INT_VEC4);
-    if (u.size !== n || matrix !== !!isMatrix || (!bool && whole !== (integer || sampler))) return g.fail(GL.INVALID_OPERATION);
+    const wanted = kindOf(u.type), sampler = wanted === "s", bool = wanted === "b";
+    if (u.size !== n || matrixShapes[u.type] !== shape || (!bool && kind !== (sampler ? "i" : wanted))) return g.fail(GL.INVALID_OPERATION);
     if (isArray && (!values.length || values.length % n)) return g.fail(GL.INVALID_VALUE);
     if (values.length > n && !u.len) return g.fail(GL.INVALID_OPERATION);
     const count = Math.min(values.length, (Math.max(1, u.len) - index) * n), at = u.at + index * n;
     if (sampler) for (let i = 0; i < count; i++) if (!(values[i] >= 0 && values[i] < 32)) return g.fail(GL.INVALID_VALUE);
-    if (!bool && !whole && count === values.length) return p.values.set(values, at);
-    for (let i = 0; i < count; i++) p.values[at + i] = bool ? (values[i] ? 1 : 0) : whole ? values[i] | 0 : values[i];
-  };
-  for (const n of [1, 2, 3, 4]) {
-    for (const kind of ["f", "i"]) {
-      glMethods[`uniform${n}${kind}`] = function (l, ...v) { v.length = n; setUniform(this, l, n, kind === "i", false, v.map(Number)); };
-      glMethods[`uniform${n}${kind}v`] = function (l, v) { setUniform(this, l, n, kind === "i", true, v); };
+    if (transpose) {
+      const [cols, rows] = shape.split("x").map(Number), out = new Float32Array(count);
+      for (let i = 0; i < count; i++) { const k = i % n; out[i] = values[i - k + (k % rows) * cols + Math.floor(k / rows)]; }
+      return p.values.set(out, at);
     }
-    if (n > 1) glMethods[`uniformMatrix${n}fv`] = function (l, transpose, v) { if (transpose) return this.fail(GL.INVALID_VALUE); setUniform(this, l, n * n, false, true, v, true); };
-    const set = function (i, v) { if ((i >>>= 0) >= 16) return this.fail(GL.INVALID_VALUE); this.values[i] = [0, 1, 2, 3].map((k) => (k < n ? +v[k] : k === 3 ? 1 : 0)); };
+    if (!bool && kind === "f" && count === values.length) return p.values.set(values, at);
+    const to = !bool && !sampler && p.ints ? p.ints : p.values;
+    for (let i = 0; i < count; i++) to[at + i] = bool ? (values[i] ? 1 : 0) : kind === "f" ? values[i] : values[i] | 0;
+  };
+  const listFrom = (g, v, offset, length) => { if (!g.two || (!offset && !length)) return v; if (offset + (length || 0) > v.length) return []; return (Array.isArray(v) ? v.slice.bind(v) : v.subarray.bind(v))(offset, length ? offset + length : v.length); };
+  const newMethods = {};
+  for (const n of [1, 2, 3, 4]) {
+    for (const kind of ["f", "i", "ui"]) {
+      const to = kind === "ui" ? newMethods : glMethods;
+      to[`uniform${n}${kind}`] = function (l, ...v) { v.length = n; setUniform(this, l, n, kind, false, v.map(Number)); };
+      to[`uniform${n}${kind}v`] = function (l, v, offset = 0, length = 0) { setUniform(this, l, n, kind, true, listFrom(this, v, offset, length)); };
+    }
+    for (const m of [2, 3, 4]) if (n > 1) (m === n ? glMethods : newMethods)[`uniformMatrix${m === n ? n : `${n}x${m}`}fv`] = function (l, transpose, v, offset = 0, length = 0) { if (transpose && !this.two) return this.fail(GL.INVALID_VALUE); setUniform(this, l, n * m, "f", true, listFrom(this, v, offset, length), `${n}x${m}`, transpose); };
+    const set = function (i, v) { if ((i >>>= 0) >= 16) return this.fail(GL.INVALID_VALUE); this.values[i] = [0, 1, 2, 3].map((k) => (k < n ? +v[k] : k === 3 ? 1 : 0)); this.valueTypes[i] = Float32Array; };
     glMethods[`vertexAttrib${n}f`] = function (i, ...v) { set.call(this, i, v); };
     glMethods[`vertexAttrib${n}fv`] = function (i, v) { if (v.length < n) return this.fail(GL.INVALID_VALUE); set.call(this, i, v); };
   }
-  const WebGLRenderingContext = glClass("WebGLRenderingContext");
-  for (const o of [WebGLRenderingContext, WebGLRenderingContext.prototype]) for (const k in GL) Object.defineProperty(o, k, { value: GL[k], enumerable: true });
-  const whenLost = { getError: () => 0, isContextLost: () => true, getContextAttributes: () => null, checkFramebufferStatus: () => GL.FRAMEBUFFER_UNSUPPORTED, getAttribLocation: () => -1 };
-  const takesFloats = /^(uniform|vertexAttrib\d|clear.|depthRange|blendColor|sampleCoverage|lineWidth|polygonOffset|texParameterf)/;
-  for (const k in glMethods) {
-    const whole = !takesFloats.test(k);
-    const f = glMethods[k], lost = whenLost[k] ?? (/^is/.test(k) ? () => false : /^(get|create)/.test(k) ? () => null : () => {});
-    const method = { [k](...a) { const g = this[glKey]; if (!g) throw new TypeError("Illegal invocation"); if (a.length < f.length) throw new TypeError(`Failed to execute '${k}' on 'WebGLRenderingContext': ${f.length} arguments required, but only ${a.length} present.`); if (g.lost && k !== "getExtension") { if (k === "getError" && g.error) return f.call(g); return lost(); } if (whole) for (let i = 0; i < a.length; i++) if (typeof a[i] === "number" && !Number.isInteger(a[i])) a[i] = Number.isFinite(a[i]) ? Math.trunc(a[i]) : 0; return f.apply(g, a); } }[k];
-    Object.defineProperty(WebGLRenderingContext.prototype, k, { value: method, writable: true, configurable: true, enumerable: true });
+  for (const [k, c] of [["i", Int32Array], ["ui", Uint32Array]]) {
+    const set = function (i, v) { if ((i >>>= 0) >= 16 || v.length < 4) return this.fail(GL.INVALID_VALUE); this.values[i] = [...new c([v[0], v[1], v[2], v[3]])]; this.valueTypes[i] = c; };
+    newMethods[`vertexAttribI4${k}`] = function (i, x, y, z, w) { set.call(this, i, [x, y, z, w]); };
+    newMethods[`vertexAttribI4${k}v`] = function (i, v) { set.call(this, i, v); };
   }
-  for (const [k, get] of [["canvas", (g) => g.canvas], ["drawingBufferWidth", (g) => { g.resize(); return g.width; }], ["drawingBufferHeight", (g) => { g.resize(); return g.height; }]]) Object.defineProperty(WebGLRenderingContext.prototype, k, { configurable: true, enumerable: true, get() { return get(this[glKey]); } });
+  const WebGLQuery = glClass("WebGLQuery", WebGLObject), WebGLSampler = glClass("WebGLSampler", WebGLObject), WebGLSync = glClass("WebGLSync", WebGLObject), WebGLTransformFeedback = glClass("WebGLTransformFeedback", WebGLObject), WebGLVertexArrayObject = glClass("WebGLVertexArrayObject", WebGLObject);
+  const newFeedback = (g) => makeGl(WebGLTransformFeedback, { context: g, buffers: [null, null, null, null], written: [0, 0, 0, 0], active: false, paused: false, mode: 0, program: null });
+  const isLive = (g, o, c) => o instanceof c && o[glKey].context === g && !o[glKey].deleted;
+  const queryKind = (t) => (t === 0x8d6a || t === 0x8c2f ? 0x8c2f : t);
+  const clearBuffer = (g, buffer, i, values, offset, kinds) => {
+    const t = g.target();
+    if (!t) return;
+    const v = listFrom(g, values, offset, 0);
+    if (buffer === 0x1800) {
+      if (i < 0 || i > 3 || v.length < 4) return g.fail(GL.INVALID_VALUE);
+      const c = t.colors[i];
+      if (c && (c.kind === 3 ? (isUnsignedFormat.has(c.format.internal) ? "ui" : "i") : "f") !== kinds) return g.fail(GL.INVALID_OPERATION);
+      if (c) fillColor(g, t, c, [v[0], v[1], v[2], v[3]], allowedMask(g));
+    } else if (buffer === 0x1801 && kinds === "f") { if (i || v.length < 1) return g.fail(GL.INVALID_VALUE); fillDepth(g, t, v[0]); }
+    else if (buffer === 0x1802 && kinds === "i") { if (i || v.length < 1) return g.fail(GL.INVALID_VALUE); fillStencil(g, t, v[0]); }
+    else return g.fail(GL.INVALID_ENUM);
+    g.touched();
+  };
+  const allocate = (g, target, levels, internal, w, h, d) => {
+    const at = checkTexture(g, target === GL.TEXTURE_CUBE_MAP ? GL.TEXTURE_CUBE_MAP_POSITIVE_X : target, 0, w, h, d), format = glFormats.get(internal), volume = target === 0x806f;
+    if (!at) return;
+    if (!format || internal === format.base) return g.fail(GL.INVALID_ENUM);
+    if (levels < 1 || w < 1 || h < 1 || d < 1 || (at.t.cube && w !== h)) return g.fail(GL.INVALID_VALUE);
+    if (at.t.immutable || levels > 32 - Math.clz32(Math.max(w, h, volume ? d : 1)) || (volume && format.kind === 4)) return g.fail(GL.INVALID_OPERATION);
+    for (let f = 0; f < (at.t.cube ? 6 : 1); f++) for (let l = 0; l < levels; l++) at.t.faces[f][l] = { ...blankImage(format, Math.max(1, w >> l), Math.max(1, h >> l), volume ? Math.max(1, d >> l) : d), type: format.types[0] };
+    at.t.immutable = levels; at.t.native = undefined;
+  };
+  const isDeep = (t) => t === 0x806f || t === 0x8c1a;
+  const setIndexed = (g, target, i, o, offset, size) => {
+    const list = target === 0x8a11 ? g.uniformBuffers : target === 0x8c8e ? g.feedback[glKey].buffers : null;
+    if (!list) return g.fail(GL.INVALID_ENUM);
+    if (i < 0 || i >= (target === 0x8a11 ? 24 : 4)) return g.fail(GL.INVALID_VALUE);
+    if (o && offset % (target === 0x8a11 ? 256 : 4)) return g.fail(GL.INVALID_VALUE);
+    if (target === 0x8c8e && g.feedback[glKey].active) return g.fail(GL.INVALID_OPERATION);
+    glMethods.bindBuffer.call(g, target, o);
+    if (g.bound[target] !== (o ?? null)) return;
+    list[i] = o ? { buffer: o, offset, size } : null;
+  };
+  Object.assign(newMethods, {
+    copyBufferSubData(from, to, a, b, size) {
+      const x = boundBuffer(this, from), y = x && boundBuffer(this, to);
+      if (!y) return;
+      if (a < 0 || b < 0 || size < 0 || a + size > x.data.length || b + size > y.data.length || (x === y && a < b + size && b < a + size)) return this.fail(GL.INVALID_VALUE);
+      if (x.target && y.target && x.target !== y.target) return this.fail(GL.INVALID_OPERATION);
+      y.data.set(x.data.subarray(a, a + size), b); y.maxima.clear();
+    },
+    getBufferSubData(target, from, out, offset = 0, length = 0) {
+      const b = boundBuffer(this, target), to = b && partOf(this, out, offset, length);
+      if (!to) return;
+      if (from < 0 || from + to.length > b.data.length) return this.fail(GL.INVALID_VALUE);
+      to.set(b.data.subarray(from, from + to.length));
+    },
+    bindBufferBase(target, i, o) { setIndexed(this, target, i, o, 0, 0); },
+    bindBufferRange(target, i, o, offset, size) { if (o && (size <= 0 || offset < 0)) return this.fail(GL.INVALID_VALUE); setIndexed(this, target, i, o, offset, size); },
+    getIndexedParameter(name, i) {
+      const list = name >= 0x8a28 && name <= 0x8a2a ? this.uniformBuffers : name === 0x8c8f || name === 0x8c84 || name === 0x8c85 ? this.feedback[glKey].buffers : null;
+      if (!list) return this.fail(GL.INVALID_ENUM);
+      if (i < 0 || i >= (list === this.uniformBuffers ? 24 : 4)) return this.fail(GL.INVALID_VALUE);
+      return name === 0x8a28 || name === 0x8c8f ? list[i]?.buffer ?? null : name === 0x8a29 || name === 0x8c84 ? list[i]?.offset ?? 0 : list[i]?.size ?? 0;
+    },
+    blitFramebuffer(a, b, c, d, e, f, g, h, mask, filter) {
+      if (mask & ~0x4500) return this.fail(GL.INVALID_VALUE);
+      if (filter !== GL.NEAREST && filter !== GL.LINEAR) return this.fail(GL.INVALID_ENUM);
+      if (mask & 0x500 && filter !== GL.NEAREST) return this.fail(GL.INVALID_OPERATION);
+      const to = this.target(), read = this.reading && statusOf(this.reading[glKey]) !== GL.FRAMEBUFFER_COMPLETE ? this.fail(GL.INVALID_FRAMEBUFFER_OPERATION) : this.reading ? targetOf({ ...this.reading[glKey], draws: colorPoints }) : this;
+      if (!to || !read) return;
+      const box = this.enabled[GL.SCISSOR_TEST] ? [this.scissor[0], this.scissor[1], this.scissor[0] + this.scissor[2], this.scissor[1] + this.scissor[3]] : [0, 0, to.width, to.height];
+      const boxes = Float64Array.of(read.width, read.height, to.width, to.height, a, b, c, d, e, f, g, h, ...box);
+      if (mask & GL.COLOR_BUFFER_BIT && to.colors.some(Boolean)) {
+        const from = this.source();
+        if (!from) return;
+        for (const x of to.colors) if (x) {
+          if ((x.kind === 3) !== (from.kind === 3) || (from.kind === 3 && filter !== GL.NEAREST) || x.data === from.data) return this.fail(GL.INVALID_OPERATION);
+          host.glBlit(from.data, x.data, boxes, filter === GL.LINEAR, from.kind, x.kind, x.mask);
+        }
+      }
+      if (mask & GL.DEPTH_BUFFER_BIT && to.depth && read.depth) host.glBlit(bytesOf(read.depth), bytesOf(to.depth), boxes, false, 4, 4, 15);
+      if (mask & GL.STENCIL_BUFFER_BIT && to.stencil && read.stencil) host.glBlit(read.stencil, to.stencil, boxes, false, 5, 0, 15);
+      this.touched();
+    },
+    framebufferTextureLayer(target, point, o, level, layer) {
+      const f = framebufferAt(this, target);
+      if (f === undefined || !isPoint(this, point)) return this.fail(GL.INVALID_ENUM);
+      if (!f || (o && (!own(this, o, WebGLTexture) || !isDeep(o[glKey].target)))) return this.fail(GL.INVALID_OPERATION);
+      if (o && (level < 0 || level > 12 || layer < 0 || layer >= 1024)) return this.fail(GL.INVALID_VALUE);
+      attach(this, f, point, o && { texture: o, face: 0, level, layer });
+    },
+    invalidateFramebuffer(target, list) { if (framebufferAt(this, target) === undefined) this.fail(GL.INVALID_ENUM); },
+    invalidateSubFramebuffer(target, list, x, y, w, h) { if (framebufferAt(this, target) === undefined) this.fail(GL.INVALID_ENUM); },
+    readBuffer(point) {
+      if (point !== 0 && point !== GL.BACK && !(point >= GL.COLOR_ATTACHMENT0 && point <= 0x8cef)) return this.fail(GL.INVALID_ENUM);
+      if (point && (this.reading ? !colorPoints.includes(point) : point !== GL.BACK)) return this.fail(GL.INVALID_OPERATION);
+      if (this.reading) this.reading[glKey].read = point; else this.readPoint = point;
+    },
+    drawBuffers(list) {
+      list = [...list];
+      if (list.length > 4) return this.fail(GL.INVALID_VALUE);
+      if (this.framebuffer ? list.some((p, i) => p && p !== colorPoints[i]) : list.length !== 1 || (list[0] && list[0] !== GL.BACK)) return this.fail(GL.INVALID_OPERATION);
+      if (this.framebuffer) this.framebuffer[glKey].draws = colorPoints.map((_, i) => list[i] ?? 0); else this.drawPoint = list[0];
+    },
+    clearBufferfv(buffer, i, v, offset = 0) { clearBuffer(this, buffer, i, v, offset, "f"); },
+    clearBufferiv(buffer, i, v, offset = 0) { clearBuffer(this, buffer, i, v, offset, "i"); },
+    clearBufferuiv(buffer, i, v, offset = 0) { clearBuffer(this, buffer, i, v, offset, "ui"); },
+    clearBufferfi(buffer, i, depth, stencil) { if (buffer !== GL.DEPTH_STENCIL) return this.fail(GL.INVALID_ENUM); if (i) return this.fail(GL.INVALID_VALUE); const t = this.target(); if (!t) return; fillDepth(this, t, depth); fillStencil(this, t, stencil); this.touched(); },
+    getInternalformatParameter(target, internal, name) {
+      const format = glFormats.get(internal);
+      if (target !== GL.RENDERBUFFER || name !== GL.SAMPLES || (internal !== GL.STENCIL_INDEX8 && (!format || (format.kind !== 4 && !isDrawable(this, format))))) return this.fail(GL.INVALID_ENUM);
+      return new Int32Array(format?.kind === 3 ? [] : [4]);
+    },
+    renderbufferStorageMultisample(target, samples, format, w, h) { storeRenderbuffer(this, target, samples, format, w, h); },
+    texStorage2D(target, levels, format, w, h) { if (target !== GL.TEXTURE_2D && target !== GL.TEXTURE_CUBE_MAP) return this.fail(GL.INVALID_ENUM); allocate(this, target, levels, format, w, h, 1); },
+    texStorage3D(target, levels, format, w, h, d) { if (!isDeep(target)) return this.fail(GL.INVALID_ENUM); allocate(this, target, levels, format, w, h, d); },
+    texImage3D(target, level, internal, w, h, d, border, format, type, source, offset = 0) {
+      const at = isDeep(target) ? checkTexture(this, target, level, w, h, d) : this.fail(GL.INVALID_ENUM), to = at && formatFor(this, internal, format, type);
+      if (!to) return;
+      if (border) return this.fail(GL.INVALID_VALUE);
+      if (at.t.immutable || (target === 0x806f && to.kind === 4)) return this.fail(GL.INVALID_OPERATION);
+      const image = isPicture(source) ? stacked(this, to, source, w, h, d) : unpackPixels(this, to, w, h, d, format, type, source, offset);
+      if (image) setImage(at, level, { ...image, type });
+    },
+    texSubImage3D(target, level, x, y, z, w, h, d, format, type, source, offset = 0) {
+      const at = isDeep(target) ? checkTexture(this, target, level, w, h, d) : this.fail(GL.INVALID_ENUM), to = at?.t.faces[0][level];
+      if (!at) return;
+      if (!to) return this.fail(GL.INVALID_OPERATION);
+      if (!formatFor(this, to.format.internal, format, type)) return;
+      if (source === null || source === undefined) return this.fail(GL.INVALID_VALUE);
+      const image = isPicture(source) ? stacked(this, to.format, source, w, h, d) : unpackPixels(this, to.format, w, h, d, format, type, source, offset);
+      if (image) putImage(this, to, image, x, y, z);
+    },
+    copyTexSubImage3D(target, level, left, bottom, layer, x, y, w, h) { if (!isDeep(target)) return this.fail(GL.INVALID_ENUM); copyInto(this, target, level, left, bottom, layer, x, y, w, h); },
+    compressedTexImage3D(target, level, format, w, h, d, border) { this.fail(GL.INVALID_ENUM); },
+    compressedTexSubImage3D(target, level, x, y, z, w, h, d, format) { this.fail(GL.INVALID_ENUM); },
+    getFragDataLocation(o, name) {
+      if (!own(this, o, WebGLProgram)) return -1;
+      if (!o[glKey].linked) { this.fail(GL.INVALID_OPERATION); return -1; }
+      const m = /^(\w+)(?:\[(\d+)\])?$/.exec(name), x = m && o[glKey].outputs.find((v) => v.name === m[1]), i = Number(m?.[2] ?? 0);
+      return x && i < Math.max(1, x.len) ? x.at + i : -1;
+    },
+    vertexAttribIPointer(i, size, type, stride, offset) {
+      if (!isAttributeType(type) && type !== GL.INT && type !== GL.UNSIGNED_INT || type === GL.FLOAT) return this.fail(GL.INVALID_ENUM);
+      const unit = unitOf(type);
+      if ((i >>>= 0) >= 16 || size < 1 || size > 4 || stride < 0 || stride > 255 || offset < 0) return this.fail(GL.INVALID_VALUE);
+      if (stride % unit || offset % unit || (!this.buffer && offset)) return this.fail(GL.INVALID_OPERATION);
+      Object.assign(this.vertices().attributes[i], { size, type, normalized: false, stride, offset: offset || 0, buffer: this.buffer, whole: true });
+    },
+    vertexAttribDivisor(i, d) { if ((i >>>= 0) >= 16) return this.fail(GL.INVALID_VALUE); this.vertices().attributes[i].divisor = d >>> 0; },
+    drawArraysInstanced(mode, first, count, n) { drawGl(this, mode, first | 0, count | 0, 0, 0, n | 0); },
+    drawElementsInstanced(mode, count, type, offset, n) { elements(this, mode, count, type, offset, n | 0); },
+    drawRangeElements(mode, start, end, count, type, offset) { if (end < start) return this.fail(GL.INVALID_VALUE); elements(this, mode, count, type, offset, 1); },
+    createVertexArray() { return makeGl(WebGLVertexArrayObject, { context: this, attributes: newAttributes(), elements: null }); },
+    bindVertexArray(o) { if (o && !own(this, o, WebGLVertexArrayObject)) return; if (o?.[glKey].deleted) return this.fail(GL.INVALID_OPERATION); this.vao = o ?? null; if (o) o[glKey].bound = true; },
+    deleteVertexArray(o) { if (own(this, o, WebGLVertexArrayObject)) { o[glKey].deleted = true; if (this.vao === o) this.vao = null; } },
+    isVertexArray(o) { return isLive(this, o, WebGLVertexArrayObject) && !!o[glKey].bound; },
+    createQuery() { return makeGl(WebGLQuery, { context: this, target: 0, count: 0, ready: false }); },
+    deleteQuery(o) { if (!own(this, o, WebGLQuery)) return; o[glKey].deleted = true; for (const k in this.queries) if (this.queries[k] === o) this.queries[k] = null; },
+    isQuery(o) { return isLive(this, o, WebGLQuery) && !!o[glKey].target; },
+    beginQuery(target, o) {
+      if (![0x8c2f, 0x8d6a, 0x8c88].includes(target)) return this.fail(GL.INVALID_ENUM);
+      if (!own(this, o, WebGLQuery)) return;
+      const q = o[glKey];
+      if (q.deleted || (q.target && q.target !== target) || Object.keys(this.queries).some((k) => this.queries[k] && (queryKind(Number(k)) === queryKind(target) || this.queries[k] === o))) return this.fail(GL.INVALID_OPERATION);
+      Object.assign(q, { target, count: 0, ready: false });
+      this.queries[target] = o;
+    },
+    endQuery(target) {
+      if (![0x8c2f, 0x8d6a, 0x8c88].includes(target)) return this.fail(GL.INVALID_ENUM);
+      const o = this.queries[target];
+      if (!o) return this.fail(GL.INVALID_OPERATION);
+      this.queries[target] = null;
+      host.task(() => (o[glKey].ready = true));
+    },
+    getQuery(target, name) { return ![0x8c2f, 0x8d6a, 0x8c88].includes(target) || name !== 0x8865 ? this.fail(GL.INVALID_ENUM) : this.queries[target] ?? null; },
+    getQueryParameter(o, name) {
+      if (!own(this, o, WebGLQuery)) return null;
+      const q = o[glKey];
+      if (!q.target || Object.values(this.queries).includes(o)) return this.fail(GL.INVALID_OPERATION);
+      if (name === 0x8867) return q.ready;
+      if (name !== 0x8866) return this.fail(GL.INVALID_ENUM);
+      return !q.ready ? 0 : q.target === 0x8c88 ? q.count : q.count ? 1 : 0;
+    },
+    createSampler() { return makeGl(WebGLSampler, { context: this, version: 0, parameters: samplerDefaults() }); },
+    deleteSampler(o) { if (!own(this, o, WebGLSampler)) return; o[glKey].deleted = true; for (const u of this.units) if (u.sampler === o) u.sampler = null; },
+    isSampler(o) { return isLive(this, o, WebGLSampler); },
+    bindSampler(unit, o) { if (o && !own(this, o, WebGLSampler)) return; if (!(unit >= 0 && unit < 32)) return this.fail(GL.INVALID_VALUE); if (o?.[glKey].deleted) return this.fail(GL.INVALID_OPERATION); this.units[unit].sampler = o ?? null; },
+    samplerParameteri(o, name, value) { if (!own(this, o, WebGLSampler)) return; if (!isParameter(this, name, value, true)) return this.fail(GL.INVALID_ENUM); o[glKey].parameters[name] = value; o[glKey].version++; },
+    samplerParameterf(o, name, value) { newMethods.samplerParameteri.call(this, o, name, value); },
+    getSamplerParameter(o, name) { return !own(this, o, WebGLSampler) ? null : o[glKey].parameters[name] ?? this.fail(GL.INVALID_ENUM); },
+    fenceSync(condition, flags) { if (condition !== 0x9117) return this.fail(GL.INVALID_ENUM); if (flags) return this.fail(GL.INVALID_VALUE); const o = makeGl(WebGLSync, { context: this, ready: false }); host.task(() => (o[glKey].ready = true)); return o; },
+    isSync(o) { return isLive(this, o, WebGLSync); },
+    deleteSync(o) { if (own(this, o, WebGLSync)) o[glKey].deleted = true; },
+    clientWaitSync(o, flags, timeout) { if (!own(this, o, WebGLSync)) return 0x911d; if (flags & ~1 || timeout > 0) { this.fail(flags & ~1 ? GL.INVALID_VALUE : GL.INVALID_OPERATION); return 0x911d; } return o[glKey].ready ? 0x911a : 0x911b; },
+    waitSync(o, flags, timeout) { if (own(this, o, WebGLSync) && (flags || timeout !== -1)) this.fail(GL.INVALID_VALUE); },
+    getSyncParameter(o, name) { if (!own(this, o, WebGLSync)) return null; return { 0x9112: 0x9116, 0x9113: 0x9117, 0x9114: o[glKey].ready ? 0x9119 : 0x9118, 0x9115: 0 }[name] ?? this.fail(GL.INVALID_ENUM); },
+    createTransformFeedback() { return newFeedback(this); },
+    deleteTransformFeedback(o) { if (!own(this, o, WebGLTransformFeedback)) return; if (o[glKey].active) return this.fail(GL.INVALID_OPERATION); o[glKey].deleted = true; if (this.feedback === o) this.feedback = this.plainFeedback; },
+    isTransformFeedback(o) { return isLive(this, o, WebGLTransformFeedback) && !!o[glKey].bound; },
+    bindTransformFeedback(target, o) {
+      if (target !== 0x8e22) return this.fail(GL.INVALID_ENUM);
+      if (o && !own(this, o, WebGLTransformFeedback)) return;
+      const f = this.feedback[glKey];
+      if (o?.[glKey].deleted || (f.active && !f.paused)) return this.fail(GL.INVALID_OPERATION);
+      this.feedback = o ?? this.plainFeedback;
+      if (o) o[glKey].bound = true;
+    },
+    beginTransformFeedback(mode) {
+      const f = this.feedback[glKey], p = this.program?.[glKey];
+      if (mode !== GL.POINTS && mode !== GL.LINES && mode !== GL.TRIANGLES) return this.fail(GL.INVALID_ENUM);
+      const needed = !p ? 0 : p.captureMode === 0x8c8d ? p.captured.length : 1;
+      if (f.active || !p?.captured.length || f.buffers.slice(0, needed).some((x) => !x)) return this.fail(GL.INVALID_OPERATION);
+      Object.assign(f, { active: true, paused: false, mode, program: this.program, written: [0, 0, 0, 0] });
+    },
+    endTransformFeedback() { const f = this.feedback[glKey]; if (!f.active) return this.fail(GL.INVALID_OPERATION); f.active = f.paused = false; f.program = null; },
+    pauseTransformFeedback() { const f = this.feedback[glKey]; if (!f.active || f.paused) return this.fail(GL.INVALID_OPERATION); f.paused = true; },
+    resumeTransformFeedback() { const f = this.feedback[glKey]; if (!f.active || !f.paused || f.program !== this.program) return this.fail(GL.INVALID_OPERATION); f.paused = false; },
+    transformFeedbackVaryings(o, names, mode) {
+      if (!own(this, o, WebGLProgram)) return;
+      if (mode !== 0x8c8c && mode !== 0x8c8d) return this.fail(GL.INVALID_ENUM);
+      const list = [...names].map(String);
+      if (mode === 0x8c8d && list.length > 4) return this.fail(GL.INVALID_VALUE);
+      o[glKey].captureNext = [list, mode];
+    },
+    getTransformFeedbackVarying(o, i) { if (!own(this, o, WebGLProgram)) return null; const x = o[glKey].captured[i]; return x ? makeInfo(window.WebGLActiveInfo, x.name, Math.max(1, x.len), x.type) : this.fail(GL.INVALID_VALUE); },
+    getUniformIndices(o, names) { if (!own(this, o, WebGLProgram)) return null; const p = o[glKey], all = [...p.uniforms, ...p.members]; return [...names].map((n) => { const i = all.findIndex((u) => u.name === n || (u.len && u.name + "[0]" === n)); return i < 0 ? 0xffffffff : i; }); },
+    getActiveUniforms(o, list, name) {
+      if (!own(this, o, WebGLProgram)) return null;
+      const p = o[glKey], all = [...p.uniforms, ...p.members], picked = [...list].map((i) => all[i]);
+      if (picked.some((u) => !u)) return this.fail(GL.INVALID_VALUE);
+      const get = { 0x8a37: (u) => u.type, 0x8a38: (u) => Math.max(1, u.len), 0x8a3a: (u) => u.block, 0x8a3b: (u) => u.offset, 0x8a3c: (u) => u.arrayStride, 0x8a3d: (u) => u.matrixStride, 0x8a3e: (u) => u.byRows }[name];
+      return get ? picked.map(get) : this.fail(GL.INVALID_ENUM);
+    },
+    getUniformBlockIndex(o, name) { if (!own(this, o, WebGLProgram)) return 0xffffffff; const i = o[glKey].blocks.findIndex((x) => x.name === name || x.name === name + "[0]"); return i < 0 ? 0xffffffff : i; },
+    getActiveUniformBlockParameter(o, i, name) {
+      if (!own(this, o, WebGLProgram)) return null;
+      const p = o[glKey], x = p.blocks[i];
+      if (!x) return this.fail(GL.INVALID_VALUE);
+      const inside = p.members.flatMap((u, k) => (u.block === i ? [k + p.uniforms.length] : []));
+      const map = { 0x8a3f: x.binding, 0x8a40: x.size, 0x8a42: inside.length, 0x8a43: new Uint32Array(inside), 0x8a44: x.inVertex, 0x8a46: x.inFragment };
+      return map[name] ?? this.fail(GL.INVALID_ENUM);
+    },
+    getActiveUniformBlockName(o, i) { return !own(this, o, WebGLProgram) ? null : o[glKey].blocks[i]?.name ?? this.fail(GL.INVALID_VALUE); },
+    uniformBlockBinding(o, i, binding) { if (!own(this, o, WebGLProgram)) return; const x = o[glKey].blocks[i]; if (!x || binding < 0 || binding >= 24) return this.fail(GL.INVALID_VALUE); x.binding = binding; },
+    getSupportedExtensions() { return ["EXT_color_buffer_float", "EXT_color_buffer_half_float", "EXT_float_blend", "OES_texture_float_linear", "WEBGL_lose_context"]; },
+    getShaderPrecisionFormat(shader, kind) { return shader !== GL.VERTEX_SHADER && shader !== GL.FRAGMENT_SHADER || !(kind >= GL.LOW_FLOAT && kind <= GL.HIGH_INT) ? this.fail(GL.INVALID_ENUM) : kind <= GL.HIGH_FLOAT ? makeInfo(window.WebGLShaderPrecisionFormat, 127, 127, 23) : makeInfo(window.WebGLShaderPrecisionFormat, 31, 30, 0); },
+    getParameter(name) {
+      if (name in this.bound && name !== 0x8a11 && name !== 0x8c8e) return this.fail(GL.INVALID_ENUM);
+      const f = this.feedback[glKey];
+      switch (name) {
+        case GL.VERSION: return "WebGL 2.0 (BrowserZig)"; case GL.SHADING_LANGUAGE_VERSION: return "WebGL GLSL ES 3.00 (BrowserZig)";
+        case 0x88ed: return this.bound[0x88eb]; case 0x88ef: return this.bound[0x88ec]; case 0x8f36: return this.bound[name]; case 0x8f37: return this.bound[name]; case 0x8a28: return this.bound[0x8a11]; case 0x8c8f: return this.bound[0x8c8e];
+        case 0x806a: return this.units[this.unit][0x806f]; case 0x8c1d: return this.units[this.unit][0x8c1a]; case 0x8919: return this.units[this.unit].sampler ?? null;
+        case 0x8caa: return this.reading; case 0x0c02: return this.reading ? this.reading[glKey].read : this.readPoint; case 0x8c89: return !!this.enabled[name];
+        case 0x8825: case 0x8826: case 0x8827: case 0x8828: { const i = name - 0x8825; return this.framebuffer ? this.framebuffer[glKey].draws[i] : i ? this.fail(GL.INVALID_ENUM) : this.drawPoint; }
+        case 0x8e25: return this.feedback === this.plainFeedback ? null : this.feedback; case 0x8e24: return f.active; case 0x8e23: return f.paused;
+        case 0x8073: return 512; case 0x88ff: return 1024; case 0x84fd: return 1000; case 0x8824: case 0x8cdf: case 0x8d57: return 4;
+        case 0x8b4a: case 0x8b49: return 4096; case 0x8b4b: return 60; case 0x9122: return 64; case 0x9125: return 60; case 0x8904: return -8; case 0x8905: return 7;
+        case 0x8a2b: case 0x8a2d: return 12; case 0x8a2e: case 0x8a2f: return 24; case 0x8a30: return 16384; case 0x8a31: case 0x8a33: return 4096 + 12 * 4096; case 0x8a34: return 256;
+        case 0x8c8a: return 64; case 0x8c8b: return 4; case 0x8c80: return 4; case 0x80e8: case 0x80e9: return 1 << 20; case 0x8d6b: return 0xffffffff; case 0x9111: return 0;
+        case GL.IMPLEMENTATION_COLOR_READ_FORMAT: { const s = this.source(); return s ? (s.kind === 3 ? 0x8d99 : GL.RGBA) : null; }
+        case GL.IMPLEMENTATION_COLOR_READ_TYPE: { const s = this.source(); return s ? [GL.UNSIGNED_BYTE, GL.UNSIGNED_BYTE, GL.FLOAT, isUnsignedFormat.has(s.format.internal) ? GL.UNSIGNED_INT : GL.INT][s.kind] : null; }
+      }
+      return glMethods.getParameter.call(this, name);
+    },
+  });
+  const stacked = (g, to, source, w, h, d) => {
+    const image = unpackImage(g, to, source, w, h * d);
+    return image && { ...image, height: h, depth: d };
+  };
+  const extras = "READ_BUFFER c02 UNPACK_ROW_LENGTH cf2 UNPACK_SKIP_ROWS cf3 UNPACK_SKIP_PIXELS cf4 PACK_ROW_LENGTH d02 PACK_SKIP_ROWS d03 PACK_SKIP_PIXELS d04 COLOR 1800 DEPTH 1801 STENCIL 1802 RED 1903 RGB8 8051 RGBA8 8058 RGB10_A2 8059 TEXTURE_BINDING_3D 806a UNPACK_SKIP_IMAGES 806d UNPACK_IMAGE_HEIGHT 806e TEXTURE_3D 806f TEXTURE_WRAP_R 8072 MAX_3D_TEXTURE_SIZE 8073 UNSIGNED_INT_2_10_10_10_REV 8368 MAX_ELEMENTS_VERTICES 80e8 MAX_ELEMENTS_INDICES 80e9 TEXTURE_MIN_LOD 813a TEXTURE_MAX_LOD 813b TEXTURE_BASE_LEVEL 813c TEXTURE_MAX_LEVEL 813d MIN 8007 MAX 8008 DEPTH_COMPONENT24 81a6 MAX_TEXTURE_LOD_BIAS 84fd TEXTURE_COMPARE_MODE 884c TEXTURE_COMPARE_FUNC 884d CURRENT_QUERY 8865 QUERY_RESULT 8866 QUERY_RESULT_AVAILABLE 8867 STREAM_READ 88e1 STREAM_COPY 88e2 STATIC_READ 88e5 STATIC_COPY 88e6 DYNAMIC_READ 88e9 DYNAMIC_COPY 88ea MAX_DRAW_BUFFERS 8824 DRAW_BUFFER0 8825 DRAW_BUFFER1 8826 DRAW_BUFFER2 8827 DRAW_BUFFER3 8828 DRAW_BUFFER4 8829 DRAW_BUFFER5 882a DRAW_BUFFER6 882b DRAW_BUFFER7 882c DRAW_BUFFER8 882d DRAW_BUFFER9 882e DRAW_BUFFER10 882f DRAW_BUFFER11 8830 DRAW_BUFFER12 8831 DRAW_BUFFER13 8832 DRAW_BUFFER14 8833 DRAW_BUFFER15 8834 MAX_FRAGMENT_UNIFORM_COMPONENTS 8b49 MAX_VERTEX_UNIFORM_COMPONENTS 8b4a SAMPLER_3D 8b5f SAMPLER_2D_SHADOW 8b62 FRAGMENT_SHADER_DERIVATIVE_HINT 8b8b PIXEL_PACK_BUFFER 88eb PIXEL_UNPACK_BUFFER 88ec PIXEL_PACK_BUFFER_BINDING 88ed PIXEL_UNPACK_BUFFER_BINDING 88ef FLOAT_MAT2x3 8b65 FLOAT_MAT2x4 8b66 FLOAT_MAT3x2 8b67 FLOAT_MAT3x4 8b68 FLOAT_MAT4x2 8b69 FLOAT_MAT4x3 8b6a SRGB 8c40 SRGB8 8c41 SRGB8_ALPHA8 8c43 COMPARE_REF_TO_TEXTURE 884e RGBA32F 8814 RGB32F 8815 RGBA16F 881a RGB16F 881b VERTEX_ATTRIB_ARRAY_INTEGER 88fd MAX_ARRAY_TEXTURE_LAYERS 88ff MIN_PROGRAM_TEXEL_OFFSET 8904 MAX_PROGRAM_TEXEL_OFFSET 8905 MAX_VARYING_COMPONENTS 8b4b TEXTURE_2D_ARRAY 8c1a TEXTURE_BINDING_2D_ARRAY 8c1d R11F_G11F_B10F 8c3a UNSIGNED_INT_10F_11F_11F_REV 8c3b RGB9_E5 8c3d UNSIGNED_INT_5_9_9_9_REV 8c3e TRANSFORM_FEEDBACK_BUFFER_MODE 8c7f MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS 8c80 TRANSFORM_FEEDBACK_VARYINGS 8c83 TRANSFORM_FEEDBACK_BUFFER_START 8c84 TRANSFORM_FEEDBACK_BUFFER_SIZE 8c85 TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN 8c88 RASTERIZER_DISCARD 8c89 MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS 8c8a MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS 8c8b INTERLEAVED_ATTRIBS 8c8c SEPARATE_ATTRIBS 8c8d TRANSFORM_FEEDBACK_BUFFER 8c8e TRANSFORM_FEEDBACK_BUFFER_BINDING 8c8f RGBA32UI 8d70 RGB32UI 8d71 RGBA16UI 8d76 RGB16UI 8d77 RGBA8UI 8d7c RGB8UI 8d7d RGBA32I 8d82 RGB32I 8d83 RGBA16I 8d88 RGB16I 8d89 RGBA8I 8d8e RGB8I 8d8f RED_INTEGER 8d94 RGB_INTEGER 8d98 RGBA_INTEGER 8d99 SAMPLER_2D_ARRAY 8dc1 SAMPLER_2D_ARRAY_SHADOW 8dc4 SAMPLER_CUBE_SHADOW 8dc5 UNSIGNED_INT_VEC2 8dc6 UNSIGNED_INT_VEC3 8dc7 UNSIGNED_INT_VEC4 8dc8 INT_SAMPLER_2D 8dca INT_SAMPLER_3D 8dcb INT_SAMPLER_CUBE 8dcc INT_SAMPLER_2D_ARRAY 8dcf UNSIGNED_INT_SAMPLER_2D 8dd2 UNSIGNED_INT_SAMPLER_3D 8dd3 UNSIGNED_INT_SAMPLER_CUBE 8dd4 UNSIGNED_INT_SAMPLER_2D_ARRAY 8dd7 DEPTH_COMPONENT32F 8cac DEPTH32F_STENCIL8 8cad FLOAT_32_UNSIGNED_INT_24_8_REV 8dad FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING 8210 FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE 8211 FRAMEBUFFER_ATTACHMENT_RED_SIZE 8212 FRAMEBUFFER_ATTACHMENT_GREEN_SIZE 8213 FRAMEBUFFER_ATTACHMENT_BLUE_SIZE 8214 FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE 8215 FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE 8216 FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE 8217 FRAMEBUFFER_DEFAULT 8218 UNSIGNED_INT_24_8 84fa DEPTH24_STENCIL8 88f0 UNSIGNED_NORMALIZED 8c17 DRAW_FRAMEBUFFER_BINDING 8ca6 READ_FRAMEBUFFER 8ca8 DRAW_FRAMEBUFFER 8ca9 READ_FRAMEBUFFER_BINDING 8caa RENDERBUFFER_SAMPLES 8cab FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER 8cd4 MAX_COLOR_ATTACHMENTS 8cdf COLOR_ATTACHMENT1 8ce1 COLOR_ATTACHMENT2 8ce2 COLOR_ATTACHMENT3 8ce3 COLOR_ATTACHMENT4 8ce4 COLOR_ATTACHMENT5 8ce5 COLOR_ATTACHMENT6 8ce6 COLOR_ATTACHMENT7 8ce7 COLOR_ATTACHMENT8 8ce8 COLOR_ATTACHMENT9 8ce9 COLOR_ATTACHMENT10 8cea COLOR_ATTACHMENT11 8ceb COLOR_ATTACHMENT12 8cec COLOR_ATTACHMENT13 8ced COLOR_ATTACHMENT14 8cee COLOR_ATTACHMENT15 8cef FRAMEBUFFER_INCOMPLETE_MULTISAMPLE 8d56 MAX_SAMPLES 8d57 HALF_FLOAT 140b RG 8227 RG_INTEGER 8228 R8 8229 RG8 822b RGB10_A2UI 906f R16F 822d R32F 822e RG16F 822f RG32F 8230 R8I 8231 R8UI 8232 R16I 8233 R16UI 8234 R32I 8235 R32UI 8236 RG8I 8237 RG8UI 8238 RG16I 8239 RG16UI 823a RG32I 823b RG32UI 823c VERTEX_ARRAY_BINDING 85b5 R8_SNORM 8f94 RG8_SNORM 8f95 RGB8_SNORM 8f96 RGBA8_SNORM 8f97 SIGNED_NORMALIZED 8f9c COPY_READ_BUFFER 8f36 COPY_WRITE_BUFFER 8f37 COPY_READ_BUFFER_BINDING 8f36 COPY_WRITE_BUFFER_BINDING 8f37 UNIFORM_BUFFER 8a11 UNIFORM_BUFFER_BINDING 8a28 UNIFORM_BUFFER_START 8a29 UNIFORM_BUFFER_SIZE 8a2a MAX_VERTEX_UNIFORM_BLOCKS 8a2b MAX_FRAGMENT_UNIFORM_BLOCKS 8a2d MAX_COMBINED_UNIFORM_BLOCKS 8a2e MAX_UNIFORM_BUFFER_BINDINGS 8a2f MAX_UNIFORM_BLOCK_SIZE 8a30 MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS 8a31 MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS 8a33 UNIFORM_BUFFER_OFFSET_ALIGNMENT 8a34 ACTIVE_UNIFORM_BLOCKS 8a36 UNIFORM_TYPE 8a37 UNIFORM_SIZE 8a38 UNIFORM_BLOCK_INDEX 8a3a UNIFORM_OFFSET 8a3b UNIFORM_ARRAY_STRIDE 8a3c UNIFORM_MATRIX_STRIDE 8a3d UNIFORM_IS_ROW_MAJOR 8a3e UNIFORM_BLOCK_BINDING 8a3f UNIFORM_BLOCK_DATA_SIZE 8a40 UNIFORM_BLOCK_ACTIVE_UNIFORMS 8a42 UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES 8a43 UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER 8a44 UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER 8a46 INVALID_INDEX ffffffff MAX_VERTEX_OUTPUT_COMPONENTS 9122 MAX_FRAGMENT_INPUT_COMPONENTS 9125 MAX_SERVER_WAIT_TIMEOUT 9111 OBJECT_TYPE 9112 SYNC_CONDITION 9113 SYNC_STATUS 9114 SYNC_FLAGS 9115 SYNC_FENCE 9116 SYNC_GPU_COMMANDS_COMPLETE 9117 UNSIGNALED 9118 SIGNALED 9119 ALREADY_SIGNALED 911a TIMEOUT_EXPIRED 911b CONDITION_SATISFIED 911c WAIT_FAILED 911d SYNC_FLUSH_COMMANDS_BIT 1 VERTEX_ATTRIB_ARRAY_DIVISOR 88fe ANY_SAMPLES_PASSED 8c2f ANY_SAMPLES_PASSED_CONSERVATIVE 8d6a SAMPLER_BINDING 8919 INT_2_10_10_10_REV 8d9f TRANSFORM_FEEDBACK 8e22 TRANSFORM_FEEDBACK_PAUSED 8e23 TRANSFORM_FEEDBACK_ACTIVE 8e24 TRANSFORM_FEEDBACK_BINDING 8e25 TEXTURE_IMMUTABLE_FORMAT 912f TEXTURE_IMMUTABLE_LEVELS 82df MAX_ELEMENT_INDEX 8d6b".split(" ");
+  const GL2 = { ...GL, TIMEOUT_IGNORED: -1, MAX_CLIENT_WAIT_TIMEOUT_WEBGL: 0x9247 };
+  for (let i = 0; i < extras.length; i += 2) GL2[extras[i]] = parseInt(extras[i + 1], 16);
+  const takesFloats = /^(uniform\d|uniformM|vertexAttrib\d|clear[CDS]|clearBufferfi|depthRange|blendColor|sampleCoverage|lineWidth|polygonOffset|texParameterf|samplerParameterf)/;
+  const whenLost = { getError: () => 0, isContextLost: () => true, getContextAttributes: () => null, checkFramebufferStatus: () => GL.FRAMEBUFFER_UNSUPPORTED, getAttribLocation: () => -1, getFragDataLocation: () => -1, clientWaitSync: () => 0x911d, getUniformBlockIndex: () => 0xffffffff };
+  const defineContext = (name, constants, methods) => {
+    const c = glClass(name);
+    for (const o of [c, c.prototype]) for (const k in constants) Object.defineProperty(o, k, { value: constants[k], enumerable: true });
+    for (const k in methods) {
+      const f = methods[k], lost = whenLost[k] ?? (/^is/.test(k) ? () => false : /^(get|create|fence)/.test(k) ? () => null : () => {}), whole = !takesFloats.test(k);
+      const method = { [k](...a) {
+        const g = this[glKey];
+        if (!g) throw new TypeError("Illegal invocation");
+        if (a.length < f.length) throw new TypeError(`Failed to execute '${k}' on '${name}': ${f.length} arguments required, but only ${a.length} present.`);
+        if (g.lost && k !== "getExtension") { if (k === "getError" && g.error) return f.call(g); return lost(); }
+        if (whole) for (let i = 0; i < a.length; i++) if (typeof a[i] === "number" && !Number.isInteger(a[i])) a[i] = Number.isFinite(a[i]) ? Math.trunc(a[i]) : 0;
+        return f.apply(g, a);
+      } }[k];
+      Object.defineProperty(method, "length", { value: f.length, configurable: true });
+      Object.defineProperty(c.prototype, k, { value: method, writable: true, configurable: true, enumerable: true });
+    }
+    for (const [k, get] of [["canvas", (g) => g.canvas], ["drawingBufferWidth", (g) => { g.resize(); return g.width; }], ["drawingBufferHeight", (g) => { g.resize(); return g.height; }]]) Object.defineProperty(c.prototype, k, { configurable: true, enumerable: true, get() { return get(this[glKey]); } });
+    return c;
+  };
+  const WebGLRenderingContext = defineContext("WebGLRenderingContext", GL, glMethods);
+  const WebGL2RenderingContext = defineContext("WebGL2RenderingContext", GL2, { ...glMethods, ...newMethods });
   const glContexts = new WeakMap();
   flushGl = (canvas) => glContexts.get(canvas)?.present();
-  createWebgl = (canvas, options) => {
+  createWebgl = (canvas, options, two) => {
     const pick = (k, d) => (options && typeof options === "object" && options[k] !== undefined ? !!options[k] : d);
-    const g = new GlState(canvas, { alpha: pick("alpha", true), antialias: false, depth: pick("depth", true), desynchronized: false, failIfMajorPerformanceCaveat: false, powerPreference: "default", premultipliedAlpha: pick("premultipliedAlpha", true), preserveDrawingBuffer: pick("preserveDrawingBuffer", false), stencil: pick("stencil", false), xrCompatible: false });
     if (options?.failIfMajorPerformanceCaveat) return null;
+    const g = new GlState(canvas, { alpha: pick("alpha", true), antialias: false, depth: pick("depth", true), desynchronized: false, failIfMajorPerformanceCaveat: false, powerPreference: "default", premultipliedAlpha: pick("premultipliedAlpha", true), preserveDrawingBuffer: pick("preserveDrawingBuffer", false), stencil: pick("stencil", false), xrCompatible: false }, two);
     glContexts.set(canvas, g);
-    return makeGl(WebGLRenderingContext, g);
+    return makeGl(two ? WebGL2RenderingContext : WebGLRenderingContext, g);
   };
-
   }
 
   return {

@@ -13,7 +13,7 @@ const Color = @Vector(4, f32);
 const Drawing = @This();
 
 pub const Stencil = extern struct { func: f64, ref: f64, read: f64, write: f64, fail: f64, depth_fail: f64, pass: f64 };
-pub const Attribute = extern struct { enabled: f64, size: f64, type: f64, normalized: f64, stride: f64, offset: f64, value: [4]f64, divisor: f64, unused: f64 };
+pub const Attribute = extern struct { enabled: f64, size: f64, type: f64, normalized: f64, stride: f64, offset: f64, value: [4]f64, divisor: f64, whole: f64 };
 
 pub const State = extern struct {
     mode: f64,
@@ -43,9 +43,13 @@ pub const State = extern struct {
     offset_units: f64,
     line_width: f64,
     instances: f64,
-    unused: [6]f64,
+    ignores_fragments: f64,
+    restarts: f64,
+    unused: [4]f64,
     attributes: [16]Attribute,
 };
+
+pub const Target = struct { data: []u8, format: Texture.Format, channels: u4 };
 
 const Point = struct { x: f64, y: f64, z: f32, w: f32, values: []f32 };
 const Rect = struct { left: i32, bottom: i32, right: i32, top: i32 };
@@ -56,7 +60,12 @@ program: *Program,
 state: State,
 buffers: [16][]const u8,
 indices: []const u8,
-color: []u8,
+targets: [4]?Target,
+blocks: []const []const u8 = &.{},
+captured: std.ArrayList(f32) = .empty,
+passed: u32 = 0,
+primitives: u32 = 0,
+provoking: []const f32 = &.{},
 depth: []align(4) u8,
 stencil: []u8,
 textures: []const ?Texture,
@@ -89,29 +98,61 @@ fn component(kind: u32, bytes: []const u8, normalized: bool) f32 {
             const x: f32 = @floatFromInt(std.mem.readInt(T, bytes[0..@sizeOf(T)], .little));
             return if (normalized) @max(-1, x / @as(f32, @floatFromInt(std.math.maxInt(T)))) else x;
         },
+        inline 0x1404, 0x1405 => |k| {
+            const T = if (k == 0x1404) i32 else u32;
+            const x: f64 = @floatFromInt(std.mem.readInt(T, bytes[0..4], .little));
+            return @floatCast(if (normalized) @max(-1, x / @as(f64, std.math.maxInt(T))) else x);
+        },
+        0x140B => return @as(f16, @bitCast(std.mem.readInt(u16, bytes[0..2], .little))),
         else => return @bitCast(std.mem.readInt(u32, bytes[0..4], .little)),
     }
 }
 
+fn wholeComponent(kind: u32, bytes: []const u8) f32 {
+    const x: i32 = switch (kind) {
+        0x1400 => @as(i8, @bitCast(bytes[0])),
+        0x1401 => bytes[0],
+        0x1402 => std.mem.readInt(i16, bytes[0..2], .little),
+        0x1403 => std.mem.readInt(u16, bytes[0..2], .little),
+        else => std.mem.readInt(i32, bytes[0..4], .little),
+    };
+    return @bitCast(x);
+}
+
+fn packedComponents(word: u32, is_signed: bool, normalized: bool) [4]f32 {
+    var out: [4]f32 = undefined;
+    for (&out, [_]u5{ 0, 10, 20, 30 }) |*o, shift| {
+        const bits: u5 = if (shift == 30) 2 else 10;
+        const raw = word << (31 - (shift + bits - 1));
+        const x: f32 = if (is_signed) @floatFromInt(@as(i32, @bitCast(raw)) >> (31 - bits + 1)) else @floatFromInt(raw >> (31 - bits + 1));
+        const most: f32 = @floatFromInt((@as(u32, 1) << (if (is_signed) bits - 1 else bits)) - 1);
+        o.* = if (normalized) @max(-1, x / most) else x;
+    }
+    return out;
+}
+
 fn fetch(d: *const Drawing, slot: usize, index: u64) [4]f32 {
     const a = d.state.attributes[slot];
-    var out: [4]f32 = .{ 0, 0, 0, 1 };
+    const is_whole = isOn(a.whole);
+    var out: [4]f32 = .{ 0, 0, 0, if (is_whole) @bitCast(@as(i32, 1)) else 1 };
     if (!isOn(a.enabled)) {
-        for (&out, a.value) |*o, v| o.* = @floatCast(v);
+        for (&out, a.value) |*o, v| o.* = if (is_whole) @bitCast(@as(u32, @truncate(@as(u64, @bitCast(@as(i64, @intFromFloat(std.math.clamp(v, -2147483648, 4294967295)))))))) else @floatCast(v);
         return out;
     }
     const kind: u32 = @intCast(int(a.type));
     const width: u64 = switch (kind) {
         0x1400, 0x1401 => 1,
-        0x1402, 0x1403 => 2,
+        0x1402, 0x1403, 0x140B => 2,
         else => 4,
     };
-    const size: u64 = @intCast(int(a.size));
+    const is_packed = kind == 0x8368 or kind == 0x8D9F;
+    const size: u64 = if (is_packed) 1 else @intCast(int(a.size));
     const stride: u64 = if (a.stride == 0) size * width else @intCast(int(a.stride));
     const from = @as(u64, @intCast(int(a.offset))) + index * stride;
     const bytes = d.buffers[slot];
-    if (from + size * width > bytes.len) return .{ 0, 0, 0, 1 };
-    for (0..@intCast(size)) |i| out[i] = component(kind, bytes[@intCast(from + i * width)..], isOn(a.normalized));
+    if (from + size * width > bytes.len) return out;
+    if (is_packed) return packedComponents(std.mem.readInt(u32, bytes[@intCast(from)..][0..4], .little), kind == 0x8D9F, isOn(a.normalized));
+    for (0..@intCast(size)) |i| out[i] = if (is_whole) wholeComponent(kind, bytes[@intCast(from + i * width)..]) else component(kind, bytes[@intCast(from + i * width)..], isOn(a.normalized));
     return out;
 }
 
@@ -142,12 +183,31 @@ pub fn run(d: *Drawing, values: []const f32) Allocator.Error!void {
             regs[x + i] = v;
         };
     };
-    d.fragment = .{ .regs = p.regs[1], .textures = d.textures };
+    for (p.members.items) |m| {
+        const bytes = if (m.block < d.blocks.len) d.blocks[m.block] else "";
+        const each = @as(usize, m.type.cols) * m.type.rows;
+        for (0..m.type.size()) |i| {
+            const col = i % each / m.type.rows;
+            const row = i % m.type.rows;
+            const place = if (m.type.cols == 1) row * 4 else if (m.by_rows) row * 16 + col * 4 else col * 16 + row * 4;
+            const from = m.offset + i / each * m.array_stride + place;
+            const word: u32 = if (from + 4 <= bytes.len) std.mem.readInt(u32, bytes[from..][0..4], .little) else 0;
+            const v: V = @splat(if (m.type.base == .bool) (if (word != 0) 1 else 0) else @bitCast(word));
+            for (m.regs, p.regs) |r, regs| if (r) |x| {
+                regs[x + i] = v;
+            };
+        }
+    }
+    d.fragment = .{ .regs = p.regs[1], .textures = d.textures, .lookups = p.stages[1].lookups.items };
     const count: usize = @intCast(int(s.count));
     const list = try d.arena.alloc(u32, count);
     var highest: u32 = 0;
     for (list, 0..) |*x, i| {
         x.* = d.indexAt(i) orelse return;
+        if (isOn(s.restarts) and d.state.index_size > 0 and x.* == @as(u32, restart) >> @intCast(32 - 8 * @max(1, @as(u6, @intCast(int(s.index_size)))))) {
+            x.* = restart;
+            continue;
+        }
         highest = @max(highest, x.*);
     }
     if (count == 0 or highest > 1 << 24) return;
@@ -155,17 +215,23 @@ pub fn run(d: *Drawing, values: []const f32) Allocator.Error!void {
     @memset(slots, std.math.maxInt(u32));
     var unique: std.ArrayList(u32) = .empty;
     for (list) |*x| {
+        if (x.* == restart) continue;
         if (slots[x.*] == std.math.maxInt(u32)) {
             slots[x.*] = @intCast(unique.items.len);
             try unique.append(d.arena, x.*);
         }
         x.* = slots[x.*];
     }
-    d.stride = 5 + p.varyings.items.len;
+    d.stride = 5 + p.varyings.items.len + p.captures.items.len;
     d.shaded = try d.arena.alloc(f32, unique.items.len * d.stride);
     for (0..@intCast(int(s.instances))) |instance| {
         d.shade(unique.items, instance);
-        try d.assemble(list);
+        var from: usize = 0;
+        while (from < list.len) {
+            const end = std.mem.findScalarPos(u32, list, from, restart) orelse list.len;
+            try d.assemble(list[from..end]);
+            from = end + 1;
+        }
     }
 }
 
@@ -179,10 +245,16 @@ fn shade(d: *Drawing, vertices: []const u32, instance: usize) void {
     const p = d.program;
     const regs = p.regs[0];
     const stage = &p.stages[0];
-    var machine: Machine = .{ .regs = regs, .textures = d.textures };
+    var machine: Machine = .{ .regs = regs, .textures = d.textures, .lookups = stage.lookups.items };
+    if (stage.modern) regs[stage.instance_id] = @splat(@bitCast(@as(u32, @intCast(instance))));
     var from: usize = 0;
     while (from < vertices.len) : (from += lanes) {
         const batch = vertices[from..@min(vertices.len, from + lanes)];
+        if (stage.modern) {
+            var ids: [lanes]u32 = @splat(0);
+            @memcpy(ids[0..batch.len], batch);
+            regs[stage.vertex_id] = @bitCast(ids);
+        }
         var slot: usize = 0;
         for (p.attributes.items) |a| for (0..a.type.cols) |col| {
             const divisor = int(d.state.attributes[slot].divisor);
@@ -198,7 +270,8 @@ fn shade(d: *Drawing, vertices: []const u32, instance: usize) void {
         @memset(regs[stage.position..][0..4], @splat(0));
         machine.run(stage.code.items);
         for (0..d.stride) |k| {
-            const column: [lanes]f32 = regs[if (k < 4) stage.position + k else if (k == 4) stage.point_size else p.varyings.items[k - 5][0]];
+            const varyings = p.varyings.items;
+            const column: [lanes]f32 = regs[if (k < 4) stage.position + k else if (k == 4) stage.point_size else if (k - 5 < varyings.len) varyings[k - 5].from else p.captures.items[k - 5 - varyings.len]];
             for (0..batch.len) |i| d.shaded[(from + i) * d.stride + k] = column[i];
         }
     }
@@ -217,6 +290,7 @@ fn assemble(d: *Drawing, list: []const u32) Allocator.Error!void {
             while (i + 1 < n) : (i += 2) try d.drawLine(list[i], list[i + 1]);
         },
         2, 3 => |mode| {
+            if (n < 2) return;
             for (1..@max(1, n)) |i| try d.drawLine(list[i - 1], list[i]);
             if (mode == 2 and n > 1) try d.drawLine(list[n - 1], list[0]);
         },
@@ -227,6 +301,17 @@ fn assemble(d: *Drawing, list: []const u32) Allocator.Error!void {
         5 => for (2..@max(2, n)) |i| if (i % 2 == 0) try d.drawTriangle(list[i - 2], list[i - 1], list[i]) else try d.drawTriangle(list[i - 1], list[i - 2], list[i]),
         else => for (2..@max(2, n)) |i| try d.drawTriangle(list[0], list[i - 1], list[i]),
     }
+}
+
+const restart = std.math.maxInt(u32);
+
+fn begin(d: *Drawing, vertices: []const []const f32) Allocator.Error!bool {
+    _ = d.temporary.reset(.retain_capacity);
+    d.provoking = vertices[vertices.len - 1][5..];
+    d.primitives += 1;
+    const count = d.program.captures.items.len;
+    if (count > 0) for (vertices) |v| try d.captured.appendSlice(d.arena, v[v.len - count ..]);
+    return !isOn(d.state.ignores_fragments);
 }
 
 const planes = 7;
@@ -253,8 +338,8 @@ fn between(d: *Drawing, a: []const f32, b: []const f32, t: f32) Allocator.Error!
 fn project(d: *Drawing, v: []const f32) Allocator.Error!Point {
     const s = &d.state;
     const w = 1 / v[3];
-    const values = try d.temporary.allocator().alloc(f32, d.stride - 5);
-    for (values, v[5..]) |*o, x| o.* = x * w;
+    const values = try d.temporary.allocator().alloc(f32, d.program.varyings.items.len);
+    for (values, v[5..][0..values.len]) |*o, x| o.* = x * w;
     const near = s.depth_range[0];
     return .{
         .x = s.viewport[0] + (@as(f64, v[0] * w) + 1) * s.viewport[2] / 2,
@@ -266,7 +351,7 @@ fn project(d: *Drawing, v: []const f32) Allocator.Error!Point {
 }
 
 fn drawTriangle(d: *Drawing, a: u32, b: u32, c: u32) Allocator.Error!void {
-    _ = d.temporary.reset(.retain_capacity);
+    if (!try d.begin(&.{ d.vertex(a), d.vertex(b), d.vertex(c) })) return;
     var polygon: [3 + planes][]const f32 = undefined;
     polygon[0..3].* = .{ d.vertex(a), d.vertex(b), d.vertex(c) };
     for (polygon[0..3]) |v| for (v[0..4]) |x| if (!std.math.isFinite(x)) return;
@@ -325,7 +410,7 @@ fn drawTriangle(d: *Drawing, a: u32, b: u32, c: u32) Allocator.Error!void {
 }
 
 fn drawLine(d: *Drawing, from: u32, to: u32) Allocator.Error!void {
-    _ = d.temporary.reset(.retain_capacity);
+    if (!try d.begin(&.{ d.vertex(from), d.vertex(to) })) return;
     const a = d.vertex(from);
     const b = d.vertex(to);
     for (a[0..4], b[0..4]) |x, y| if (!std.math.isFinite(x) or !std.math.isFinite(y)) return;
@@ -355,7 +440,7 @@ fn drawLine(d: *Drawing, from: u32, to: u32) Allocator.Error!void {
 }
 
 fn drawPoint(d: *Drawing, v: []const f32) Allocator.Error!void {
-    _ = d.temporary.reset(.retain_capacity);
+    if (!try d.begin(&.{v})) return;
     if (!(v[3] > 0)) return;
     for (v[0..3]) |x| if (!(@abs(x) <= v[3])) return;
     const size = std.math.clamp(v[4], 0, 1024);
@@ -441,7 +526,7 @@ fn fill(d: *Drawing, a: Point, second: Point, third: Point, front: bool, shift: 
     const regs = p.regs[1];
     const s = &d.state;
     const tests_depth = isOn(s.depth_test) and d.depth.len > 0;
-    const early = tests_depth and !isOn(s.stencil_test) and !stage.discards;
+    const early = tests_depth and !isOn(s.stencil_test) and !stage.discards and !stage.writes_depth;
     regs[stage.facing] = @splat(if (front) 1 else 0);
 
     var y = bottom & ~@as(i32, 3);
@@ -463,14 +548,14 @@ fn fill(d: *Drawing, a: Point, second: Point, third: Point, front: bool, shift: 
             if (!@reduce(.Or, cover)) continue;
             const wb = weights[1];
             const wc = weights[2];
-            const z = @max(@as(V, @splat(0)), @min(@as(V, @splat(1)), @as(V, @splat(a.z + shift)) + wb * @as(V, @splat(b.z - a.z)) + wc * @as(V, @splat(c.z - a.z))));
+            var z = @max(@as(V, @splat(0)), @min(@as(V, @splat(1)), @as(V, @splat(a.z + shift)) + wb * @as(V, @splat(b.z - a.z)) + wc * @as(V, @splat(c.z - a.z))));
             if (early) {
                 cover = both(cover, compare(int(s.depth_func), z, d.depthsAt(x, y, cover)));
                 if (!@reduce(.Or, cover)) continue;
             }
             const w = @as(V, @splat(a.w)) + wb * @as(V, @splat(b.w - a.w)) + wc * @as(V, @splat(c.w - a.w));
-            for (p.varyings.items, a.values, b.values, c.values) |r, va, vb, vc| {
-                regs[r[1]] = (@as(V, @splat(va)) + wb * @as(V, @splat(vb - va)) + wc * @as(V, @splat(vc - va))) / w;
+            for (p.varyings.items, a.values, b.values, c.values, d.provoking[0..p.varyings.items.len]) |r, va, vb, vc, raw| {
+                regs[r.to] = if (r.is_flat) @splat(raw) else (@as(V, @splat(va)) + wb * @as(V, @splat(vb - va)) + wc * @as(V, @splat(vc - va))) / w;
             }
             const cx = @as(V, @floatFromInt(px)) + @as(V, @splat(0.5));
             const cy = @as(V, @floatFromInt(py)) + @as(V, @splat(0.5));
@@ -479,8 +564,10 @@ fn fill(d: *Drawing, a: Point, second: Point, third: Point, front: bool, shift: 
                 regs[stage.point] = (cx - @as(V, @splat(q[0]))) / @as(V, @splat(q[2]));
                 regs[stage.point + 1] = @as(V, @splat(1)) - (cy - @as(V, @splat(q[1]))) / @as(V, @splat(q[2]));
             }
-            @memset(regs[stage.output..][0..4], @splat(0));
+            for (p.outputs.items) |o| @memset(regs[o.reg..][0..o.type.size()], @splat(0));
+            if (stage.writes_depth) regs[stage.fragment_depth] = z;
             d.fragment.run(stage.code.items);
+            if (stage.writes_depth) z = @max(@as(V, @splat(0)), @min(@as(V, @splat(1)), regs[stage.fragment_depth]));
             cover = both(cover, d.fragment.kept);
             if (!@reduce(.Or, cover)) continue;
             d.write(x, y, cover, z, front, tests_depth);
@@ -544,27 +631,75 @@ fn combine(equation: f64, a: Color, b: Color) Color {
     return switch (int(equation)) {
         0x800A => a - b,
         0x800B => b - a,
+        0x8007 => @min(a, b),
+        0x8008 => @max(a, b),
         else => a + b,
     };
+}
+
+fn blended(s: *const State, source: Color, target: Color, fixed: Color) Color {
+    const plain = [2]bool{ s.equations[0] < 0x8007 or s.equations[0] > 0x8008, s.equations[1] < 0x8007 or s.equations[1] > 0x8008 };
+    const one: Color = @splat(1);
+    var mixed = combine(s.equations[0], source * (if (plain[0]) factor(s.factors[0], source, target, fixed) else one), target * (if (plain[0]) factor(s.factors[1], source, target, fixed) else one));
+    mixed[3] = combine(s.equations[1], source * (if (plain[1]) factor(s.factors[2], source, target, fixed) else one), target * (if (plain[1]) factor(s.factors[3], source, target, fixed) else one))[3];
+    return mixed;
+}
+
+fn paint(d: *Drawing, t: Target, o: Program.Output, part: usize, on: [lanes]bool, x: i32, y: i32) void {
+    const s = &d.state;
+    const zero: Color = @splat(0);
+    const one: Color = @splat(1);
+    const scale: Color = @splat(255);
+    const regs = d.program.regs[1];
+    const is_whole = o.type.base != .float;
+    if (is_whole != (t.format == .whole)) return;
+    var channels: [4][lanes]f32 = .{ @splat(0), @splat(0), @splat(0), @splat(1) };
+    for (0..o.type.rows) |i| channels[i] = regs[o.reg + part * o.type.rows + i];
+    var fixed: Color = undefined;
+    inline for (0..4) |i| fixed[i] = @floatCast(s.blend_color[i]);
+    const size = t.format.size();
+    for (on, 0..) |covered, i| {
+        if (!covered) continue;
+        const to = d.at(x, y, i);
+        if ((to + 1) * size > t.data.len) continue;
+        var source: Color = .{ channels[0][i], channels[1][i], channels[2][i], channels[3][i] };
+        switch (t.format) {
+            .bytes, .srgb => {
+                source = @select(f32, source > zero, @select(f32, source < one, source, one), zero);
+                if (isOn(s.blend)) source = @max(zero, @min(one, blended(s, source, Texture.load(t.format, t.data, to), fixed)));
+                if (t.format == .srgb) for (0..3) |k| {
+                    const c: [4]f32 = source;
+                    var e = c;
+                    e[k] = Texture.encode(c[k]);
+                    source = e;
+                };
+                const bytes: [4]u8 = @as(@Vector(4, u8), @intFromFloat(@round(source * scale)));
+                for (t.data[to * 4 ..][0..4], bytes, 0..) |*p, v, k| if (t.channels >> @intCast(k) & 1 != 0) {
+                    p.* = v;
+                };
+            },
+            .wide, .whole => {
+                if (isOn(s.blend) and t.format == .wide) source = blended(s, source, Texture.load(.wide, t.data, to), fixed);
+                const words: [4]u32 = @bitCast(source);
+                for (std.mem.bytesAsSlice(u32, t.data[to * 16 ..][0..16]), words, 0..) |*p, v, k| if (t.channels >> @intCast(k) & 1 != 0) {
+                    p.* = v;
+                };
+            },
+            .depth => {},
+        }
+    }
 }
 
 fn write(d: *Drawing, x: i32, y: i32, cover: Mask, z: V, front: bool, tests_depth: bool) void {
     const s = &d.state;
     const depths = std.mem.bytesAsSlice(f32, d.depth);
-    const out = d.program.regs[1][d.program.stages[1].output..][0..4];
-    const on: [lanes]bool = cover;
+    var on: [lanes]bool = cover;
     const deep: [lanes]f32 = z;
-    const zero: Color = @splat(0);
-    const one: Color = @splat(1);
-    const scale: Color = @splat(255);
-    var fixed: Color = undefined;
-    inline for (0..4) |i| fixed[i] = @floatCast(s.blend_color[i]);
-    var channels: [4][lanes]f32 = undefined;
-    for (&channels, out) |*c, v| c.* = v;
     const stencils = isOn(s.stencil_test) and d.stencil.len > 0;
     const how = s.stencils[if (front) 0 else 1];
-    for (on, 0..) |covered, i| {
-        if (!covered) continue;
+    for (&on, 0..) |*covered, i| {
+        if (!covered.*) continue;
+        covered.* = false;
         const to = d.at(x, y, i);
         const passes = !tests_depth or compare(int(s.depth_func), @splat(deep[i]), @splat(depths[to]))[0];
         if (stencils) {
@@ -579,19 +714,8 @@ fn write(d: *Drawing, x: i32, y: i32, cover: Mask, z: V, front: bool, tests_dept
         }
         if (!passes) continue;
         if (tests_depth and isOn(s.depth_mask)) depths[to] = deep[i];
-        if (d.color.len == 0) continue;
-        const pixel = d.color[to * 4 ..][0..4];
-        var source: Color = .{ channels[0][i], channels[1][i], channels[2][i], channels[3][i] };
-        source = @select(f32, source > zero, @select(f32, source < one, source, one), zero);
-        if (isOn(s.blend)) {
-            const target = @as(Color, @floatFromInt(@as(@Vector(4, u8), pixel.*))) / scale;
-            var mixed = combine(s.equations[0], source * factor(s.factors[0], source, target, fixed), target * factor(s.factors[1], source, target, fixed));
-            mixed[3] = combine(s.equations[1], source * factor(s.factors[2], source, target, fixed), target * factor(s.factors[3], source, target, fixed))[3];
-            source = @max(zero, @min(one, mixed));
-        }
-        const bytes: [4]u8 = @as(@Vector(4, u8), @intFromFloat(@round(source * scale)));
-        for (pixel, bytes, s.color_mask) |*t, v, m| if (isOn(m)) {
-            t.* = v;
-        };
+        covered.* = true;
+        d.passed += 1;
     }
+    for (d.program.outputs.items) |o| for (0..@max(1, o.type.len)) |part| if (d.targets[o.location + part]) |t| d.paint(t, o, part, on, x, y);
 }

@@ -627,6 +627,8 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "glUnpack", .{}, webgl.unpack },
         .{ "glRestrict", .{}, webgl.restrict },
         .{ "glShrink", .{}, webgl.shrink },
+        .{ "glBlit", .{}, webgl.blit },
+        .{ "glHalve", .{}, webgl.halve },
         .{ "glPicture", .{}, webgl.picture },
         .{ "glPresent", .{}, webgl.present },
         .{ "glFrame", .{}, webgl.frame },

@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const Token = struct { kind: enum { word, int, float, symbol, end }, text: []const u8, line: u32, spaced: bool = false };
+pub const Token = struct { kind: enum { word, int, uint, float, symbol, end }, text: []const u8, line: u32, spaced: bool = false };
 
 const Macro = struct { parameters: ?[]const []const u8, body: []const Token };
 
@@ -12,6 +12,8 @@ out: std.ArrayList(Token) = .empty,
 macros: std.StringHashMapUnmanaged(Macro) = .empty,
 message: []const u8 = "",
 line: u32 = 1,
+version: u32 = 100,
+may_be_modern: bool = false,
 
 pub const Error = error{ OutOfMemory, BadShader };
 
@@ -51,7 +53,10 @@ fn scan(l: *Lexer, text: []const u8, line: u32, to: *std.ArrayList(Token)) Error
                     else => break,
                 };
             }
-            try to.append(l.arena, .{ .kind = if (is_float) .float else .int, .text = text[start..i], .line = line, .spaced = spaced });
+            const suffix = if (l.version == 300 and i < text.len) text[i] | 32 else 0;
+            const is_unsigned = !is_float and suffix == 'u';
+            try to.append(l.arena, .{ .kind = if (is_float) .float else if (is_unsigned) .uint else .int, .text = text[start..i], .line = line, .spaced = spaced });
+            if (is_unsigned or (is_float and suffix == 'f')) i += 1;
             if (i < text.len and std.ascii.isAlphabetic(text[i])) return l.fail(line, "'{s}' : invalid number", .{text[start .. i + 1]});
         } else {
             const n = for (symbols) |s| {
@@ -143,7 +148,7 @@ const Condition = struct {
         if (c.at >= c.tokens.len) return c.l.fail(c.l.line, "'#if' : expected a value", .{});
         const t = c.tokens[c.at];
         c.at += 1;
-        if (t.kind == .int) return std.fmt.parseInt(i64, t.text, 0) catch 0;
+        if (t.kind == .int or t.kind == .uint) return std.fmt.parseInt(i64, t.text, 0) catch 0;
         if (t.kind == .word) return 0;
         return c.l.fail(t.line, "'{s}' : unexpected in '#if'", .{t.text});
     }
@@ -196,7 +201,12 @@ pub fn run(l: *Lexer, source: []const u8) Error![]const Token {
     const clean = try l.arena.dupe(u8, source);
     var i: usize = 0;
     while (i < clean.len) {
-        if (std.mem.startsWith(u8, clean[i..], "//")) {
+        if (clean[i] == '\\') {
+            var end = i + 1;
+            if (end < clean.len and clean[end] == '\r') end += 1;
+            if (end < clean.len and clean[end] == '\n') @memset(clean[i .. end + 1], ' ');
+            i += 1;
+        } else if (std.mem.startsWith(u8, clean[i..], "//")) {
             while (i < clean.len and clean[i] != '\n') : (i += 1) clean[i] = ' ';
         } else if (std.mem.startsWith(u8, clean[i..], "/*")) {
             const end = if (std.mem.findPos(u8, clean, i + 2, "*/")) |e| e + 2 else return l.fail(1, "unterminated comment", .{});
@@ -273,7 +283,13 @@ pub fn run(l: *Lexer, source: []const u8) Error![]const Token {
         } else if (eql(u8, directive, "error")) {
             return l.fail(number, "'#error' :{s}", .{rest});
         } else if (eql(u8, directive, "version")) {
-            if (!eql(u8, std.mem.trim(u8, rest, " \t"), "100")) return l.fail(number, "'{s}' : version number not supported", .{std.mem.trim(u8, rest, " \t")});
+            const wanted = std.mem.trim(u8, rest, " \t");
+            if (l.may_be_modern and eql(u8, wanted, "300 es")) {
+                if (pending.items.len > 0 or l.out.items.len > 0) return l.fail(number, "#version directive must occur before anything else", .{});
+                l.version = 300;
+                try l.define("__VERSION__", "300");
+                for ([_][]const u8{ "GL_OES_standard_derivatives", "GL_EXT_shader_texture_lod" }) |n| _ = l.macros.remove(n);
+            } else if (!eql(u8, wanted, "100")) return l.fail(number, "'{s}' : version number not supported", .{std.mem.trim(u8, rest, " \t")});
         } else if (!eql(u8, directive, "extension") and !eql(u8, directive, "pragma") and !eql(u8, directive, "line") and directive.len > 0) {
             return l.fail(number, "'{s}' : invalid directive name", .{directive});
         }

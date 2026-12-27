@@ -48,17 +48,55 @@ pub const Op = enum(u8) {
     either,
     not,
     select,
+    round,
+    round_even,
+    sinh,
+    cosh,
+    tanh,
+    asinh,
+    acosh,
+    atanh,
+    to_half,
+    from_half,
+    int_from_float,
+    uint_from_float,
+    float_from_int,
+    float_from_uint,
+    iadd,
+    isub,
+    imul,
+    idiv,
+    udiv,
+    irem,
+    urem,
+    ineg,
+    iabs,
+    isign,
+    imin,
+    imax,
+    umin,
+    umax,
+    ilt,
+    ile,
+    ult,
+    ule,
+    ieq,
+    ine,
+    bit_and,
+    bit_or,
+    bit_xor,
+    bit_not,
+    shl,
+    shr,
+    ushr,
+    rem,
     index,
     gather,
     scatter,
     dfdx,
     dfdy,
-    texture,
-    texture_bias,
-    texture_lod,
-    texture_cube,
-    texture_cube_bias,
-    texture_cube_lod,
+    lookup,
+    extent,
     save,
     ones,
     only,
@@ -83,6 +121,7 @@ masks: [max_masks]Mask = @splat(@splat(true)),
 exec: Mask = @splat(true),
 kept: Mask = @splat(true),
 textures: []const ?Texture = &.{},
+lookups: []const Texture.Lookup = &.{},
 
 const Machine = @This();
 
@@ -118,6 +157,108 @@ fn acos(x: f32) f32 {
 
 fn atan(x: f32) f32 {
     return std.math.atan(x);
+}
+
+fn sinh(x: f32) f32 {
+    return std.math.sinh(x);
+}
+
+fn cosh(x: f32) f32 {
+    return std.math.cosh(x);
+}
+
+fn tanh(x: f32) f32 {
+    return std.math.tanh(x);
+}
+
+fn asinh(x: f32) f32 {
+    return std.math.asinh(x);
+}
+
+fn acosh(x: f32) f32 {
+    return std.math.acosh(x);
+}
+
+fn atanh(x: f32) f32 {
+    return std.math.atanh(x);
+}
+
+fn roundEven(x: f32) f32 {
+    return if (@abs(x - @trunc(x)) == 0.5) 2 * @round(x / 2) else @round(x);
+}
+
+fn toHalf(x: f32) f32 {
+    return @bitCast(@as(u32, @as(u16, @bitCast(@as(f16, @floatCast(x))))));
+}
+
+fn fromHalf(x: f32) f32 {
+    return @as(f16, @bitCast(@as(u16, @truncate(@as(u32, @bitCast(x))))));
+}
+
+fn intFromFloat(x: f32) f32 {
+    return @bitCast(toInt(x));
+}
+
+fn uintFromFloat(x: f32) f32 {
+    if (!(x >= 0)) return @bitCast(toInt(x));
+    const limit: f32 = 4294967040;
+    return @bitCast(@as(u32, @intFromFloat(@min(x, limit))));
+}
+
+fn divide(comptime T: type, comptime remainder: bool, a: V, b: V) V {
+    const x: [lanes]T = @bitCast(@as([lanes]f32, a));
+    const y: [lanes]T = @bitCast(@as([lanes]f32, b));
+    var out: [lanes]T = undefined;
+    for (&out, x, y) |*o, p, q| {
+        const is_negation = if (T == i32) q == -1 else false;
+        o.* = if (q == 0) 0 else if (is_negation) (if (remainder) 0 else 0 -% p) else if (remainder) @rem(p, q) else @divTrunc(p, q);
+    }
+    return @bitCast(out);
+}
+
+const Ints = @Vector(lanes, i32);
+const Words = @Vector(lanes, u32);
+
+fn computeWhole(op: Op, a: V, b: V) V {
+    const x: Ints = @bitCast(a);
+    const y: Ints = @bitCast(b);
+    const p: Words = @bitCast(a);
+    const q: Words = @bitCast(b);
+    const zero: Ints = @splat(0);
+    const one: Ints = @splat(1);
+    const by: @Vector(lanes, u5) = @truncate(q);
+    return switch (op) {
+        .float_from_int => @floatFromInt(x),
+        .float_from_uint => @floatFromInt(p),
+        .iadd => @bitCast(x +% y),
+        .isub => @bitCast(x -% y),
+        .imul => @bitCast(x *% y),
+        .idiv => divide(i32, false, a, b),
+        .udiv => divide(u32, false, a, b),
+        .irem => divide(i32, true, a, b),
+        .urem => divide(u32, true, a, b),
+        .ineg => @bitCast(zero -% x),
+        .iabs => @bitCast(@select(i32, x < zero, zero -% x, x)),
+        .isign => @bitCast(@select(i32, x > zero, one, @select(i32, x < zero, zero - one, zero))),
+        .imin => @bitCast(@min(x, y)),
+        .imax => @bitCast(@max(x, y)),
+        .umin => @bitCast(@min(p, q)),
+        .umax => @bitCast(@max(p, q)),
+        .ilt => truth(x < y),
+        .ile => truth(x <= y),
+        .ult => truth(p < q),
+        .ule => truth(p <= q),
+        .ieq => truth(x == y),
+        .ine => truth(x != y),
+        .bit_and => @bitCast(p & q),
+        .bit_or => @bitCast(p | q),
+        .bit_xor => @bitCast(p ^ q),
+        .bit_not => @bitCast(~p),
+        .shl => @bitCast(p << by),
+        .shr => @bitCast(x >> by),
+        .ushr => @bitCast(p >> by),
+        else => unreachable,
+    };
 }
 
 pub fn compute(op: Op, a: V, b: V, c: V) V {
@@ -166,7 +307,19 @@ pub fn compute(op: Op, a: V, b: V, c: V) V {
         .either => @select(f32, isTrue(a), one, truth(isTrue(b))),
         .not => truth(a == zero),
         .select => @select(f32, isTrue(a), b, c),
-        else => unreachable,
+        .round => @round(a),
+        .round_even => each(roundEven, a),
+        .sinh => each(sinh, a),
+        .cosh => each(cosh, a),
+        .tanh => each(tanh, a),
+        .asinh => each(asinh, a),
+        .acosh => each(acosh, a),
+        .atanh => each(atanh, a),
+        .to_half => each(toHalf, a),
+        .from_half => each(fromHalf, a),
+        .int_from_float => each(intFromFloat, a),
+        .uint_from_float => each(uintFromFloat, a),
+        else => computeWhole(op, a, b),
     };
 }
 
@@ -178,6 +331,12 @@ fn step(comptime along_x: bool, v: V) V {
         o.* = x[from + @as(usize, if (along_x) 1 else 4)] - x[from];
     }
     return out;
+}
+
+fn bound(m: *const Machine, v: V) ?*const Texture {
+    const unit = toInt(v[0]);
+    if (unit < 0 or unit >= m.textures.len) return null;
+    return if (m.textures[@intCast(unit)]) |*t| t else null;
 }
 
 pub fn run(m: *Machine, code: []const Instruction) void {
@@ -215,21 +374,24 @@ pub fn run(m: *Machine, code: []const Instruction) void {
             },
             .dfdx => regs[i.dst] = step(true, regs[i.a]),
             .dfdy => regs[i.dst] = step(false, regs[i.a]),
-            .texture, .texture_bias, .texture_lod, .texture_cube, .texture_cube_bias, .texture_cube_lod => {
-                const unit = toInt(regs[i.b][0]);
-                const is_cube = @backingInt(i.op) >= @backingInt(Op.texture_cube);
-                const how: Texture.Level = switch (i.op) {
-                    .texture_bias, .texture_cube_bias => .{ .bias = regs[i.c] },
-                    .texture_lod, .texture_cube_lod => .{ .exact = regs[i.c] },
-                    else => .{ .bias = @splat(0) },
-                };
+            .lookup => {
+                const l = m.lookups[i.target];
                 const out: *[4]V = regs[i.dst..][0..4];
-                const bound = if (unit >= 0 and unit < m.textures.len) m.textures[@intCast(unit)] else null;
-                if (bound) |t| if (t.is_cube == is_cube) {
-                    out.* = t.sample(regs[i.a], regs[i.a + 1], if (is_cube) regs[i.a + 2] else @splat(0), how);
+                if (m.bound(regs[i.b])) |t| if (t.shape == l.shape and (t.format == .whole) == l.is_whole) {
+                    out.* = t.sample(l, regs);
                     continue;
                 };
-                out.* = .{ @splat(0), @splat(0), @splat(0), @splat(1) };
+                const one: V = @bitCast(@as(Ints, @splat(1)));
+                out.* = .{ @splat(0), @splat(0), @splat(0), if (l.is_whole) one else @splat(1) };
+            },
+            .extent => {
+                const out: *[3]V = regs[i.dst..][0..3];
+                out.* = @splat(@splat(0));
+                const level: i32 = @bitCast(@as([lanes]f32, regs[i.a])[0]);
+                if (m.bound(regs[i.b])) |t| if (level >= 0 and level < t.levels) {
+                    const n: u32 = @intCast(level);
+                    for (out, [_]u32{ Texture.shrunk(t.width, n), Texture.shrunk(t.height, n), t.depthAt(n) }) |*o, size| o.* = @bitCast(@as(Words, @splat(size)));
+                };
             },
             .save => m.masks[i.dst] = m.exec,
             .ones => m.masks[i.dst] = @splat(true),

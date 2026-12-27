@@ -1173,6 +1173,16 @@ test "WebGL draws like other browsers" {
     try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("webgl.txt"));
 }
 
+test "WebGL 2 draws like other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const code = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/webgl2.js", gpa, .limited(1 << 20));
+    defer gpa.free(code);
+    _ = try h.open("<p>x", 100, 100);
+    _ = try h.eval(code);
+    try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("webgl2.txt"));
+}
+
 test "IndexedDB" {
     const h = try Harness.init();
     defer h.deinit();
