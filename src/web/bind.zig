@@ -14,7 +14,7 @@ pub const Node = dom.Node;
 const HostClass = js.object.HostClass;
 const Heap = js.Heap;
 
-pub const node_class: HostClass = .{ .name = "Node", .trace = traceNode };
+pub const node_class: HostClass = .{ .name = "Node", .get = @import("collections.zig").formProperty, .trace = traceNode };
 pub const window_class: HostClass = .{ .name = "Window", .trace = traceWindow, .finalize = finalizeWindow };
 pub const target_class: HostClass = .{ .name = "EventTarget", .trace = traceTarget, .finalize = finalizeTarget };
 
@@ -98,6 +98,14 @@ pub fn wrapOptional(node: ?*Node) Error!Value {
 pub fn string(vm: *Vm, v: Value) Error![]const u8 {
     const s = try vm.toString(v);
     return s.toUtf8(&vm.heap, scratch(vm));
+}
+
+pub fn wellFormed(vm: *Vm, v: Value) Error![]const u8 {
+    const bytes = try string(vm, v);
+    return std.unicode.wtf8ToUtf8LossyAlloc(scratch(vm), bytes) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidWtf8 => bytes,
+    };
 }
 
 pub fn argString(vm: *Vm, c: *const Call, i: usize) Error![]const u8 {

@@ -1,0 +1,154 @@
+  1 early THROWS NotSupportedError Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.
+  2 define log [ctor inleg,conn inleg,assoc inleg f1 f1,ctor a,attr a=1,conn a,assoc a f1 f1,dis a true,ctor b,attr disabled=,conn b,dis b true,assoc b f1 f1,ctor c,conn c,assoc c f1 f1,ctor d,conn d,assoc d f1 f1,ctor e,conn e]
+  3 elements [<fs>,<inleg>,<a>,<b>,<c>,<d>]
+  4 length 6
+  5 fs.elements [<inleg>,<a>]
+  6 named [true,true,true]
+  7 labels b [<l1>]
+  8 labels c [<l2>]
+  9 label control [<b>,<c>]
+ 10 b.form own undefined
+ 11 match dis [true/false,true/false,false/true,false/true,false/true]
+ 12 willValidate [false,false,true,true,true]
+ 13 again THROWS NotSupportedError Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.
+ 14 div THROWS NotSupportedError Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.
+ 15 unknown THROWS NotSupportedError Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.
+ 16 disabledF THROWS NotSupportedError Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals is disabled by disabledFeature static field.
+ 17 call THROWS TypeError Illegal invocation
+ 18 ctor THROWS TypeError Failed to construct 'ElementInternals': Illegal constructor
+ 19 disabledS THROWS NotSupportedError Failed to execute 'attachShadow' on 'Element': attachShadow() is disabled by disabledFeatures static field.
+ 20 early call ok
+ 21 tags [[object ElementInternals],[object CustomStateSet],[object ValidityState]]
+ 22 same [true,true]
+ 23 np form THROWS NotSupportedError Failed to read the 'form' property from 'ElementInternals': The target element is not a form-associated custom element.
+ 24 np willValidate THROWS NotSupportedError Failed to read the 'willValidate' property from 'ElementInternals': The target element is not a form-associated custom element.
+ 25 np validity THROWS NotSupportedError Failed to read the 'validity' property from 'ElementInternals': The target element is not a form-associated custom element.
+ 26 np validationMessage THROWS NotSupportedError Failed to read the 'validationMessage' property from 'ElementInternals': The target element is not a form-associated custom element.
+ 27 np labels THROWS NotSupportedError Failed to read the 'labels' property from 'ElementInternals': The target element is not a form-associated custom element.
+ 28 np setFormValue THROWS NotSupportedError Failed to execute 'setFormValue' on 'ElementInternals': The target element is not a form-associated custom element.
+ 29 np setValidity THROWS NotSupportedError Failed to execute 'setValidity' on 'ElementInternals': The target element is not a form-associated custom element.
+ 30 np check THROWS NotSupportedError Failed to execute 'checkValidity' on 'ElementInternals': The target element is not a form-associated custom element.
+ 31 np report THROWS NotSupportedError Failed to execute 'reportValidity' on 'ElementInternals': The target element is not a form-associated custom element.
+ 32 np shadow null
+ 33 np states 0
+ 34 np role button
+ 35 closed [null,true]
+ 36 v0 [true,,true,true,false]
+ 37 v noargs THROWS TypeError Failed to execute 'setValidity' on 'ElementInternals': 1 argument required, but only 0 present.
+ 38 v nomsg THROWS TypeError Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.
+ 39 v empty THROWS TypeError Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.
+ 40 v false undefined
+ 41 v bad anchor THROWS NotFoundError Failed to execute 'setValidity' on 'ElementInternals': The Element argument should be a shadow-including inclusive descendant of the target element.
+ 42 v self anchor undefined
+ 43 v bad anchor type THROWS TypeError Failed to execute 'setValidity' on 'ElementInternals': parameter 3 is not of type 'HTMLElement'.
+ 44 v set undefined
+ 45 v flags [valueMissing,badInput]
+ 46 v msg missing!
+ 47 check false
+ 48 check log [invalid c bfalse ctrue ttrue]
+ 49 report false
+ 50 report log [invalid c bfalse ctrue ttrue]
+ 51 form check false
+ 52 fcheck log [invalid c bfalse ctrue ttrue]
+ 53 m valid [false,true,true,false,true,true,false]
+ 54 styles [rgb(2, 2, 2)rgb(4, 4, 4),rgb(1, 1, 1)rgb(3, 3, 3),rgb(1, 1, 1)rgb(3, 3, 3)]
+ 55 fstyles [rgb(7, 7, 7),rgb(10, 10, 10)]
+ 56 a invalid disabled [false,true,no,false,false]
+ 57 clear [true,,true,rgb(3, 3, 3),rgb(8, 8, 8)]
+ 58 msg kept ""
+ 59 own names [false,false,false,false,false]
+ 60 readonly false
+ 61 fd0 []
+ 62 fd1 [nc=cv,nd=dv]
+ 63 fd file [nc=File:t.txt:text/plain:3,nd=dv]
+ 64 fd blob undefined
+ 65 fd formdata [k1=v1,k2=File:z::2,k1=v3,nd=dv]
+ 66 fd num [nc=12,nd=dv]
+ 67 fd undef [nd=dv]
+ 68 fd null [nd=dv]
+ 69 fd none THROWS TypeError Failed to execute 'setFormValue' on 'ElementInternals': 1 argument required, but only 0 present.
+ 70 fd empty [nc=,nd=dv]
+ 71 noname [nd=dv,z=1,nd=dv,nd=dv]
+ 72 formdata ev [nc=w,nd=dv,extra=1]
+ 73 fdev log [formdata truefalsenc,nd]
+ 74 en fs false
+ 75 en fs log [dis a false]
+ 76 dis fs undefined
+ 77 dis fs log [dis a true]
+ 78 dis a too undefined
+ 79 dis a log [attr disabled=]
+ 80 en fs2 undefined
+ 81 en fs2 log []
+ 82 en a undefined
+ 83 en a log [attr disabled=null,dis a false]
+ 84 b en undefined
+ 85 b en log [attr disabled=null,dis b false,attr disabled=,dis b true,attr disabled=x]
+ 86 move c to f2 undefined
+ 87 move log [disc c,assoc c null f2,conn c,assoc c f2 f2]
+ 88 move c out undefined
+ 89 out log [disc c,assoc c null null,conn c]
+ 90 form attr undefined
+ 91 form attr log [assoc c f2 f2]
+ 92 form attr bad undefined
+ 93 bad log [assoc c null null]
+ 94 rm attr undefined
+ 95 rm log []
+ 96 remove f1 undefined
+ 97 remove f1 log [assoc d null null,disc inleg,disc a,disc b]
+ 98 d.form null
+ 99 a.form <form#f1>
+100 back f1 undefined
+101 back log [assoc d f1 f1,conn inleg,conn a,conn b]
+102 rename undefined
+103 rename log [assoc d null null]
+104 rename back undefined
+105 rename back log [assoc d f1 f1]
+106 new undefined
+107 new log [ctor ,conn n,assoc n f2 f2,disc n,assoc n null null]
+108 detached form [<df>,1]
+109 detached log [ctor ,assoc n2 df df,assoc n2 null null]
+110 html undefined
+111 html log [ctor h1,conn h1,assoc h1 f2 f2,dis h1 true]
+112 reset undefined
+113 reset log [reset ev,reset inleg,reset a,reset b,reset d,after reset()]
+114 st [0,true,1,true,rgb(5, 5, 5)]
+115 st2 [on,--old]
+116 st del [true,false,false,rgb(6, 6, 6)]
+117 st iter [--old--oldtrue,x yx ytrue,--old,--old,x y,x y,--old,x y,--old,x y]
+118 st clear 0
+119 st sel [SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,ok,ok]
+120 st bad THROWS TypeError Failed to execute 'add' on 'CustomStateSet': 1 argument required, but only 0 present.
+121 st proto [add,clear,constructor,delete,entries,forEach,has,keys,size,values]
+122 aria [null,null,null]
+123 aria2 [L,true,checkbox,null]
+124 aria null null
+125 aria undef null
+126 aria els [[object HTMLElement],[object HTMLElement],null,null]
+127 aria els bad THROWS TypeError Failed to set the 'ariaLabelledByElements' property on 'ElementInternals': Failed to convert value to 'Element'.
+128 el aria [null,null,q,tab,false,null,null]
+129 lab dis undefined
+130 lab dis log []
+131 dis click() undefined
+132 dis click log [click b b false0]
+133 lab en undefined
+134 lab en log [click b b false0]
+135 lab focus b
+136 lab focus log [click b b false0]
+137 lab for div null
+138 lab plain ce null
+139 nested label 0
+140 clone [true,false]
+141 clone log [ctor b]
+142 formAssoc false [5,NotSupportedError]
+143 fa log []
+144 in ctor [na=av,nb=bv,nd=dv]
+145 in ctor log []
+146 submit invalid undefined
+147 sub1 log [invalid a bfalse ctrue ttrue]
+148 noval undefined
+149 sub2 log [submit null]
+150 submit ok undefined
+151 sub3 log [invalid a bfalse ctrue ttrue]
+152 get order [connectedCallback,disconnectedCallback,connectedMoveCallback,adoptedCallback,attributeChangedCallback,observedAttributes,disabledFeatures,formAssociated,formAssociatedCallback,formResetCallback,formDisabledCallback,formStateRestoreCallback]
+153 bad cb THROWS TypeError Failed to execute 'define' on 'CustomElementRegistry': "formResetCallback" is not a function
+154 done

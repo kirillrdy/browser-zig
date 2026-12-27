@@ -559,11 +559,11 @@ pub fn drawText(c: *Canvas, lib: *Library, style: Library.TextStyle, x: f32, y: 
             const height: f32 = @floatFromInt(p.levels[0].height);
             const level = chooseLevel(p.levels, width * factor, height * factor);
             const left = steps / Library.subpixel_steps + p.left * factor;
-            const top = @as(f32, @floatFromInt(baseline)) - p.top * factor;
+            const top = @as(f32, @floatFromInt(baseline)) + glyph.y - p.top * factor;
             c.drawBitmap(level, .{ left, top, width * factor, height * factor }, false);
             continue;
         }
-        c.drawMask(try lib.mask(glyph.face, glyph.index, style.size, subpixel), @intFromFloat(whole), baseline, color, table);
+        c.drawMask(try lib.mask(glyph.face, glyph.index, style.size, subpixel), @intFromFloat(whole), baseline + snap(glyph.y), color, table);
     }
 }
 

@@ -6,6 +6,7 @@ const posix = std.posix;
 const Canvas = @import("Canvas.zig");
 const Color = @import("css/color.zig").Color;
 const Library = @import("font/Library.zig");
+const Profile = @import("Profile.zig");
 const Page = @import("Page.zig");
 const css = @import("css/style.zig");
 const dom = @import("dom.zig");
@@ -69,7 +70,7 @@ const Navigation = union(enum) {
 
 const Target = enum { address, scrollbar, content, menu };
 
-pub fn run(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, cookies_path: ?[]const u8, url: []const u8) !void {
+pub fn run(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, profile: Profile, url: []const u8) !void {
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
     const wake: posix.fd_t = @intCast(rc);
@@ -77,12 +78,8 @@ pub fn run(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, window: *wa
     const engine = try Engine.create(gpa, io, client, lib, wake);
     defer engine.destroy();
     engine.sound = sound;
-    engine.cookies.path = cookies_path;
-    engine.cookies.load() catch |err| {
-        std.log.err("cannot read {s}: {s}", .{ cookies_path.?, @errorName(err) });
-        engine.cookies.path = null;
-    };
-    defer saveCookies(engine);
+    profile.open(engine);
+    defer Profile.save(engine);
     var b: Browser = .{ .gpa = gpa, .io = io, .lib = lib, .window = window, .wake = wake, .engine = engine, .input = .{ .engine = engine } };
     defer b.deinit();
     try b.navigate(.{ .url = url }, .push);
@@ -90,12 +87,8 @@ pub fn run(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, window: *wa
         try b.step();
         if (engine.now() < b.save_cookies_at) continue;
         b.save_cookies_at = engine.now() + 3000;
-        saveCookies(engine);
+        Profile.save(engine);
     }
-}
-
-fn saveCookies(engine: *Engine) void {
-    engine.cookies.save() catch |err| std.log.err("cannot write {s}: {s}", .{ engine.cookies.path.?, @errorName(err) });
 }
 
 fn deinit(b: *Browser) void {
@@ -237,7 +230,7 @@ fn follow(b: *Browser) !void {
         switch (wanted) {
             .push => |to| try b.navigate(to, .push),
             .replace => |to| try b.navigate(to, .replace),
-            .reload => try b.reload(),
+            .reload => try b.reload(.no_cache),
             .traverse => |delta| try b.travel(delta),
         }
     }
@@ -311,13 +304,12 @@ fn travel(b: *Browser, delta: i32) !void {
     const outer = @as(i64, @intCast(b.history_index)) + delta;
     if (outer < 0 or outer >= b.history.items.len) return;
     const index: usize = @intCast(outer);
-    try b.navigate(.{ .url = b.history.items[index].url }, .{ .traverse = index });
+    try b.navigate(.{ .url = b.history.items[index].url, .cache = .force_cache }, .{ .traverse = index });
 }
 
-fn reload(b: *Browser) !void {
+fn reload(b: *Browser, cache: net.Cache.Mode) !void {
     b.saveScroll();
-    b.engine.clearCache();
-    if (b.history.items.len > 0) try b.navigate(.{ .url = b.history.items[b.history_index].url }, .{ .traverse = b.history_index });
+    if (b.history.items.len > 0) try b.navigate(.{ .url = b.history.items[b.history_index].url, .cache = cache }, .{ .traverse = b.history_index });
 }
 
 fn viewport(b: *Browser) css.Viewport {
@@ -468,7 +460,7 @@ fn keyPressed(b: *Browser, code: u32, repeat: bool) !void {
             b.needs_paint = true;
             return;
         },
-        'r' => return b.reload(),
+        'r' => return b.reload(if (m.shift) .reload else .no_cache),
         'q', 'w' => {
             b.quit = true;
             return;
@@ -480,7 +472,7 @@ fn keyPressed(b: *Browser, code: u32, repeat: bool) !void {
     };
     if (m.alt and code == keys.left) return b.go(-1);
     if (m.alt and code == keys.right) return b.go(1);
-    if (code == keys.f5) return b.reload();
+    if (code == keys.f5) return b.reload(if (m.shift or m.ctrl) .reload else .no_cache);
     if (b.address_focused) return b.addressKey(code);
     if (code == keys.esc and b.next != null) b.stopLoading();
     if (m.ctrl and keys.character(code, false) == 'v') try b.input.setClipboard(try b.window.paste());
@@ -646,6 +638,7 @@ fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
             .y = @round(toolbar_height * ui.scale - page.scroll[1] * factor),
             .scroll = page.scroll,
             .video_area = &b.video_area,
+            .stage = b.engine.stage.begin(b.engine.now()),
         };
         try painter.document(page.tree);
         try painter.selection(page);
@@ -655,6 +648,7 @@ fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
     if (b.thumb()) |bar| ui.fill(width - scrollbar_width + 2, bar[0], scrollbar_width - 4, bar[1], .rgb(0xa0a0a0));
     b.menu_shown = b.input.menu;
     try b.paintMenu(ui);
+    try b.paintNotice(ui, width);
     canvas.clip = everything;
     const status = if (b.hovered_link.items.len > 0) b.hovered_link.items else if (b.next != null) "Loading\u{2026}" else "";
     if (status.len > 0) {
@@ -668,6 +662,21 @@ fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
     ui.fill(0, 0, width, toolbar_height, .rgb(0xe8e8e8));
     ui.fill(0, toolbar_height - 1, width, 1, .rgb(0xbbbbbb));
     try b.paintAddress(ui, 8, width - 16);
+}
+
+fn paintNotice(b: *Browser, ui: Ui, width: f32) !void {
+    const notice = b.engine.liveNotice() orelse return;
+    const r = (try geometry.rectOf(notice.page, notice.node)) orelse return;
+    const at = try Input.outside(notice.page, r.x, r.y + r.height);
+    const text_width = @min(try ui.textWidth(notice.text), width - 40);
+    const x = std.math.clamp(at[0] * b.zoom, 4, @max(4, width - text_width - 32));
+    const y = @max(toolbar_height + 4, toolbar_height + at[1] * b.zoom + 6);
+    ui.fill(x, y, text_width + 18, 28, .rgb(0x888888));
+    ui.fill(x + 1, y + 1, text_width + 16, 26, .white);
+    const saved = ui.canvas.clip;
+    defer ui.canvas.clip = saved;
+    ui.canvas.clip = ui.rect(x + 1, y + 1, text_width + 12, 26).intersect(saved);
+    try ui.text(x + 9, y + 19, notice.text, .rgb(0x222222));
 }
 
 fn paintMenu(b: *Browser, ui: Ui) !void {
@@ -701,7 +710,10 @@ fn paintAddress(b: *Browser, ui: Ui, x: f32, width: f32) !void {
     ui.canvas.clip = ui.rect(x + 1, y + 1, width - 2, height - 2).intersect(saved);
 
     const text = b.address.text.items;
-    const caret = try ui.textWidth(text[0..b.address.cursor]);
+    var arena: std.heap.ArenaAllocator = .init(b.gpa);
+    defer arena.deinit();
+    const parts = try Library.Text.line(ui.lib, arena.allocator(), try ui.style(14), text, 0);
+    const caret = try Library.Text.caretIn(ui.lib, parts, b.address.cursor) / ui.scale;
     const shift = if (b.address_focused) @max(0, caret - (width - 20)) else 0;
     const left = x + 8 - shift;
     if (b.address_focused and b.address.all_selected) {
@@ -735,11 +747,17 @@ const Ui = struct {
     }
 
     fn textWidth(ui: Ui, string: []const u8) !f32 {
-        return try ui.lib.textWidth(try ui.style(14), string) / ui.scale;
+        var arena: std.heap.ArenaAllocator = .init(ui.lib.gpa);
+        defer arena.deinit();
+        return Library.Text.widthOf(try Library.Text.line(ui.lib, arena.allocator(), try ui.style(14), string, null)) / ui.scale;
     }
 
     fn text(ui: Ui, x: f32, baseline: f32, string: []const u8, color: Color) !void {
-        try ui.canvas.drawText(ui.lib, try ui.style(14), x * ui.scale, baseline * ui.scale, string, color);
+        var arena: std.heap.ArenaAllocator = .init(ui.lib.gpa);
+        defer arena.deinit();
+        for (try Library.Text.line(ui.lib, arena.allocator(), try ui.style(14), string, null)) |p| {
+            try ui.canvas.drawText(ui.lib, p.style, x * ui.scale + p.x, baseline * ui.scale, p.text, color);
+        }
     }
 };
 

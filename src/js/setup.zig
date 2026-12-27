@@ -41,7 +41,7 @@ pub fn newRealm(vm: *Vm) Error!*Realm {
     const lexicals = try vm.newObjectWith(null, .object);
     vm.realm_count += 1;
     const r = try vm.heap.create(Realm);
-    r.* = .{ .global = global, .lexicals = lexicals, .this = .object(global), .id = vm.realm_count };
+    r.* = .{ .global = global, .lexicals = lexicals, .this = .object(global), .id = vm.realm_count, .global_epoch = vm.nextGlobalEpoch() };
     vm.realm = r;
     vm.has_realm = true;
     r.set(.object_prototype, object_prototype);

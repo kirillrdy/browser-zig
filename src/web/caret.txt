@@ -1,0 +1,17 @@
+range 1,15 #text,0,true
+pos 1,15 #text,0,CaretPosition
+range 30,15 #text,2,true
+pos 30,15 #text,2,CaretPosition
+range 80,15 #text,1,true
+pos 80,15 #text,1,CaretPosition
+range 500,15 #text,5,true
+pos 500,15 #text,5,CaretPosition
+range 26,60 BODY,1,true
+pos 26,60 INPUTi,2,CaretPosition
+range 5,110 BODY,2,true
+pos 5,110 BODY,2,CaretPosition
+range -1,5 null
+pos -1,5 null
+range 300,500 #text,5,true
+pos 300,500 #text,5,CaretPosition
+noargs #text,0,true

@@ -5,10 +5,12 @@ const Io = std.Io;
 const TrueType = @import("TrueType.zig");
 const Rasterizer = @import("../Rasterizer.zig");
 const AutoHinter = @import("AutoHinter.zig");
-const emoji = @import("emoji.zig");
 const contrast = @import("contrast.zig");
 const WebFonts = @import("WebFonts.zig");
+pub const Text = @import("Text.zig");
+const Shaper = @import("shape/Shaper.zig");
 const png = @import("../image/png.zig");
+const Stroker = @import("../Stroker.zig");
 
 const Library = @This();
 
@@ -23,20 +25,29 @@ pictures: std.AutoHashMapUnmanaged(PictureKey, ?Picture) = .empty,
 contrast_tables: contrast.Tables,
 adopted: std.AutoHashMapUnmanaged([32]u8, Adopted) = .empty,
 adopted_faces: std.AutoHashMapUnmanaged(AdoptedKey, *Face) = .empty,
+synthesized: std.AutoHashMapUnmanaged(SynthesisKey, *Face) = .empty,
+text: Text,
+selection_count: u64 = 0,
 
 pub const Adopted = struct { data: []const u8, varies: bool, id: u32 };
 const AdoptedKey = struct { id: u32, weight: u16 };
+const SynthesisKey = struct { face: u32, added: Synthesis };
+pub const Synthesis = packed struct(u8) { weight: bool = false, style: bool = false, _: u6 = 0 };
 
 pub const Face = struct {
     path: []const u8,
     member: u32,
     family: []const u8,
+    group: []const u8 = "",
+    is_narrow: bool = false,
     weight: u16,
     italic: bool,
     index: u32,
     state: union(enum) { unloaded, failed, loaded: TrueType } = .unloaded,
     hinter: ?AutoHinter = null,
-    latin: ?*Latin = null,
+    latin: ?*Text.Latin = null,
+    shaper: ?*Shaper = null,
+    added: Synthesis = .{},
 
     pub fn font(f: *const Face) *const TrueType {
         return &f.state.loaded;
@@ -46,36 +57,8 @@ pub const Face = struct {
         return size / f.font().units_per_em;
     }
 
-    fn advanceScale(f: *const Face, size: f32) f32 {
+    pub fn advanceScale(f: *const Face, size: f32) f32 {
         return @round(@trunc(size * 64) * 65536 / f.font().units_per_em) / (64 * 65536);
-    }
-};
-
-const Latin = struct {
-    index: [128]u16,
-    advance: [128]f32,
-    has_bitmap: [128]bool,
-    kerning: [128][128]i16 = @splat(@splat(unknown)),
-
-    const unknown = std.math.minInt(i16);
-
-    fn of(lib: *Library, face: *Face) Allocator.Error!*Latin {
-        if (face.latin) |l| return l;
-        const l = try lib.arena.allocator().create(Latin);
-        l.* = .{ .index = undefined, .advance = undefined, .has_bitmap = undefined };
-        for (&l.index, &l.advance, &l.has_bitmap, 0..) |*index, *advance, *has_bitmap, cp| {
-            index.* = face.font().glyphIndex(@intCast(cp));
-            advance.* = face.font().advance(index.*);
-            has_bitmap.* = face.font().bitmap(index.*) != null;
-        }
-        face.latin = l;
-        return l;
-    }
-
-    fn kern(l: *Latin, face: *const Face, left: u8, right: u8) f32 {
-        const v = &l.kerning[left][right];
-        if (v.* == unknown) v.* = @intFromFloat(face.font().kerning(l.index[left], l.index[right]));
-        return @floatFromInt(v.*);
     }
 };
 
@@ -83,14 +66,15 @@ pub const Request = struct {
     families: []const u8,
     weight: u16,
     italic: bool,
+    allowed: Synthesis = .{ .weight = true, .style = true },
 };
 
 pub const RequestContext = struct {
     pub fn hash(_: RequestContext, r: Request) u64 {
-        return std.hash.Wyhash.hash(@as(u64, r.weight) << 1 | @intFromBool(r.italic), r.families);
+        return std.hash.Wyhash.hash(@as(u64, @as(u8, @bitCast(r.allowed))) << 32 | @as(u64, r.weight) << 1 | @intFromBool(r.italic), r.families);
     }
     pub fn eql(_: RequestContext, a: Request, b: Request) bool {
-        return a.weight == b.weight and a.italic == b.italic and std.mem.eql(u8, a.families, b.families);
+        return a.weight == b.weight and a.italic == b.italic and a.allowed == b.allowed and std.mem.eql(u8, a.families, b.families);
     }
 };
 
@@ -109,7 +93,7 @@ pub const subpixel_steps = 4;
 
 pub fn init(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) !*Library {
     const lib = try gpa.create(Library);
-    lib.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .contrast_tables = contrast.compute() };
+    lib.* = .{ .gpa = gpa, .io = io, .arena = .init(gpa), .contrast_tables = contrast.compute(), .text = .init(gpa) };
     errdefer lib.deinit();
     try lib.scan(environ);
     if (lib.faces.items.len == 0) return error.NoFontsFound;
@@ -125,6 +109,8 @@ pub fn deinit(lib: *Library) void {
     lib.pictures.deinit(gpa);
     lib.adopted.deinit(gpa);
     lib.adopted_faces.deinit(gpa);
+    lib.synthesized.deinit(gpa);
+    lib.text.deinit();
     lib.arena.deinit();
     gpa.destroy(lib);
 }
@@ -210,9 +196,9 @@ fn addFace(lib: *Library, path: []const u8, member: u32) !void {
         const record = directory.from(12 + i * 16);
         if (record.bytes.len < 16) break;
         const tag = record.bytes[0..4];
-        for ([_][]const u8{ "glyf", "CFF2", "CBDT" }) |t| {
+        for ([_][]const u8{ "glyf", "CFF2", "CFF ", "CBDT" }) |t| {
             if (std.mem.eql(u8, tag, t)) has_outlines = true;
-            if (std.mem.eql(u8, tag, t) and t[1] == 'F') varies = true;
+            if (std.mem.eql(u8, tag, t) and t[3] == '2') varies = true;
         }
         const target, const buf: []u8 = if (std.mem.eql(u8, tag, "name"))
             .{ &name, &name_buf }
@@ -225,7 +211,9 @@ fn addFace(lib: *Library, path: []const u8, member: u32) !void {
     }
     if (!has_outlines) return;
     const arena = lib.arena.allocator();
-    const family = (try familyName(arena, name)) orelse return;
+    const family = (try familyName(arena, name, 1)) orelse return;
+    const group = (try familyName(arena, name, 16)) orelse "";
+    const width = os2.u16At(6);
     const own_weight: u16 = if (os2.u16At(4) == 0) 400 else os2.u16At(4);
     const weights: []const u16 = if (varies) &.{ 400, 700 } else &.{own_weight};
     for (weights) |weight| {
@@ -234,6 +222,8 @@ fn addFace(lib: *Library, path: []const u8, member: u32) !void {
             .path = path,
             .member = member,
             .family = family,
+            .group = group,
+            .is_narrow = width != 5 and width != 0,
             .weight = weight,
             .italic = os2.u16At(62) & 1 != 0,
             .index = @intCast(lib.faces.items.len),
@@ -242,11 +232,11 @@ fn addFace(lib: *Library, path: []const u8, member: u32) !void {
     }
 }
 
-fn familyName(arena: Allocator, name: TrueType.Table) Allocator.Error!?[]const u8 {
+fn familyName(arena: Allocator, name: TrueType.Table, which: u16) Allocator.Error!?[]const u8 {
     const strings = name.from(name.u16At(4));
     for (0..name.u16At(2)) |i| {
         const record = name.from(6 + i * 12);
-        if (record.u16At(0) != 3 or record.u16At(6) != 1) continue;
+        if (record.u16At(0) != 3 or record.u16At(6) != which) continue;
         const text = strings.from(record.u16At(10));
         const len = @min(record.u16At(8), text.bytes.len) / 2;
         const out = try arena.alloc(u8, len);
@@ -292,19 +282,55 @@ fn selectUncached(lib: *Library, request: Request) Allocator.Error!*Face {
     while (it.next()) |raw| {
         var buf: [64]u8 = undefined;
         const trimmed = std.mem.trim(u8, raw, " \t\r\n\"'");
-        if (trimmed.len > buf.len) continue;
+        if (trimmed.len == 0 or trimmed.len > buf.len) continue;
         const family = std.ascii.lowerString(&buf, trimmed);
         if (try lib.matchFamily(family, request)) |f| return f;
     }
-    for (serif_fonts ++ sans_fonts) |name| if (try lib.match(name, request)) |f| return f;
-    for (lib.faces.items) |f| if (try lib.load(f)) return f;
+    for (serif_fonts ++ sans_fonts) |name| if (try lib.match(name, request)) |f| return lib.adapt(f, request);
+    for (lib.faces.items) |f| if (try lib.load(f)) return lib.adapt(f, request);
     @panic("none of the installed fonts could be read");
 }
 
 pub fn matchFamily(lib: *Library, family: []const u8, request: Request) Allocator.Error!?*Face {
-    if (try lib.match(family, request)) |f| return f;
-    for (aliases.get(family) orelse return null) |name| if (try lib.match(name, request)) |f| return f;
+    if (try lib.match(family, request)) |f| return try lib.adapt(f, request);
+    for (aliases.get(family) orelse return null) |name| if (try lib.match(name, request)) |f| return try lib.adapt(f, request);
     return null;
+}
+
+fn adapt(lib: *Library, face: *Face, request: Request) Allocator.Error!*Face {
+    return lib.synthesize(face, .{
+        .weight = request.allowed.weight and request.weight > face.weight + 200,
+        .style = request.allowed.style and request.italic and !face.italic,
+    });
+}
+
+pub fn synthesize(lib: *Library, face: *Face, added: Synthesis) Allocator.Error!*Face {
+    if (added == Synthesis{} or face.font().bitmaps != null) return face;
+    const entry = try lib.synthesized.getOrPut(lib.gpa, .{ .face = face.index, .added = added });
+    if (!entry.found_existing) {
+        errdefer lib.synthesized.removeByPtr(entry.key_ptr);
+        const made = try lib.arena.allocator().create(Face);
+        made.* = face.*;
+        made.index = (2 << 24) + lib.synthesized.count();
+        made.added = added;
+        made.hinter = null;
+        made.latin = null;
+        entry.value_ptr.* = made;
+    }
+    return entry.value_ptr.*;
+}
+
+fn addSynthesis(face: *const Face, path: *Path, size: f32) Allocator.Error!void {
+    if (face.added.style) for (path.points.items) |*p| {
+        p[0] -= p[1] / 4;
+    };
+    if (!face.added.weight or path.verbs.items.len == 0) return;
+    const share = std.math.clamp((size - 9) / 27, 0, 1);
+    if (path.signedArea() < 0) try path.reverse();
+    var outer: Path = .{ .gpa = path.gpa };
+    defer outer.deinit();
+    try Stroker.stroke(&outer, path, size * std.math.lerp(1.0 / 24.0, 1.0 / 32.0, share));
+    try path.addPath(&outer);
 }
 
 pub fn adopt(lib: *Library, data: []const u8) Allocator.Error!?Adopted {
@@ -334,15 +360,24 @@ fn match(lib: *Library, family: []const u8, request: Request) Allocator.Error!?*
     var best: ?*Face = null;
     var best_score: u32 = std.math.maxInt(u32);
     for (lib.faces.items) |f| {
-        if (!std.mem.eql(u8, f.family, family)) continue;
-        const difference = @abs(@as(i32, f.weight) - request.weight);
-        const score: u32 = difference + if (f.italic != request.italic) @as(u32, 2000) else 0;
+        const is_own = std.mem.eql(u8, f.family, family);
+        if (!is_own and !std.mem.eql(u8, f.group, family)) continue;
+        const difference = @abs(darkness(f.weight) - darkness(request.weight));
+        const score: u32 = difference + @as(u32, if (f.italic != request.italic) 2000 else 0) + @as(u32, if (!is_own and f.is_narrow) 5000 else 0);
         if (score < best_score and try lib.load(f)) {
             best = f;
             best_score = score;
         }
     }
     return best;
+}
+
+fn darkness(weight: u16) i32 {
+    const steps = [_][2]i32{ .{ 0, 0 }, .{ 100, 0 }, .{ 200, 40 }, .{ 300, 50 }, .{ 350, 55 }, .{ 380, 75 }, .{ 400, 80 }, .{ 500, 100 }, .{ 600, 180 }, .{ 700, 200 }, .{ 800, 205 }, .{ 900, 210 }, .{ 1000, 215 } };
+    for (steps[0 .. steps.len - 1], steps[1..]) |a, b| {
+        if (weight <= b[0]) return a[1] + @divTrunc((weight - a[0]) * (b[1] - a[1]), b[0] - a[0]);
+    }
+    return 215;
 }
 
 fn load(lib: *Library, face: *Face) Allocator.Error!bool {
@@ -358,12 +393,18 @@ fn load(lib: *Library, face: *Face) Allocator.Error!bool {
 }
 
 pub fn faceFor(lib: *Library, primary: *Face, cp: u21, as_emoji: bool) Allocator.Error!*Face {
-    if (cp < 0x80) return primary;
     if (as_emoji) for ([_][]const u8{ "noto color emoji", "twemoji" }) |name| {
         const f = (try lib.match(name, .{ .families = "", .weight = 400, .italic = false })) orelse continue;
         if (f.font().bitmaps != null and f.font().glyphIndex(cp) != 0) return f;
     };
     if (primary.font().glyphIndex(cp) != 0) return primary;
+    return lib.synthesize(try lib.fallbackFor(primary, cp), .{
+        .weight = primary.added.weight or primary.weight >= 600,
+        .style = primary.added.style or primary.italic,
+    });
+}
+
+fn fallbackFor(lib: *Library, primary: *Face, cp: u21) Allocator.Error!*Face {
     const entry = try lib.fallbacks.getOrPut(lib.gpa, cp);
     if (!entry.found_existing) {
         entry.value_ptr.* = primary;
@@ -378,67 +419,25 @@ pub fn faceFor(lib: *Library, primary: *Face, cp: u21, as_emoji: bool) Allocator
     return entry.value_ptr.*;
 }
 
-pub const TextStyle = struct { face: *Face, size: f32, letter_spacing: f32 = 0, web: ?*const WebFonts.Selection = null };
+pub const TextStyle = struct {
+    face: *Face,
+    size: f32,
+    letter_spacing: f32 = 0,
+    web: ?*const WebFonts.Selection = null,
+    features: *const Text.Features = &Text.Features.default,
+    is_rtl: bool = false,
+    around: [2]u21 = .{ 0, 0 },
+};
 
 pub const Glyph = struct {
     face: *Face,
     index: u16,
     x: f32,
+    y: f32 = 0,
+    cluster: u32 = 0,
 };
 
-pub const GlyphIterator = struct {
-    lib: *Library,
-    style: TextStyle,
-    text: []const u8,
-    pos: usize = 0,
-    x: f32 = 0,
-    previous: ?Glyph = null,
-    letter: u8 = 0,
-    latin: ?*Latin = null,
-    scale: f32 = 0,
-
-    pub fn next(it: *GlyphIterator) Allocator.Error!?Glyph {
-        while (it.pos < it.text.len) {
-            const c = it.text[it.pos];
-            const is_plain = if (it.style.web) |w| w.is_plain else true;
-            if (is_plain and c >= 0x20 and c < 0x7F and (it.pos + 1 == it.text.len or it.text[it.pos + 1] != 0xEF)) {
-                const l = it.latin orelse blk: {
-                    it.latin = try .of(it.lib, it.style.face);
-                    it.scale = it.style.face.advanceScale(it.style.size);
-                    break :blk it.latin.?;
-                };
-                if (!l.has_bitmap[c] and (it.letter != 0 or it.previous == null)) {
-                    if (it.letter != 0) it.x += l.kern(it.style.face, it.letter, c) * it.scale;
-                    const glyph: Glyph = .{ .face = it.style.face, .index = l.index[c], .x = it.x };
-                    it.x += it.style.letter_spacing + l.advance[c] * it.scale;
-                    it.pos += 1;
-                    it.letter = c;
-                    it.previous = glyph;
-                    return glyph;
-                }
-            }
-            it.letter = 0;
-            const cp = decode(it.text, &it.pos);
-            if (isInvisible(cp)) continue;
-            const as_emoji = emoji.isPicture(cp) or std.mem.startsWith(u8, it.text[it.pos..], "\u{FE0F}");
-            const face = if (it.style.web) |w| try w.faceFor(cp, as_emoji) else try it.lib.faceFor(it.style.face, cp, as_emoji);
-            const index = face.font().glyphIndex(cp);
-            const scale = face.advanceScale(it.style.size);
-            if (it.previous) |p| if (p.face == face) {
-                it.x += face.font().kerning(p.index, index) * scale;
-            };
-            const glyph: Glyph = .{ .face = face, .index = index, .x = it.x };
-            it.x += it.style.letter_spacing + if (face.font().bitmap(index)) |b|
-                b.advance * it.style.size / b.ppem
-            else
-                face.font().advance(index) * scale;
-            it.previous = glyph;
-            if (is_plain and cp >= 0x20 and cp < 0x7F) it.letter = @intCast(cp);
-            return glyph;
-        }
-        return null;
-    }
-};
+pub const GlyphIterator = Text.GlyphIterator;
 
 pub fn decode(text: []const u8, pos: *usize) u21 {
     const rest = text[pos.*..];
@@ -451,13 +450,6 @@ pub fn decode(text: []const u8, pos: *usize) u21 {
     }
     pos.* += 1;
     return 0xFFFD;
-}
-
-fn isInvisible(cp: u21) bool {
-    return switch (cp) {
-        0...0x1F, 0x7F, 0xAD, 0x200B...0x200F, 0x2028...0x202E, 0x2060...0x2064, 0xFE00...0xFE0F, 0xFEFF => true,
-        else => false,
-    };
 }
 
 pub fn textWidth(lib: *Library, style: TextStyle, text: []const u8) Allocator.Error!f32 {
@@ -482,15 +474,22 @@ pub fn mask(lib: *Library, face: *Face, glyph: u16, size: f32, subpixel: u8) All
 pub fn hintedOutline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, size: f32, shift: f32) Allocator.Error!Path {
     const font = face.font();
     var path: Path = .{ .gpa = arena };
-    if (font.cff2) |*cff| {
-        try cff.addTo(&path, glyph, size, font.units_per_em, shift);
+    if (font.cff) |*cff| {
+        try cff.addTo(&path, glyph, size, font.units_per_em, shift, !face.added.style);
+        try addSynthesis(face, &path, size);
         return path;
     }
     const shape = try font.load(arena, glyph);
+    if (face.added.style) {
+        const base = try lib.outline(arena, face, glyph, size) orelse return path;
+        for (base.points.items) |*p| p[0] += shift;
+        return base;
+    }
     if (face.hinter == null) face.hinter = try .init(lib.arena.allocator(), font);
     const size_26_6: i32 = @intFromFloat(@min(size, 4096) * 64);
     try face.hinter.?.apply(arena, glyph, shape, font.units_per_em, size_26_6);
     try shape.addTo(&path, shift);
+    try addSynthesis(face, &path, size);
     return path;
 }
 
@@ -498,8 +497,9 @@ pub fn outline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, size: f
     _ = lib;
     const font = face.font();
     var path: Path = .{ .gpa = arena };
-    if (font.cff2) |*cff| {
-        try cff.addTo(&path, glyph, size, font.units_per_em, 0);
+    if (font.cff) |*cff| {
+        try cff.addTo(&path, glyph, size, font.units_per_em, 0, !face.added.style);
+        try addSynthesis(face, &path, size);
         return path;
     }
     const reference = 1024;
@@ -514,6 +514,7 @@ pub fn outline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, size: f
         p[0] *= size / reference;
         p[1] *= size / reference;
     }
+    try addSynthesis(face, &path, size);
     return path;
 }
 

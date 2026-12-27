@@ -1970,6 +1970,7 @@ fn tryStatement(c: *Compiler, n: *const Node) Error!void {
     if (protected_end > start) try c.f.handlers.append(c.arena, .{ .start = start, .end = protected_end, .target = c.here(), .register = x.value, .is_catch = false });
     try c.loadConstant(x.kind, .int(-1));
     c.land(&x.entries);
+    try c.emit(.close_upvalues, 0, x.value + 1, 0, 0);
     const completion = c.f.completion;
     if (completion != null) c.f.completion = c.temp();
     try c.block(finalizer);

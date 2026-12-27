@@ -4,6 +4,7 @@ const Heap = @import("Heap.zig");
 const Value = @import("value.zig").Value;
 const String = @import("string.zig").String;
 const object = @import("object.zig");
+const jit = @import("jit.zig");
 
 pub const Op = enum(u8) {
     data,
@@ -134,6 +135,8 @@ pub const Op = enum(u8) {
     import_call,
     import_meta,
     rethrow,
+    leave,
+    enter_native,
 };
 
 pub const Instruction = packed struct(u64) {
@@ -226,11 +229,17 @@ pub const Code = struct {
     is_generator: bool = false,
     is_class_constructor: bool = false,
     is_derived: bool = false,
+    heat: u32 = 0,
+    native: ?*jit.Native = null,
 
     pub const Kind = enum { normal, arrow, method, constructor };
 
     pub fn isConstructor(c: *const Code) bool {
         return (c.kind == .normal or c.kind == .constructor) and !c.is_async and !c.is_generator;
+    }
+
+    pub fn isPlain(c: *const Code) bool {
+        return !c.is_generator and !c.is_async and !c.is_class_constructor;
     }
 
     pub fn trace(c: *Code, h: *Heap) void {
@@ -254,9 +263,11 @@ pub const Code = struct {
             h.markOptional(t.object);
         }
         h.countExternal(c.instructions.len * 12 + c.caches.len * @sizeOf(Cache));
+        if (c.native) |n| h.countExternal(n.memory.len + n.entries.len * 4);
     }
 
     pub fn finalize(c: *Code, gpa: Allocator) void {
+        if (c.native) |n| n.destroy(gpa);
         gpa.free(c.instructions);
         gpa.free(c.positions);
         gpa.free(c.constants);
@@ -302,7 +313,7 @@ pub const Closure = struct {
     realm: *@import("Realm.zig"),
     module: ?*@import("Module.zig") = null,
     upvalue_count: u32 = 0,
-    external: ?[]*Upvalue = null,
+    external: ?[*]*Upvalue = null,
     owned: ?[]*Upvalue = null,
 
     pub fn finalize(c: *Closure, gpa: Allocator) void {
@@ -310,9 +321,8 @@ pub const Closure = struct {
     }
 
     pub inline fn upvalues(c: *Closure) []*Upvalue {
-        if (c.external) |e| return e;
-        const tail: [*]*Upvalue = @ptrFromInt(@intFromPtr(c) + @sizeOf(Closure));
-        return tail[0..c.upvalue_count];
+        const table: [*]*Upvalue = c.external orelse @ptrFromInt(@intFromPtr(c) + @sizeOf(Closure));
+        return table[0..c.upvalue_count];
     }
 
     pub fn trace(c: *Closure, h: *Heap) void {

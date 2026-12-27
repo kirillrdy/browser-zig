@@ -66,7 +66,7 @@ pub const Kind = enum(u8) {
         };
     }
 
-    fn prototype(k: Kind) Realm.Intrinsic {
+    pub fn prototype(k: Kind) Realm.Intrinsic {
         return @fromBackingInt(@intCast(@backingInt(Realm.Intrinsic.int8_array_prototype) + @backingInt(k)));
     }
 };
@@ -97,6 +97,8 @@ pub const View = struct {
     offset: usize,
     fixed: ?usize,
     kind: Kind,
+    count: usize = 0,
+    end: usize = 0,
 
     pub fn trace(v: *View, h: *Heap) void {
         h.markCell(v.buffer);
@@ -141,6 +143,13 @@ pub fn fastGet(o: *const Object, i: usize) ?Value {
     return read(v.kind, v.bytes().ptr, i);
 }
 
+pub fn fastSet(o: *const Object, i: usize, value: Value) bool {
+    const v = o.cell(View);
+    if (v.kind.isBig() or !value.isNumber()) return false;
+    if (i < v.length()) store(v.kind, v.bytes().ptr, i, encode(v.kind, value.asNumber()));
+    return true;
+}
+
 pub fn lengthOf(o: *const Object) usize {
     return o.cell(View).length();
 }
@@ -182,7 +191,10 @@ fn toBigInt(vm: *Vm, v: Value) Error!*BigInt {
 
 fn convert(vm: *Vm, kind: Kind, v: Value) Error!u64 {
     if (kind.isBig()) return (try toBigInt(vm, v)).low64();
-    const d = if (v.isInt()) @as(f64, @floatFromInt(v.asInt())) else try vm.toNumber(v);
+    return encode(kind, if (v.isInt()) @floatFromInt(v.asInt()) else try vm.toNumber(v));
+}
+
+fn encode(kind: Kind, d: f64) u64 {
     return switch (kind) {
         .float32 => @as(u32, @bitCast(@as(f32, @floatCast(d)))),
         .float64 => @bitCast(d),
@@ -238,9 +250,13 @@ pub fn newArray(vm: *Vm, kind: Kind, length: usize) Error!*Object {
     return newView(vm, kind, try newBuffer(vm, length * kind.size()), 0, length, vm.realm.get(kind.prototype()));
 }
 
-fn newView(vm: *Vm, kind: Kind, buffer: *Object, offset: usize, length: ?usize, prototype: *Object) Error!*Object {
+pub fn newView(vm: *Vm, kind: Kind, buffer: *Object, offset: usize, length: ?usize, prototype: *Object) Error!*Object {
     const v = try vm.heap.create(View);
     v.* = .{ .buffer = buffer, .offset = offset, .fixed = length, .kind = kind };
+    if (length) |n| {
+        v.count = n;
+        v.end = offset + n * kind.size();
+    }
     return vm.newCellObject(prototype, .typed_array, v);
 }
 

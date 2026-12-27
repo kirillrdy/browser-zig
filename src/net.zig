@@ -4,6 +4,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Cookies = @import("Cookies.zig");
 pub const Pool = @import("net/Pool.zig");
+const Connection = @import("net/Connection.zig");
+pub const Cache = @import("net/Cache.zig");
 const url_parser = @import("web/url.zig");
 const Url = url_parser.Url;
 
@@ -13,7 +15,13 @@ pub const Response = struct {
     content_type: []const u8 = "",
     headers: []const u8 = "",
     body: []const u8,
+    fresh_until: i64 = 0,
+    cleared: []const Clearing = &.{},
 };
+
+pub const Clearing = struct { url: []const u8, storage: bool };
+
+pub const Partition = struct { top: ?[]const u8 = null, frame: ?[]const u8 = null, is_frame: bool = false };
 
 pub const Request = struct {
     url: []const u8,
@@ -27,6 +35,9 @@ pub const Request = struct {
     mode: Mode = .no_cors,
     by_user: bool = false,
     credentials: Credentials = .include,
+    stream: ?*?*Connection = null,
+    cache: Cache.Mode = .default,
+    partition: ?Partition = null,
 };
 
 pub const Destination = enum { empty, document, iframe, script, style, image, audio, video, worker, font };
@@ -38,7 +49,7 @@ pub const Credentials = enum { include, same_origin, omit };
 pub const Post = struct { body: []const u8, content_type: []const u8 };
 
 const max_body = 32 << 20;
-const user_agent = "Mozilla/5.0 (X11; Linux x86_64) BrowserZig/1.0 Chrome/153.0.0.0 AppleWebKit/537.36 Safari/537.36";
+pub const user_agent = "Mozilla/5.0 (X11; Linux x86_64) BrowserZig/1.0 Chrome/153.0.0.0 AppleWebKit/537.36 Safari/537.36";
 const max_redirects = 20;
 
 const content_types = [_][2][]const u8{
@@ -46,6 +57,8 @@ const content_types = [_][2][]const u8{
     .{ ".mjs", "text/javascript" },           .{ ".css", "text/css" },                 .{ ".json", "application/json" },
     .{ ".svg", "image/svg+xml" },             .{ ".png", "image/png" },                .{ ".jpg", "image/jpeg" },
     .{ ".woff2", "font/woff2" },              .{ ".wasm", "application/wasm" },        .{ ".gif", "image/gif" },
+    .{ ".webp", "image/webp" },               .{ ".apng", "image/apng" },              .{ ".jpeg", "image/jpeg" },
+    .{ ".avif", "image/avif" },
 };
 
 fn contentTypeOf(path: []const u8) []const u8 {
@@ -58,9 +71,9 @@ fn decodeData(arena: Allocator, url: []const u8) !Response {
     const comma = std.mem.findScalar(u8, rest, ',') orelse return error.InvalidUrl;
     const kind = rest[0..comma];
     const text = std.Uri.percentDecodeInPlace(try arena.dupe(u8, rest[comma + 1 ..]));
-    if (!std.ascii.endsWithIgnoreCase(kind, ";base64")) return .{ .url = url, .body = text, .content_type = if (kind.len == 0) "text/plain" else kind };
+    if (!std.ascii.endsWithIgnoreCase(kind, ";base64")) return .{ .url = url, .body = text, .content_type = if (kind.len == 0) "text/plain" else kind, .fresh_until = std.math.maxInt(i64) };
     const body = base64.decode(arena, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidUrl;
-    return .{ .url = url, .body = body, .content_type = kind[0 .. kind.len - ";base64".len] };
+    return .{ .url = url, .body = body, .content_type = kind[0 .. kind.len - ";base64".len], .fresh_until = std.math.maxInt(i64) };
 }
 
 pub fn send(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Request) !Response {
@@ -74,15 +87,24 @@ pub fn send(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
     }
     const own: ?Url = if (options.initiator) |from| try url_parser.parse(arena, from, null) else null;
     var hop = options;
+    var fresh_until: i64 = std.math.maxInt(i64);
+    var cleared: std.ArrayList(Clearing) = .empty;
     for (0..max_redirects + 1) |_| {
         const url = try url_parser.parse(arena, hop.url, null) orelse return error.InvalidUrl;
         if (!std.mem.eql(u8, url.scheme, "http:") and !std.mem.eql(u8, url.scheme, "https:")) return error.UnsupportedScheme;
-        if (hop.mode == .cors and !isSimple(hop)) if (own) |*o| if (!std.mem.eql(u8, try o.origin(arena), try url.origin(arena))) try preflight(arena, client, hop, url, o);
+        if (hop.mode == .cors and hop.stream == null and !isSimple(hop)) if (own) |*o| if (!std.mem.eql(u8, try o.origin(arena), try url.origin(arena))) try preflight(arena, client, hop, url, o);
         const answer = try exchange(arena, client, cookies, hop, url, if (own) |*o| o else null);
         const location = switch (answer) {
-            .response => |response| return response,
+            .response => |response| {
+                var last = response;
+                last.fresh_until = @min(fresh_until, response.fresh_until);
+                last.cleared = try std.mem.concat(arena, Clearing, &.{ cleared.items, response.cleared });
+                return last;
+            },
             .redirect => |r| r,
         };
+        fresh_until = @min(fresh_until, location.fresh_until);
+        try cleared.appendSlice(arena, location.cleared);
         const next = try url_parser.parse(arena, location.to, hop.url) orelse return error.InvalidUrl;
         hop.url = try next.format(arena);
         const drops_body = location.status == 303 or (location.status <= 302 and std.mem.eql(u8, hop.method, "POST"));
@@ -122,8 +144,8 @@ fn isSafe(h: std.http.Header) bool {
 
 pub fn acceptOf(destination: Destination) []const u8 {
     return switch (destination) {
-        .document, .iframe => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        .image => "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+        .document, .iframe => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        .image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         .style => "text/css,*/*;q=0.1",
         else => "*/*",
     };
@@ -173,7 +195,38 @@ fn preflight(arena: Allocator, client: *Pool, hop: Request, url: Url, own: *cons
     for (names.items) |name| if (!listAllows(allowed, name, everyone and !std.mem.eql(u8, name, "authorization"))) return error.CorsRefused;
 }
 
-const Answer = union(enum) { response: Response, redirect: struct { status: u16, to: []const u8 } };
+const Answer = union(enum) { response: Response, redirect: struct { status: u16, to: []const u8, fresh_until: i64, cleared: []const Clearing } };
+
+pub fn siteOf(arena: Allocator, url: *const Url) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}//{s}", .{ url.scheme, Cookies.siteOf(url.host) });
+}
+
+fn cacheKey(arena: Allocator, options: Request, url: *const Url, address: []const u8, has_credentials: bool) Allocator.Error!?[]const u8 {
+    const p = options.partition orelse return null;
+    const own = try siteOf(arena, url);
+    return try std.fmt.allocPrint(arena, "{c}{c} {s} {s} {s}", .{ @as(u8, if (p.is_frame) 'f' else '-'), @as(u8, if (has_credentials) 'c' else '-'), p.top orelse own, p.frame orelse own, address });
+}
+
+fn clear(arena: Allocator, client: *Pool, jar: *Cookies, url: *const Url, address: []const u8, headers: []const std.http.Header) Allocator.Error![]const Clearing {
+    if (!Cookies.isSecure(url)) return &.{};
+    var cookies = false;
+    var cache = false;
+    var storage = false;
+    for (headers) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "clear-site-data")) continue;
+        var it = std.mem.splitScalar(u8, h.value, ',');
+        while (it.next()) |x| {
+            const kind = std.mem.trim(u8, x, " \t");
+            const everything = std.mem.eql(u8, kind, "\"*\"");
+            cookies = cookies or everything or std.mem.eql(u8, kind, "\"cookies\"");
+            cache = cache or everything or std.mem.eql(u8, kind, "\"cache\"");
+            storage = storage or everything or std.mem.eql(u8, kind, "\"storage\"");
+        }
+    }
+    if (cookies) jar.clearSite(url);
+    if (cache) if (client.cache) |c| c.clearOrigin(try url.origin(arena));
+    return if (cache or storage) try arena.dupe(Clearing, &.{.{ .url = address, .storage = storage }}) else &.{};
+}
 
 fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Request, url: Url, own: ?*const Url) !Answer {
     var plain = url;
@@ -231,7 +284,10 @@ fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
     }
 
     const none: ?[]const u8 = if (method.requestHasBody()) "" else null;
-    const reply = try client.send(arena, .{ .method = method, .uri = uri, .headers = headers.items, .user_agent = user_agent, .body = options.body orelse none });
+    const request: Pool.Request = .{ .method = method, .uri = uri, .headers = headers.items, .user_agent = user_agent, .body = options.body orelse none, .stream = options.stream };
+    const reply = try Cache.send(client.cache, client, arena, request, try cacheKey(arena, options, &url, address, jar != null), options.cache);
+    const fresh_until = Cache.freshUntil(reply.status, reply.headers, reply.requested, reply.received);
+    const cleared = if (reply.is_cached) &.{} else if (jar) |c| try clear(arena, client, c, &url, address, reply.headers) else &.{};
 
     var content_type: []const u8 = "";
     var location: ?[]const u8 = null;
@@ -246,10 +302,10 @@ fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
         try lines.print(arena, "{s}: {s}\r\n", .{ h.name, h.value });
     }
     if (location) |to| switch (reply.status) {
-        301, 302, 303, 307, 308 => return .{ .redirect = .{ .status = reply.status, .to = to } },
+        301, 302, 303, 307, 308 => return .{ .redirect = .{ .status = reply.status, .to = to, .fresh_until = fresh_until, .cleared = cleared } },
         else => {},
     };
-    return .{ .response = .{ .url = address, .status = reply.status, .content_type = content_type, .headers = lines.items, .body = reply.body } };
+    return .{ .response = .{ .url = address, .status = reply.status, .content_type = content_type, .headers = lines.items, .body = reply.body, .fresh_until = fresh_until, .cleared = cleared } };
 }
 
 pub fn resolve(arena: Allocator, base: []const u8, reference: []const u8) ![]const u8 {

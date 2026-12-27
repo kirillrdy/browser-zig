@@ -60,14 +60,19 @@ pub const Filter = union(enum) {
             .options => n.isTag(.option),
             .selected_options => n.isTag(.option) and n == forms.selectedOption(root),
             .controls => switch (n.tag() orelse return false) {
-                .button, .fieldset, .input, .object, .output, .select, .textarea => forms.formOf(n) == root,
-                else => false,
+                .input => forms.inputType(n) != .image and isOwned(n, root),
+                .button, .fieldset, .object, .output, .select, .textarea => isOwned(n, root),
+                else => n.isCustomControl() and isOwned(n, root),
             },
             .rows => n.isTag(.tr),
             .cells => n.isTag(.td) or n.isTag(.th),
             .bodies => n.isTag(.tbody),
             .labels => n.isTag(.label) and forms.labelled(n) == root,
         };
+    }
+
+    fn isOwned(n: *Node, root: *Node) bool {
+        return root.isTag(.fieldset) or forms.formOf(n) == root;
     }
 
     fn isShallow(f: Filter) bool {
@@ -99,7 +104,7 @@ pub const List = struct {
             var it = root.first_child;
             while (it) |n| : (it = n.next) if (l.filter.matches(n, root)) try l.items.append(gpa, n);
         } else {
-            const top = if (l.filter == .labels) root.topmost() else root;
+            const top = if (l.filter == .labels or (l.filter == .controls and root.isTag(.form))) root.topmost() else root;
             var it: ?*Node = top.following(top);
             while (it) |n| : (it = n.following(top)) if (l.filter.matches(n, root)) try l.items.append(gpa, n);
         }
@@ -167,6 +172,26 @@ pub fn static(page: *Page, items: []const *Node) Error!Value {
     const v, const l = try make(page, null, .static);
     try l.items.appendSlice(page.gpa, items);
     return v;
+}
+
+pub fn controls(owner: *Node) Error!Value {
+    return .object(try controlsObject(owner));
+}
+
+fn controlsObject(owner: *Node) Error!*Object {
+    const s = try owner.ensureState();
+    if (s.controls) |o| return @ptrCast(@alignCast(o));
+    const page = b.pageOfNode(owner);
+    const o = (try live(owner, .controls)).asObject();
+    try page.wrappers.append(page.arena.allocator(), o);
+    s.controls = o;
+    return o;
+}
+
+pub fn formProperty(vm: *Vm, o: *Object, key: Value) Error!?Value {
+    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    if (!node.isTag(.form) or !(key.isInt() or key.isString())) return null;
+    return List.get(vm, try controlsObject(node), key);
 }
 
 pub fn live(root: *Node, filter: Filter) Error!Value {

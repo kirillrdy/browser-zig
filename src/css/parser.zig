@@ -76,6 +76,8 @@ const Parser = struct {
     imports: std.ArrayList(Import) = .empty,
     fonts: std.ArrayList(FontRule) = .empty,
     container: ?*const Container = null,
+    outer: ?[]const selector.Selector = null,
+    budget: u32 = 1 << 21,
 
     fn layerNamed(p: *Parser, name: []const u8, parent: ?u32) Allocator.Error!u32 {
         const full = if (parent) |outer| try std.mem.concat(p.arena, u8, &.{ p.layers.items[outer], ".", name }) else name;
@@ -113,10 +115,50 @@ const Parser = struct {
                 continue;
             }
             const selectors = try selector.parseList(p.arena, prelude) orelse continue;
-            const declarations = try parseDeclarations(p.arena, body);
-            if (declarations.len == 0) continue;
-            try p.rules.append(p.arena, .{ .selectors = selectors, .declarations = declarations, .media = media, .layer = layer, .container = p.container });
+            try p.styleRule(selectors, body, media, layer, depth);
         }
+    }
+
+    fn styleRule(p: *Parser, selectors: []const selector.Selector, body: []const u8, media: ?u32, layer: ?u32, depth: usize) Allocator.Error!void {
+        if (depth > max_nesting) return;
+        const outside = p.outer;
+        defer p.outer = outside;
+        p.outer = selectors;
+        var nesting: ?selector.Nesting = null;
+        var run: usize = 0;
+        var pos: usize = 0;
+        while (pos < body.len) {
+            const end = scanTo(body, pos, ";{");
+            const prelude = std.mem.trimStart(u8, body[pos..end], " \t\r\n\x0c}");
+            if (end == body.len or body[end] == ';' or std.mem.startsWith(u8, prelude, "--")) {
+                pos = @min(scanTo(body, end, ";") + 1, body.len);
+                continue;
+            }
+            try p.declarations(selectors, body[run..pos], media, layer);
+            const close = scanTo(body, end + 1, "}");
+            pos = @min(close + 1, body.len);
+            run = pos;
+            const inner = body[end + 1 .. close];
+            if (prelude.len > 0 and prelude[0] == '@') {
+                try p.atRule(trim(prelude), inner, media, layer, depth);
+                continue;
+            }
+            if (nesting == null) nesting = try .of(p.arena, selectors, &p.budget);
+            const nested = try selector.parseNested(p.arena, trim(prelude), &nesting.?) orelse continue;
+            try p.styleRule(nested, inner, media, layer, depth + 1);
+        }
+        try p.declarations(selectors, body[run..], media, layer);
+    }
+
+    fn declarations(p: *Parser, selectors: []const selector.Selector, text: []const u8, media: ?u32, layer: ?u32) Allocator.Error!void {
+        const list = try parseDeclarations(p.arena, text);
+        if (list.len == 0) return;
+        try p.rules.append(p.arena, .{ .selectors = selectors, .declarations = list, .media = media, .layer = layer, .container = p.container });
+    }
+
+    fn block(p: *Parser, body: []const u8, media: ?u32, layer: ?u32, depth: usize) Allocator.Error!void {
+        if (p.outer) |selectors| return p.styleRule(selectors, body, media, layer, depth);
+        return p.ruleList(body, media, layer, depth);
     }
 
     fn atRule(p: *Parser, prelude: []const u8, body: []const u8, media: ?u32, layer: ?u32, depth: usize) Allocator.Error!void {
@@ -125,7 +167,7 @@ const Parser = struct {
         const condition = trim(prelude[name_end..]);
         if (std.ascii.eqlIgnoreCase(name, "media")) {
             try p.media.append(p.arena, .{ .query = condition, .parent = media });
-            try p.ruleList(body, @intCast(p.media.items.len - 1), layer, depth + 1);
+            try p.block(body, @intCast(p.media.items.len - 1), layer, depth + 1);
         } else if (std.ascii.eqlIgnoreCase(name, "container")) {
             const outer = p.container;
             defer p.container = outer;
@@ -135,14 +177,14 @@ const Parser = struct {
             const inner = try p.arena.create(Container);
             inner.* = .{ .name = if (is_named) condition[0..word_end] else "", .query = if (is_named) trim(condition[word_end..]) else condition, .parent = outer };
             p.container = inner;
-            try p.ruleList(body, media, layer, depth + 1);
+            try p.block(body, media, layer, depth + 1);
         } else if (std.ascii.eqlIgnoreCase(name, "layer")) {
             const layer_name = if (condition.len > 0) condition else try std.fmt.allocPrint(p.arena, "#{x}", .{@intFromPtr(body.ptr)});
-            try p.ruleList(body, media, try p.layerNamed(layer_name, layer), depth + 1);
+            try p.block(body, media, try p.layerNamed(layer_name, layer), depth + 1);
         } else if (std.ascii.eqlIgnoreCase(name, "font-face")) {
             try p.fonts.append(p.arena, .{ .body = body, .media = media });
         } else if (std.ascii.eqlIgnoreCase(name, "supports")) {
-            if (supports(condition)) try p.ruleList(body, media, layer, depth + 1);
+            if (supports(condition)) try p.block(body, media, layer, depth + 1);
         }
     }
 };
@@ -276,6 +318,78 @@ pub fn stripComments(arena: Allocator, source: []const u8) Allocator.Error![]con
         }
     }
     return out.items;
+}
+
+fn expectNested(arena: Allocator, css: []const u8, html: []const u8, expected: []const u8) !void {
+    const sheet = try parseStylesheet(arena, css);
+    const document = try @import("../html/TreeBuilder.zig").parse(arena, html);
+    const node = document.findFragment("t").?;
+    var best: u32 = 0;
+    var value: []const u8 = "";
+    for (sheet.rules) |rule| for (rule.selectors) |*s| {
+        const weight: u32 = @bitCast(s.specificity);
+        if (weight < best or !selector.matches(s, node)) continue;
+        best = weight;
+        value = rule.declarations[rule.declarations.len - 1].value;
+    };
+    try std.testing.expectEqualStrings(expected, value);
+}
+
+test "nested rules" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const html = "<div class=a><p class=c></p><b id=t class='b c' title='&'></b></div>";
+    for ([_][2][]const u8{
+        .{ ".a { color: red; .b { color: blue } }", "blue" },
+        .{ ".a { > .b { color: blue } }", "blue" },
+        .{ ".c { & + & { color: blue } }", "blue" },
+        .{ ".b { &.c { color: blue } color: red }", "blue" },
+        .{ "b { & { color: blue } color: red }", "red" },
+        .{ ".b { .a & { color: blue } }", "blue" },
+        .{ ".c { &b { color: blue } }", "blue" },
+        .{ ".a { [title='&'] { color: blue } }", "blue" },
+        .{ ".x, .a { .y, .b { color: blue } }", "blue" },
+        .{ "#x, .a { .b { color: blue } } .a .b.c.b { color: red }", "blue" },
+        .{ ".a { @supports (color: red) { .b { color: blue } } }", "blue" },
+        .{ ".b { @supports (color: red) { color: blue } }", "blue" },
+        .{ ".a { .b { &:not(.x) { color: blue } } }", "blue" },
+        .{ ".b { :is(&, i) { color: red } .z { color: green } }", "red" },
+        .{ ".a { :is(& > i, .b) { color: blue } }", "blue" },
+        .{ ".a { .b:unknown { color: red } } .b { color: blue }", "blue" },
+        .{ ".b::before { & { color: red } }", "" },
+        .{ ".b { --x: { a: b }; color: blue }", "blue" },
+    }) |case| expectNested(arena, case[0], html, case[1]) catch |err| {
+        std.debug.print("nested: {s}\n", .{case[0]});
+        return err;
+    };
+}
+
+test "nested rules cannot multiply without end" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "&,&,&,&{", "& & &{", ":is(&,&,&) &{", "a,b,c{" }) |piece| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(arena, "a,b{");
+        for (0..30) |_| try text.appendSlice(arena, piece);
+        try text.appendSlice(arena, "color:red");
+        const sheet = try parseStylesheet(arena, text.items);
+        for (sheet.rules) |rule| for (rule.selectors) |s| try std.testing.expect(s.weight <= 1 << 21);
+    }
+}
+
+test "damaged nested rules" {
+    var random: std.Random.DefaultPrng = .init(7);
+    const r = random.random();
+    const source = ".a,#b{color:red;&:hover,> .c &{x:y;@media print{&&{--v:{a:b};}}}:is(&,.d)+e::before{color:blue}@layer q{f{g:h}}}";
+    for (0..4000) |_| {
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        var text = source.*;
+        for (0..r.uintLessThan(usize, 9)) |_| text[r.uintLessThan(usize, text.len)] = source[r.uintLessThan(usize, source.len)];
+        _ = try parseStylesheet(arena_state.allocator(), text[0..r.uintAtMost(usize, text.len)]);
+    }
 }
 
 test "rules, comments, at-rules and recovery" {

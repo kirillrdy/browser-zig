@@ -1,0 +1,48 @@
+ibm866 ibm866 2614107382
+iso-8859-2 iso-8859-2 3920492325
+iso-8859-3 iso-8859-3 2012642321
+iso-8859-4 iso-8859-4 3630823244
+iso-8859-5 iso-8859-5 1386337476
+iso-8859-6 iso-8859-6 1065593038
+iso-8859-7 iso-8859-7 971410060
+iso-8859-8 iso-8859-8 1140404041
+iso-8859-8-i iso-8859-8-i 1140404041
+iso-8859-10 iso-8859-10 1823662953
+iso-8859-13 iso-8859-13 523888243
+iso-8859-14 iso-8859-14 639966327
+iso-8859-15 iso-8859-15 3678790780
+iso-8859-16 iso-8859-16 1156606328
+koi8-r koi8-r 2658355100
+koi8-u koi8-u 1290890000
+macintosh macintosh 174805249
+windows-874 windows-874 3097617666
+windows-1250 windows-1250 1005729270
+windows-1251 windows-1251 1697948412
+latin1 windows-1252 3838161034
+windows-1253 windows-1253 3111518514
+windows-1254 windows-1254 1444879970
+windows-1255 windows-1255 348814014
+windows-1256 windows-1256 307062117
+windows-1257 windows-1257 3103570791
+windows-1258 windows-1258 1826577005
+x-mac-cyrillic x-mac-cyrillic 3119043287
+x-user-defined x-user-defined 1773600896
+utf-16 utf-16le 2068813914
+utf-16be utf-16be 4276177914
+unicode utf-16le 2068813914
+ascii windows-1252 3838161034
+ RangeError Failed to construct 'TextDecoder': The encoding label provided ('') is invalid.
+UTF8 utf-8 562587712
+bad RangeError Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid.
+ws utf-8
+rep RangeError Failed to construct 'TextDecoder': The encoding label provided ('iso-2022-kr') is invalid.
+props true true
+fuzz utf-8 589063302 0
+fuzz utf-16le 3972717164 0
+fuzz utf-16be 1014243059 0
+bom 61,61,feff 61 61 feff 61
+type TypeError Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.
+null TypeError Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.
+view B
+buf AB
+fatalreuse A

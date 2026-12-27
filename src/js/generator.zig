@@ -75,6 +75,7 @@ pub fn create(vm: *Vm, callee: *Object, this: Value, args: []const Value) Error!
             .generator = g,
             .previous_top = 0,
             .previous_realm = vm.realm,
+            .upvalue_table = closure.upvalues().ptr,
         },
     };
     return g;

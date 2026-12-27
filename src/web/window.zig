@@ -12,6 +12,7 @@ const events = @import("events.zig");
 const nodes = @import("nodes.zig");
 const range = @import("range.zig");
 const url_parser = @import("url.zig");
+const site_data = @import("site_data.zig");
 const webgl = @import("webgl.zig");
 const workers = @import("workers.zig");
 const parser = @import("../css/parser.zig");
@@ -307,7 +308,8 @@ fn request(vm: *Vm, c: *const Call) Error!Value {
     const wanted_mode = try b.string(vm, c.arg(6));
     const fetch_mode: net.Mode = if (std.mem.eql(u8, wanted_mode, "no-cors")) .no_cors else if (std.mem.eql(u8, wanted_mode, "same-origin")) .same_origin else if (std.mem.eql(u8, wanted_mode, "navigate")) .navigate else .cors;
     const destination: net.Destination = if (c.args.len > 7) std.meta.stringToEnum(net.Destination, try b.string(vm, c.arg(7))) orelse .empty else .empty;
-    try page.engine.request(page, .{ .url = try target.format(a), .method = try b.string(vm, c.arg(0)), .headers = headers.items, .body = body, .credentials = credentials, .mode = fetch_mode, .destination = destination }, c.arg(4));
+    const cache = std.meta.stringToEnum(net.Cache.Mode, try workers.underscored(vm, c.arg(8))) orelse .default;
+    try page.engine.request(page, .{ .cache = cache, .url = try target.format(a), .method = try b.string(vm, c.arg(0)), .headers = headers.items, .body = body, .credentials = credentials, .mode = fetch_mode, .destination = destination }, c.arg(4));
     return .undefined;
 }
 
@@ -329,7 +331,7 @@ fn revokeBlob(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn encodeUtf8(vm: *Vm, c: *const Call) Error!Value {
-    const string = try b.string(vm, c.arg(0));
+    const string = try b.wellFormed(vm, c.arg(0));
     const array = try js.typed_array.newArray(vm, .uint8, string.len);
     @memcpy(js.typed_array.bytesOf(.object(array)).?[0..string.len], string);
     return .object(array);
@@ -498,14 +500,18 @@ fn isLive(_: *Vm, c: *const Call) Error!Value {
 
 fn getStorage(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOf(vm);
+    const origin = try site_data.originOf(b.scratch(vm), page.ownUrl());
     const key = try std.fmt.allocPrint(b.scratch(vm), "{s}{s}", .{ switch (c.native().magic) {
         0 => "local:",
         1 => "session:",
         2 => "databases:",
         3 => "registrations:",
         else => "caches:",
-    }, if (try url_parser.parse(b.scratch(vm), page.ownUrl(), null)) |u| (if (std.mem.eql(u8, u.scheme, "file:")) "file:" else try u.origin(b.scratch(vm))) else "null" });
-    return page.engine.storage(vm, key);
+    }, origin });
+    const is_new = !page.engine.storages.contains(key);
+    const map = try page.engine.storage(vm, key);
+    if (is_new and c.native().magic == 0) try site_data.fillLocal(vm, origin, map.asObject());
+    return map;
 }
 
 const named_class: js.object.HostClass = .{ .name = "WindowProperties", .get = namedElement };
@@ -638,11 +644,17 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "glPicture", .{}, webgl.picture },
         .{ "glPresent", .{}, webgl.present },
         .{ "glFrame", .{}, webgl.frame },
-        .{ "submitForm", .{}, formEntries },
+        .{ "submitForm", .{}, @import("submission.zig").entries },
         .{ "media", .{}, @import("media.zig").create },
     });
     try installAll(vm, o, &workers.functions);
+    try installAll(vm, o, &@import("sockets.zig").functions);
+    try installAll(vm, o, &site_data.functions);
     try installAll(vm, o, &@import("fonts.zig").functions);
+    try installAll(vm, o, &@import("text_decoder.zig").functions);
+    try installAll(vm, o, &@import("caret.zig").functions);
+    try installAll(vm, o, &@import("internals.zig").functions);
+    try installAll(vm, o, &@import("validation.zig").functions);
     return o;
 }
 
@@ -650,26 +662,4 @@ fn serialize(vm: *Vm, c: *const Call) Error!Value {
     var out: std.ArrayList(u8) = .empty;
     try @import("serializer.zig").node(b.scratch(vm), &out, try b.argNode(vm, c, 0), true);
     return b.text(vm, out.items);
-}
-
-fn formEntries(vm: *Vm, c: *const Call) Error!Value {
-    const forms = @import("forms.zig");
-    const form = try b.argNode(vm, c, 0);
-    const list = try vm.newArray(&.{});
-    const top = form.topmost();
-    var it: ?*b.Node = top;
-    while (it) |n| : (it = n.following(top)) {
-        const name = n.attr("name") orelse continue;
-        switch (n.tag() orelse continue) {
-            .input, .select, .textarea => {},
-            else => continue,
-        }
-        if (forms.formOf(n) != form or forms.isDisabled(n)) continue;
-        if (n.isTag(.input)) if (n.attr("type")) |t| {
-            if ((std.ascii.eqlIgnoreCase(t, "checkbox") or std.ascii.eqlIgnoreCase(t, "radio")) and !n.isChecked()) continue;
-        };
-        try list.push(&vm.heap, try b.text(vm, name));
-        try list.push(&vm.heap, try b.text(vm, try forms.valueOf(b.scratch(vm), n)));
-    }
-    return .object(list);
 }

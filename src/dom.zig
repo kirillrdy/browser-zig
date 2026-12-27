@@ -13,6 +13,8 @@ pub const Tag = enum {
     b,
     base,
     basefont,
+    bdi,
+    bdo,
     bgsound,
     big,
     blockquote,
@@ -145,6 +147,8 @@ pub const Element = struct {
     namespace: Namespace = .html,
 };
 
+pub const Validity = enum { none, valid, invalid };
+
 pub const State = struct {
     value: ?[]const u8 = null,
     checked: ?bool = null,
@@ -161,8 +165,18 @@ pub const State = struct {
     load: ?*anyopaque = null,
     script_done: bool = false,
     custom: ?*anyopaque = null,
-    custom_state: enum(u8) { none, upgraded, failed } = .none,
+    custom_state: enum(u8) { none, upgraded, failed, constructing } = .none,
     closed: bool = false,
+    delegates_focus: bool = false,
+    is_form_associated: bool = false,
+    was_disabled: bool = false,
+    was_edited: bool = false,
+    form_owner: ?*Node = null,
+    internals: ?*anyopaque = null,
+    controls: ?*anyopaque = null,
+    custom_states: []const []const u8 = &.{},
+    validity: u16 = 0,
+    validation_message: []const u8 = "",
 };
 
 pub const Node = struct {
@@ -310,6 +324,41 @@ pub const Node = struct {
         return node.attr(if (node.isTag(.option)) "selected" else "checked") != null;
     }
 
+    pub fn isCustomControl(node: *const Node) bool {
+        const s = node.state orelse return false;
+        return s.is_form_associated and s.custom_state == .upgraded;
+    }
+
+    pub fn canBeDisabled(node: *const Node) bool {
+        return switch (node.tag() orelse return false) {
+            .input, .button, .select, .textarea, .option, .optgroup, .fieldset => true,
+            else => node.isCustomControl(),
+        };
+    }
+
+    pub fn isDisabled(node: *const Node) bool {
+        if (!node.canBeDisabled()) return false;
+        if (node.attr("disabled") != null) return true;
+        if (node.isTag(.optgroup)) return false;
+        if (node.isTag(.option)) if (node.parent) |p| {
+            if (p.isTag(.optgroup) and p.attr("disabled") != null) return true;
+            const select = if (p.isTag(.optgroup)) p.parent orelse return false else p;
+            return select.isTag(.select) and select.isDisabled();
+        };
+        var child = node;
+        while (child.parent) |p| : (child = p) {
+            if (p.isTag(.fieldset) and p.attr("disabled") != null and !p.isFirstLegend(child)) return true;
+        }
+        return false;
+    }
+
+    fn isFirstLegend(fieldset: *const Node, child: *const Node) bool {
+        if (!child.isTag(.legend)) return false;
+        var it = fieldset.first_child;
+        while (it) |n| : (it = n.next) if (n.isTag(.legend)) return n == child;
+        return false;
+    }
+
     pub fn topmost(node: *Node) *Node {
         var it = node;
         while (it.parent) |p| it = p;
@@ -414,6 +463,7 @@ pub const Document = struct {
     hovered: ?*Node = null,
     active: ?*Node = null,
     target: ?*Node = null,
+    validity: ?*const fn (*const Node) Validity = null,
 
     pub fn create(arena: Allocator) Allocator.Error!*Document {
         const doc = try arena.create(Document);

@@ -11,6 +11,7 @@ const Inline = layout.Inline;
 const Origin = layout.Origin;
 const Floats = layout.Floats;
 const Extent = layout.Extent;
+const visual = @import("visual.zig");
 const sizes = @import("sizes.zig");
 const Edges = sizes.Edges;
 const snap = sizes.snap;
@@ -31,6 +32,7 @@ width: f32,
 line_x: f32 = 0,
 line_width: f32 = 0,
 indent: f32,
+is_rtl: bool,
 pen: f32 = 0,
 line: std.ArrayList(Piece) = .empty,
 break_at: ?usize = null,
@@ -45,11 +47,20 @@ clamped: ?f32 = null,
 widest: f32 = 0,
 float_width: f32 = 0,
 
-const Open = struct { origin: Origin, shift: f32, lean: f32 };
+pub const Open = struct {
+    origin: Origin,
+    shift: f32,
+    lean: f32,
+
+    fn of(p: Piece) Open {
+        const edge = Edges.init(p.origin.style, 0).top;
+        return .{ .origin = p.origin, .shift = p.shift, .lean = @round(edge) - edge };
+    }
+};
 
 const Nested = struct { shift: f32, metrics: Layout.FontMetrics };
 
-const Piece = struct {
+pub const Piece = struct {
     content: union(enum) { text: []const u8, open: bool, close: bool, line_break, box: *Box },
     origin: Origin,
     x: f32 = 0,
@@ -61,6 +72,8 @@ const Piece = struct {
     extent: ?[2]f32,
     shift: f32 = 0,
     skip: bool = false,
+    level: u8 = 0,
+    around: [2]u21 = .{ 0, 0 },
     lead: f32 = 0,
     offset: u32 = 0,
 };
@@ -80,6 +93,7 @@ pub fn add(b: *LineBreaker, item: *Inline) Allocator.Error!void {
     const arena = b.l.scratch;
     switch (item.*) {
         .text => |*t| try b.text(t),
+        .direction => |is_rtl| b.is_rtl = is_rtl,
         .line_break => |origin| {
             try b.breakPiece(origin);
             try b.finishLine(b.line.items.len, false);
@@ -131,6 +145,7 @@ pub fn add(b: *LineBreaker, item: *Inline) Allocator.Error!void {
                 .descent = height - above,
                 .extent = .{ above - shift, height - above + shift },
                 .shift = shift,
+                .level = box.level,
             });
             b.pen += total;
             b.has_content = true;
@@ -151,7 +166,7 @@ pub fn add(b: *LineBreaker, item: *Inline) Allocator.Error!void {
             if (b.isMeasuring() != null) return;
             const is_inline = box.style.was_inline;
             if (!is_inline and b.has_content) return b.below.append(arena, box);
-            try b.placeAbsolute(box, if (is_inline) b.line_x + b.pen else b.x);
+            try b.placeAbsolute(box, b.startOf(if (is_inline) b.pen else null));
         },
     }
 }
@@ -160,19 +175,26 @@ fn cutLastLine(b: *LineBreaker) Allocator.Error!void {
     if (b.isMeasuring() != null or b.done.items.len == 0) return;
     const f = &b.done.items[b.done.items.len - 1];
     if (f.content != .text) return;
-    const style = try textStyle(b.l.lib, f.origin.style);
+    const style = try f.textStyle(b.l.lib);
+    const right = f.x + f.width;
     var string = f.content.text;
     while (true) {
         const cut = try std.mem.concat(b.l.arena, u8, &.{ string, "\u{2026}" });
         const width = try b.l.lib.textWidth(style, cut);
-        if (f.x + width <= b.x + b.width or string.len == 0) {
+        if (if (f.isRightToLeft()) right - width >= b.x else f.x + width <= b.x + b.width or string.len == 0) {
             f.content = .{ .text = cut };
             f.width = snapUp(width);
+            if (f.isRightToLeft()) f.x = right - f.width;
             return;
         }
         string.len -= 1;
         while (string.len > 0 and string.ptr[string.len] & 0xC0 == 0x80) string.len -= 1;
     }
+}
+
+fn startOf(b: *const LineBreaker, pen: ?f32) f32 {
+    if (!b.block.is_rtl) return if (pen) |p| b.line_x + p else b.x;
+    return if (pen) |p| b.line_x + b.line_width - p else b.x + b.width;
 }
 
 fn placeAbsolute(b: *LineBreaker, box: *Box, x: f32) Allocator.Error!void {
@@ -256,6 +278,7 @@ fn breakPiece(b: *LineBreaker, origin: Origin) Allocator.Error!void {
 
 fn wordsOf(b: *LineBreaker, t: *Inline.Text, m: Layout.FontMetrics) Allocator.Error![]const Inline.Word {
     if (t.words) |w| return w;
+    if (t.level & 1 == 1) return b.wordsRightToLeft(t, m);
     var out: std.ArrayList(Inline.Word) = .empty;
     var glyphs: Library.GlyphIterator = .{ .lib = b.l.lib, .style = m.text, .text = t.text };
     const one_space = t.origin.style.white_space == .break_spaces;
@@ -263,14 +286,7 @@ fn wordsOf(b: *LineBreaker, t: *Inline.Text, m: Layout.FontMetrics) Allocator.Er
     var pos: usize = 0;
     while (pos < t.text.len) {
         var can_break_after = false;
-        if (t.text[pos] == '\n') {
-            pos += 1;
-        } else if (t.text[pos] == ' ') {
-            pos += 1;
-            if (!one_space) while (pos < t.text.len and t.text[pos] == ' ') {
-                pos += 1;
-            };
-        } else pos = wordEnd(t.text, pos, &can_break_after);
+        pos = tokenEnd(t.text, pos, one_space, &can_break_after);
         const before = glyphs.x;
         var above = m.above;
         var below = m.below;
@@ -288,6 +304,47 @@ fn wordsOf(b: *LineBreaker, t: *Inline.Text, m: Layout.FontMetrics) Allocator.Er
     const words = try b.l.arena.dupe(Inline.Word, out.items);
     t.words = words;
     return words;
+}
+
+fn wordsRightToLeft(b: *LineBreaker, t: *Inline.Text, m: Layout.FontMetrics) Allocator.Error![]const Inline.Word {
+    var out: std.ArrayList(Inline.Word) = .empty;
+    const one_space = t.origin.style.white_space == .break_spaces;
+    var pos: usize = 0;
+    while (pos < t.text.len) {
+        var can_break_after = false;
+        pos = tokenEnd(t.text, pos, one_space, &can_break_after);
+        try out.append(b.l.arena, .{ .end = @intCast(pos), .can_break_after = can_break_after, .width = 0, .lead = 0, .above = m.above, .below = m.below });
+    }
+    t.words = out.items;
+    if (std.mem.eql(u8, t.text, "\n")) return out.items;
+    var style = m.text;
+    style.is_rtl = true;
+    style.around = t.around;
+    var glyphs: Library.GlyphIterator = .{ .lib = b.l.lib, .style = style, .text = t.text };
+    var at: usize = 0;
+    var x = glyphs.x;
+    while (try glyphs.next()) |glyph| {
+        while (at > 0 and out.items[at - 1].end > glyph.cluster) at -= 1;
+        while (out.items[at].end <= glyph.cluster) at += 1;
+        const word = &out.items[at];
+        word.width += glyphs.x - x;
+        x = glyphs.x;
+        if (glyph.face == m.text.face or t.origin.style.line_height != .normal) continue;
+        const other = Layout.faceMetrics(m.text, glyph.face, t.origin.style);
+        word.above = @max(word.above, other.above);
+        word.below = @max(word.below, other.below);
+    }
+    return out.items;
+}
+
+fn tokenEnd(string: []const u8, start: usize, one_space: bool, can_break_after: *bool) usize {
+    if (string[start] == '\n') return start + 1;
+    if (string[start] != ' ') return wordEnd(string, start, can_break_after);
+    var pos = start + 1;
+    if (!one_space) while (pos < string.len and string[pos] == ' ') {
+        pos += 1;
+    };
+    return pos;
 }
 
 fn text(b: *LineBreaker, t: *Inline.Text) Allocator.Error!void {
@@ -317,7 +374,9 @@ fn text(b: *LineBreaker, t: *Inline.Text) Allocator.Error!void {
         }
         try b.line.append(b.l.scratch, .{
             .content = .{ .text = t.text[start..pos] },
-            .offset = @intCast(start),
+            .offset = @intCast(t.offset + start),
+            .level = t.level,
+            .around = .{ if (start == 0) t.around[0] else 0, if (pos == t.text.len) t.around[1] else 0 },
             .origin = t.origin,
             .width = width,
             .lead = word.lead,
@@ -335,26 +394,25 @@ fn text(b: *LineBreaker, t: *Inline.Text) Allocator.Error!void {
 }
 
 fn splitWord(b: *LineBreaker, t: Inline.Text, start: usize, end: usize, m: Layout.FontMetrics, shift: f32) Allocator.Error!void {
-    var pos = start;
-    while (pos < end) {
-        var next = pos;
+    const string = t.text[start..end];
+    var style = m.text;
+    style.is_rtl = t.level & 1 == 1;
+    const clusters = try Library.Text.clusters(b.l.lib, b.l.scratch, style, string);
+    var i: usize = 0;
+    while (i < clusters.len) {
+        var n = i;
         var width: f32 = 0;
-        var glyphs: Library.GlyphIterator = .{ .lib = b.l.lib, .style = m.text, .text = t.text[pos..pos] };
-        while (next < end) {
-            var after = next;
-            _ = Library.decode(t.text, &after);
-            glyphs.text = t.text[pos..after];
-            _ = try glyphs.next();
-            const wider = glyphs.x;
-            if (wider > b.line_width - b.pen and next > pos) break;
-            if (wider > b.line_width - b.pen and b.pen > 0) break;
+        while (n < clusters.len) : (n += 1) {
+            const wider = width + clusters[n].width;
+            if (wider > b.line_width - b.pen and (n > i or b.pen > 0)) break;
             width = wider;
-            next = after;
         }
-        if (next > pos) {
+        if (n > i) {
+            const from = clusters[i].start;
             try b.line.append(b.l.scratch, .{
-                .content = .{ .text = t.text[pos..next] },
-                .offset = @intCast(pos),
+                .content = .{ .text = string[from..clusters[n - 1].end] },
+                .offset = @intCast(t.offset + start + from),
+                .level = t.level,
                 .origin = t.origin,
                 .width = width,
                 .ascent = m.ascent,
@@ -365,12 +423,12 @@ fn splitWord(b: *LineBreaker, t: Inline.Text, start: usize, end: usize, m: Layou
             b.pen += width;
             b.has_content = true;
         }
-        if (next < end) {
+        if (n < clusters.len) {
             const before = b.y;
             try b.finishLine(b.line.items.len, false);
-            if (next == pos and b.y == before) return;
+            if (n == i and b.y == before) return;
         }
-        pos = next;
+        i = n;
     }
 }
 
@@ -405,25 +463,13 @@ pub fn finishLine(b: *LineBreaker, count: usize, last: bool) Allocator.Error!voi
         return;
     }
 
-    var pen = b.indent;
+    mergeTexts(pieces[0..count]);
     var above = b.strut.above;
     var below = b.strut.below;
     var tallest: f32 = 0;
-    for (pieces[0..count], 0..) |*p, at| {
-        if (p.skip) continue;
-        p.x = pen;
-        if (p.content == .text) {
-            const string = &p.content.text;
-            for (pieces[at + 1 .. count]) |*q| {
-                if (q.skip or q.content != .text or q.origin.node != p.origin.node or q.content.text.ptr != string.ptr + string.len) break;
-                string.len += q.content.text.len;
-                p.width += q.width;
-                q.skip = true;
-            }
-            p.width = @ceil((p.width - p.lead) * 64 - 0.02) / 64;
-        }
-        pen += p.width + p.margin[0] + p.margin[1];
+    for (pieces[0..count]) |p| {
         const extent = p.extent orelse continue;
+        if (p.skip) continue;
         switch (p.origin.style.vertical_align) {
             .top, .bottom => tallest = @max(tallest, extent[0] + extent[1]),
             else => {
@@ -433,15 +479,29 @@ pub fn finishLine(b: *LineBreaker, count: usize, last: bool) Allocator.Error!voi
         }
     }
     below = @max(below, tallest - above);
-    b.widest = @max(b.widest, pen);
+    const mixed = b.isMeasuring() == null and visual.isNeeded(b, pieces[0..count]);
+    const shown = if (mixed) try visual.arrange(b, pieces[0..count]) else pieces[0..count];
+    var pen: f32 = if (b.is_rtl) 0 else b.indent;
+    for (shown) |*p| {
+        if (p.skip) continue;
+        p.x = pen;
+        pen += p.width + p.margin[0] + p.margin[1];
+    }
+    const total = if (b.is_rtl) pen + b.indent else pen;
+    b.widest = @max(b.widest, total);
     if (b.isMeasuring() == null) {
-        const free = @max(0, b.line_width - pen);
-        const left = b.line_x + switch (b.block.text_align) {
-            .left => 0,
-            .center => snap(free / 2),
-            .right => free,
-        };
-        try b.emit(pieces[0..count], left, left + pen, b.y + above, .{ above, below });
+        const left = b.line_x + b.alignment(b.line_width - total);
+        if (mixed) {
+            var open = b.open;
+            b.open = .empty;
+            try b.emit(shown, left, left + pen, b.y + above, .{ above, below });
+            for (pieces[0..count]) |p| switch (p.content) {
+                .open => try open.append(b.l.scratch, .of(p)),
+                .close => _ = open.pop(),
+                else => {},
+            };
+            b.open = open;
+        } else try b.emit(shown, left, left + pen, b.y + above, .{ above, below });
     }
     b.y += above + below;
     b.indent = 0;
@@ -462,12 +522,36 @@ pub fn finishLine(b: *LineBreaker, count: usize, last: bool) Allocator.Error!voi
     }
     b.line.shrinkRetainingCapacity(rest);
     b.break_at = null;
-    for (b.below.items) |box| try b.placeAbsolute(box, b.x);
+    for (b.below.items) |box| try b.placeAbsolute(box, b.startOf(null));
     b.below.clearRetainingCapacity();
     const delayed = b.delayed.items;
     b.delayed = .empty;
     for (delayed) |box| try b.placeFloat(box);
     b.startLine();
+}
+
+fn mergeTexts(pieces: []Piece) void {
+    for (pieces, 0..) |*p, at| {
+        if (p.skip or p.content != .text) continue;
+        const string = &p.content.text;
+        for (pieces[at + 1 ..]) |*q| {
+            if (q.skip or q.content != .text or q.origin.node != p.origin.node or q.level != p.level or q.content.text.ptr != string.ptr + string.len) break;
+            string.len += q.content.text.len;
+            p.around[1] = q.around[1];
+            p.width += q.width;
+            q.skip = true;
+        }
+        p.width = @ceil((p.width - p.lead) * 64 - 0.02) / 64;
+    }
+}
+
+fn alignment(b: *const LineBreaker, free: f32) f32 {
+    if (free <= 0) return if (b.is_rtl) free else 0;
+    return switch (b.block.text_align.resolve(b.is_rtl)) {
+        .center => snap(free / 2),
+        .right => free,
+        else => 0,
+    };
 }
 
 fn emit(b: *LineBreaker, pieces: []const Piece, left: f32, right: f32, baseline: f32, line: [2]f32) Allocator.Error!void {
@@ -492,8 +576,7 @@ fn emit(b: *LineBreaker, pieces: []const Piece, left: f32, right: f32, baseline:
                 .origin = p.origin,
             }),
             .open => |cut| {
-                const edge = Edges.init(p.origin.style, 0).top;
-                try b.open.append(arena, .{ .origin = p.origin, .shift = p.shift, .lean = @round(edge) - edge });
+                try b.open.append(arena, .of(p));
                 try pending.append(arena, try b.elementFragment(p.origin, x, at, p.ascent, p.descent, !cut));
             },
             .close => |cut| {
@@ -512,6 +595,8 @@ fn emit(b: *LineBreaker, pieces: []const Piece, left: f32, right: f32, baseline:
                 .height = p.ascent + p.descent,
                 .content = .{ .text = string },
                 .offset = p.offset,
+                .level = p.level,
+                .around = p.around,
                 .origin = p.origin,
             }),
             .box => |box| {

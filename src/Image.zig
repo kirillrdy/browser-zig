@@ -8,10 +8,13 @@ const Library = @import("font/Library.zig");
 const css_parser = @import("css/parser.zig");
 const media = @import("css/media.zig");
 const net = @import("net.zig");
+const Animation = @import("image/Animation.zig");
+const avif = @import("image/avif.zig");
 const gif = @import("image/gif.zig");
 const jpeg = @import("image/jpeg.zig");
 const png = @import("image/png.zig");
 const svg = @import("image/svg.zig");
+const webp = @import("image/webp.zig");
 const TreeBuilder = @import("html/TreeBuilder.zig");
 
 const Image = @This();
@@ -21,21 +24,54 @@ content: union(enum) {
     vector: Vector,
 },
 natural: svg.Size,
+animation: ?*Animation = null,
 
 pub const Vector = struct { root: *Node };
 
-pub fn decode(arena: Allocator, data: []const u8) Allocator.Error!?Image {
-    const is_png = std.mem.startsWith(u8, data, png.signature);
-    const is_gif = std.mem.startsWith(u8, data, gif.signature);
-    if (is_png or is_gif or std.mem.startsWith(u8, data, jpeg.signature)) {
-        const bitmap = (if (is_png) png.decode(arena, data) else if (is_gif) gif.decode(arena, data) else jpeg.decode(arena, data)) catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
-            else => return null,
-        };
-        const width: f32 = @floatFromInt(bitmap.width);
-        const height: f32 = @floatFromInt(bitmap.height);
-        return .{ .content = .{ .bitmap = try bitmap.levels(arena) }, .natural = .{ .width = width, .height = height, .ratio = width / height } };
+const Format = enum { png, gif, jpeg, webp, avif };
+
+fn formatOf(data: []const u8) ?Format {
+    if (std.mem.startsWith(u8, data, png.signature)) return .png;
+    if (std.mem.startsWith(u8, data, gif.signature)) return .gif;
+    if (std.mem.startsWith(u8, data, jpeg.signature)) return .jpeg;
+    if (avif.isAvif(data)) return .avif;
+    return if (webp.isWebp(data)) .webp else null;
+}
+
+fn decodeBitmap(gpa: Allocator, arena: Allocator, io: std.Io, data: []const u8, format: Format) Allocator.Error!?Image {
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const own = scratch.allocator();
+    const decoded = (switch (format) {
+        .png => png.decode(own, data),
+        .gif => gif.decode(own, data),
+        .jpeg => jpeg.decode(own, data),
+        .webp => webp.decode(own, data),
+        .avif => avif.decode(std.heap.smp_allocator, own, io, data),
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    const bitmap: png.Bitmap = .{ .width = decoded.width, .height = decoded.height, .pixels = try arena.dupe(u32, decoded.pixels) };
+    const width: f32 = @floatFromInt(bitmap.width);
+    const height: f32 = @floatFromInt(bitmap.height);
+    const levels = try bitmap.levels(arena);
+    const moving = switch (format) {
+        .png => try png.animation(arena, data),
+        .gif => try gif.animation(arena, data),
+        .webp => try webp.animation(arena, data),
+        .jpeg, .avif => null,
+    };
+    var image: Image = .{ .content = .{ .bitmap = levels }, .natural = .{ .width = width, .height = height, .ratio = width / height } };
+    if (moving) |found| {
+        const kept = try arena.create(Animation);
+        kept.* = found;
+        kept.arena = arena;
+        kept.still = levels;
+        image.animation = kept;
     }
+    return image;
+}
+
+pub fn decode(gpa: Allocator, arena: Allocator, io: std.Io, data: []const u8) Allocator.Error!?Image {
+    if (formatOf(data)) |format| return decodeBitmap(gpa, arena, io, data, format);
     if (std.mem.find(u8, data, "<svg") == null) return null;
     const document = try TreeBuilder.parse(arena, data);
 
@@ -91,8 +127,17 @@ pub fn sourceOf(img: *const Node, viewport: css.Viewport) ?[]const u8 {
     return if (src.len > 0) src else null;
 }
 
-fn isSupported(mime_type: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(mime_type, "image/png") or std.ascii.eqlIgnoreCase(mime_type, "image/jpeg") or std.ascii.eqlIgnoreCase(mime_type, "image/gif") or std.ascii.eqlIgnoreCase(mime_type, "image/svg+xml");
+pub fn isSupported(mime_type: []const u8) bool {
+    const essence = std.mem.trim(u8, mime_type[0 .. std.mem.findScalar(u8, mime_type, ';') orelse mime_type.len], " \t\r\n");
+    for ([_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/svg+xml", "image/webp", "image/apng", "image/avif" }) |known| if (std.ascii.eqlIgnoreCase(essence, known)) return true;
+    return false;
+}
+
+pub fn drawFrame(image: *const Image, stage: *Animation.Stage, lib: *Library, canvas: *Canvas, rect: Canvas.Rect, invert: bool) Allocator.Error!void {
+    const a = image.animation.?;
+    try stage.show(a);
+    const levels = try a.picture(lib.gpa, @intCast(rect.right - rect.left), @intCast(rect.bottom - rect.top));
+    try canvas.drawPicture(lib.gpa, levels, rect, invert);
 }
 
 pub fn draw(image: *const Image, lib: *Library, canvas: *Canvas, size: [2]f32, x: f32, y: f32, width: f32, height: f32, invert: bool) Allocator.Error!void {
@@ -102,5 +147,17 @@ pub fn draw(image: *const Image, lib: *Library, canvas: *Canvas, size: [2]f32, x
             try canvas.drawPicture(lib.gpa, levels, rect, invert);
         },
         .vector => |v| try svg.draw(lib, canvas, v.root, size, x, y, width, height, invert),
+    }
+}
+
+test "decoding leaves nothing behind but what it returns" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "photo.jpg", "lossy.webp", "lossless.webp", "moving.webp", "moving.gif", "moving.png" }) |name| {
+        var path: [64]u8 = undefined;
+        const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fmt.bufPrint(&path, "testdata/images/{s}", .{name}), gpa, .unlimited);
+        defer gpa.free(data);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        try std.testing.expect((try decode(gpa, arena.allocator(), std.testing.io, data)) != null);
     }
 }

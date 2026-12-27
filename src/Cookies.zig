@@ -12,6 +12,7 @@ mutex: Io.Mutex = .init,
 list: std.ArrayList(Cookie) = .empty,
 path: ?[]const u8 = null,
 changed: bool = false,
+touched: std.StringArrayHashMapUnmanaged(void) = .empty,
 
 const max_count = 3000;
 const max_size = 4096;
@@ -55,6 +56,46 @@ pub const Access = struct {
 pub fn deinit(c: *Cookies) void {
     for (c.list.items) |x| c.gpa.free(x.bytes);
     c.list.deinit(c.gpa);
+    c.forgetTouched();
+    c.touched.deinit(c.gpa);
+}
+
+fn forgetTouched(c: *Cookies) void {
+    for (c.touched.keys()) |k| c.gpa.free(k);
+    c.touched.clearRetainingCapacity();
+}
+
+fn identity(a: Allocator, x: *const Cookie) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "{s}\t{s}\t{s}\t{}", .{ x.domain, x.path, x.name, x.host_only });
+}
+
+fn touch(c: *Cookies, x: *const Cookie) void {
+    const id = identity(c.gpa, x) catch return;
+    const slot = c.touched.getOrPut(c.gpa, id) catch return c.gpa.free(id);
+    if (slot.found_existing) c.gpa.free(id);
+}
+
+fn isTouched(c: *const Cookies, x: *const Cookie) bool {
+    const id = identity(c.gpa, x) catch return true;
+    defer c.gpa.free(id);
+    return c.touched.contains(id);
+}
+
+fn find(c: *const Cookies, x: *const Cookie) ?usize {
+    for (c.list.items, 0..) |*y, i| if (y.isSameAs(x)) return i;
+    return null;
+}
+
+fn merge(c: *Cookies, path: []const u8) !void {
+    var saved: Cookies = .{ .gpa = c.gpa, .io = c.io, .path = path };
+    defer saved.deinit();
+    try saved.load();
+    var i: usize = 0;
+    while (i < c.list.items.len) {
+        const x = &c.list.items[i];
+        if (x.expires != null and !c.isTouched(x) and saved.find(x) == null) c.drop(i) else i += 1;
+    }
+    for (saved.list.items) |*x| if (!c.isTouched(x)) try c.add(x.*, c.find(x));
 }
 
 fn seconds(io: Io) i64 {
@@ -163,6 +204,7 @@ pub fn set(c: *Cookies, url: *const Url, text: []const u8, access: Access) Alloc
         return;
     }
     try c.add(x, old);
+    c.touch(&x);
 }
 
 fn add(c: *Cookies, x: Cookie, old: ?usize) Allocator.Error!void {
@@ -186,8 +228,26 @@ fn add(c: *Cookies, x: Cookie, old: ?usize) Allocator.Error!void {
 }
 
 fn remove(c: *Cookies, i: usize) void {
-    c.gpa.free(c.list.orderedRemove(i).bytes);
+    c.touch(&c.list.items[i]);
+    c.drop(i);
     c.changed = true;
+}
+
+fn drop(c: *Cookies, i: usize) void {
+    c.gpa.free(c.list.orderedRemove(i).bytes);
+}
+
+pub fn clearSite(c: *Cookies, url: *const Url) void {
+    c.mutex.lockUncancelable(c.io);
+    defer c.mutex.unlock(c.io);
+    const site = siteOf(url.host);
+    var i: usize = 0;
+    while (i < c.list.items.len) {
+        const x = c.list.items[i].domain;
+        if (std.mem.eql(u8, x, site) or isWithin(x, site)) {
+            c.remove(i);
+        } else i += 1;
+    }
 }
 
 pub fn load(c: *Cookies) !void {
@@ -195,6 +255,7 @@ pub fn load(c: *Cookies) !void {
     defer c.gpa.free(text);
     try c.read(text);
     c.changed = false;
+    c.forgetTouched();
 }
 
 fn read(c: *Cookies, text: []const u8) Allocator.Error!void {
@@ -246,11 +307,15 @@ pub fn save(c: *Cookies) !void {
     const path = c.path orelse return;
     var text: Io.Writer.Allocating = .init(c.gpa);
     defer text.deinit();
+    if (!c.hasChanged()) return;
+    const lock = try c.lockFile(path);
+    defer lock.close(c.io);
     {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        if (!c.changed) return;
+        try c.merge(path);
         c.changed = false;
+        c.forgetTouched();
         c.write(&text.writer) catch return error.OutOfMemory;
     }
     var file = try Io.Dir.cwd().createFileAtomic(c.io, path, .{ .permissions = .fromMode(0o600), .make_path = true, .replace = true });
@@ -259,11 +324,24 @@ pub fn save(c: *Cookies) !void {
     try file.replace(c.io);
 }
 
+fn hasChanged(c: *Cookies) bool {
+    c.mutex.lockUncancelable(c.io);
+    defer c.mutex.unlock(c.io);
+    return c.changed;
+}
+
+fn lockFile(c: *Cookies, path: []const u8) !Io.File {
+    if (std.fs.path.dirname(path)) |folder| try Io.Dir.cwd().createDirPath(c.io, folder);
+    const name = try std.mem.concat(c.gpa, u8, &.{ path, ".lock" });
+    defer c.gpa.free(name);
+    return Io.Dir.cwd().createFile(c.io, name, .{ .truncate = false, .lock = .exclusive, .permissions = .fromMode(0o600) });
+}
+
 fn trim(text: []const u8) []const u8 {
     return std.mem.trim(u8, text, " \t");
 }
 
-fn isSecure(url: *const Url) bool {
+pub fn isSecure(url: *const Url) bool {
     return std.mem.eql(u8, url.scheme, "https:") or std.mem.eql(u8, url.host, "localhost") or std.mem.eql(u8, url.host, "127.0.0.1");
 }
 
@@ -299,7 +377,7 @@ fn isPublicSuffix(domain: []const u8) bool {
     return false;
 }
 
-fn siteOf(host: []const u8) []const u8 {
+pub fn siteOf(host: []const u8) []const u8 {
     if (isAddress(host)) return host;
     var site = host;
     while (std.mem.findScalar(u8, site, '.')) |i| : (site = site[i + 1 ..]) if (isPublicSuffix(site[i + 1 ..])) return site;
@@ -310,7 +388,7 @@ pub fn isSameSite(x: *const Url, y: *const Url) bool {
     return x.host.len > 0 and std.mem.eql(u8, x.scheme, y.scheme) and std.mem.eql(u8, siteOf(x.host), siteOf(y.host));
 }
 
-fn parseDate(text: []const u8) ?i64 {
+pub fn parseDate(text: []const u8) ?i64 {
     var time: ?i64 = null;
     var day: ?u32 = null;
     var month: ?u32 = null;
@@ -370,6 +448,35 @@ const Test = struct {
         try std.testing.expectEqualStrings(wanted, try t.cookies.get(a, &(try parseUrl(a, url, null)).?, access));
     }
 };
+
+test "two browsers keep each other's cookies" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &buffer);
+    const path = try std.fmt.bufPrint(buffer[n..], "{s}/cookies", .{buffer[0..n]});
+    var one: Test = .{};
+    defer one.deinit();
+    var two: Test = .{};
+    defer two.deinit();
+    one.cookies.path = path;
+    two.cookies.path = path;
+    try one.set("https://e.com/", "old=1; Max-Age=1000", .{});
+    try one.set("https://e.com/", "gone=1; Max-Age=1000", .{});
+    try one.cookies.save();
+    try two.cookies.load();
+    try one.set("https://e.com/", "gone=; Max-Age=0", .{});
+    try one.set("https://e.com/", "a=1; Max-Age=1000", .{});
+    try one.set("https://e.com/", "session=1", .{});
+    try one.cookies.save();
+    try two.set("https://e.com/", "old=2; Max-Age=1000", .{});
+    try two.set("https://e.com/", "b=1; Max-Age=1000", .{});
+    try two.cookies.save();
+    try two.expect("https://e.com/", .{}, "old=2; b=1; a=1");
+    try one.set("https://e.com/", "c=1; Max-Age=1000", .{});
+    try one.cookies.save();
+    try one.expect("https://e.com/", .{}, "old=2; a=1; session=1; c=1; b=1");
+}
 
 test "cookies go to the hosts and paths they are for" {
     var t: Test = .{};

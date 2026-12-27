@@ -1,0 +1,127 @@
+<!doctype html><meta charset=utf-8>
+<style>
+x-f{display:inline-block;width:50px;height:20px;background:rgb(200,200,200)}
+x-f:disabled{color:rgb(1,1,1)} x-f:enabled{color:rgb(2,2,2)}
+x-f:valid{background-color:rgb(3,3,3)} x-f:invalid{background-color:rgb(4,4,4)}
+x-f:state(on){border-color:rgb(5,5,5)} x-f:state(--old){border-color:rgb(6,6,6)}
+form:invalid{color:rgb(7,7,7)} form:valid{color:rgb(8,8,8)} fieldset:invalid{color:rgb(9,9,9)} fieldset:valid{color:rgb(10,10,10)}
+</style>
+<body><div id=root></div>
+<script>
+let N=0; const L=(...a)=>console.log(String(++N).padStart(3)+' '+a.map(x=>typeof x==='string'?x:x===undefined?'undefined':x instanceof Node?'<'+x.nodeName.toLowerCase()+(x.id?'#'+x.id:'')+'>':typeof x==='object'&&x!==null&&!Array.isArray(x)?Object.prototype.toString.call(x):Array.isArray(x)?'['+x.map(y=>y instanceof Node?'<'+(y.id||y.nodeName)+'>':String(y)).join()+']':String(x)).join(' '));
+const T=(name,f)=>{try{L(name,f())}catch(e){L(name,'THROWS',e.name,e.message)}};
+let ev=[]; const flush=(n)=>{L(n,'log',ev);ev=[]};
+const show=f=>f?(f.id||'?'):f;
+class XF extends HTMLElement{ static formAssociated=true; static observedAttributes=['a','disabled'];
+ constructor(){super();this.i=this.attachInternals();ev.push('ctor '+this.id);}
+ connectedCallback(){ev.push('conn '+this.id)} disconnectedCallback(){ev.push('disc '+this.id)}
+ attributeChangedCallback(n,o,v){ev.push('attr '+n+'='+v)}
+ formAssociatedCallback(f){ev.push('assoc '+this.id+' '+show(f)+' '+show(this.i.form))}
+ formDisabledCallback(d){ev.push('dis '+this.id+' '+d)}
+ formResetCallback(){ev.push('reset '+this.id)}
+ formStateRestoreCallback(s,m){ev.push('restore '+this.id+' '+s+' '+m)} }
+class XP extends HTMLElement{ constructor(){super();this.i=this.attachInternals()} }
+class XN extends HTMLElement{ static disabledFeatures=['internals']; }
+class XS extends HTMLElement{ static disabledFeatures=['shadow']; }
+const root=document.getElementById('root');
+root.innerHTML='<form id=f1><fieldset id=fs disabled><legend id=lg><x-f id=inleg></x-f></legend><x-f id=a a=1 name=na></x-f></fieldset><x-f id=b name=nb disabled></x-f><label id=l1 for=b>for b</label><label id=l2>in <x-f id=c name=nc></x-f></label></form><x-f id=d form=f1 name=nd></x-f><x-f id=e></x-f><form id=f2></form>';
+T('early',()=>document.getElementById('a').attachInternals());
+customElements.define('x-f',XF); customElements.define('x-p',XP);customElements.define('x-n',XN);customElements.define('x-s',XS);
+flush('define');
+const $=id=>document.getElementById(id); const f1=$('f1'),a=$('a'),b=$('b'),c=$('c'),d=$('d'),e=$('e');
+T('elements',()=>[...f1.elements]);T('length',()=>f1.length);T('fs.elements',()=>[...$('fs').elements]);
+T('named',()=>[f1.elements.na===a,f1.nb===b,f1.elements.namedItem('nd')===d]);
+T('labels b',()=>[...b.i.labels]);T('labels c',()=>[...c.i.labels]);T('label control',()=>[$('l1').control,$('l2').control]);
+T('b.form own',()=>b.form); T('match dis',()=>[a,b,c,$('inleg'),d].map(x=>x.matches(':disabled')+'/'+x.matches(':enabled')));
+T('willValidate',()=>[a,b,c,$('inleg'),d].map(x=>x.i.willValidate));
+// attachInternals errors
+T('again',()=>a.attachInternals()); T('div',()=>document.createElement('div').attachInternals()); T('unknown',()=>document.createElement('x-zz').attachInternals());
+T('disabledF',()=>new XN().attachInternals()); T('call',()=>HTMLElement.prototype.attachInternals.call({})); T('ctor',()=>new ElementInternals());
+T('disabledS',()=>new XS().attachShadow({mode:'open'}).mode);
+T('early call',()=>{class Q extends HTMLElement{};const q=document.createElement('x-q');document.body.append(q);let r;customElements.define('x-q',Q);q.attachInternals();return 'ok'});
+
+T('tags',()=>[a.i,a.i.states,c.i.validity].map(x=>Object.prototype.toString.call(x)));
+T('same',()=>[a.i.validity===a.i.validity,a.i.states===a.i.states]);
+// non FACE
+const p=new XP();
+for(const k of ['form','willValidate','validity','validationMessage','labels']) T('np '+k,()=>p.i[k]);
+T('np setFormValue',()=>p.i.setFormValue('x'));T('np setValidity',()=>p.i.setValidity({}));T('np check',()=>p.i.checkValidity());T('np report',()=>p.i.reportValidity());
+T('np shadow',()=>p.i.shadowRoot);T('np states',()=>p.i.states.size);T('np role',()=>{p.i.role='button';return p.i.role});
+// shadow
+T('closed',()=>{const s=c.attachShadow({mode:'closed'});return [c.shadowRoot,c.i.shadowRoot===s]});
+// validity
+T('v0',()=>[c.i.validity.valid,c.i.validationMessage,c.i.checkValidity(),c.matches(':valid'),c.matches(':invalid')]);
+T('v noargs',()=>c.i.setValidity());T('v nomsg',()=>c.i.setValidity({valueMissing:true}));T('v empty',()=>c.i.setValidity({valueMissing:true},''));
+T('v false',()=>c.i.setValidity({valueMissing:false}));T('v bad anchor',()=>c.i.setValidity({customError:true},'m',document.body));
+T('v self anchor',()=>c.i.setValidity({customError:true},'m',c)); T('v bad anchor type',()=>c.i.setValidity({customError:true},'m',{}));
+T('v set',()=>c.i.setValidity({valueMissing:true,badInput:1},'missing!'));
+const keys='valueMissing typeMismatch patternMismatch tooLong tooShort rangeUnderflow rangeOverflow stepMismatch badInput customError valid'.split(' ');
+T('v flags',()=>keys.filter(k=>c.i.validity[k])); T('v msg',()=>c.i.validationMessage);
+const on=t=>x=>x.addEventListener(t,E=>ev.push(t+' '+x.id+' b'+E.bubbles+' c'+E.cancelable+' t'+E.isTrusted));
+[a,b,c,d,f1].forEach(on('invalid'));
+T('check',()=>c.i.checkValidity());flush('check');T('report',()=>c.i.reportValidity());flush('report');
+T('form check',()=>f1.checkValidity());flush('fcheck');
+T('m valid',()=>[c.matches(':valid'),c.matches(':invalid'),f1.matches(':invalid'),f1.matches(':valid'),$('fs').matches(':valid'),a.matches(':valid'),a.matches(':invalid')]);
+T('styles',()=>[c,a,b].map(x=>{const s=getComputedStyle(x);return s.color+s.backgroundColor}));T('fstyles',()=>[f1,$('fs')].map(x=>getComputedStyle(x).color));
+T('a invalid disabled',()=>{a.i.setValidity({customError:true},'no');return [a.i.willValidate,a.i.checkValidity(),a.i.validationMessage,a.i.validity.valid,a.matches(':invalid')]});
+T('clear',()=>{c.i.setValidity({});return [c.i.validity.valid,c.i.validationMessage,c.matches(':valid'),getComputedStyle(c).backgroundColor,getComputedStyle(f1).color]});
+T('msg kept',()=>{c.i.setValidity({customError:false},'keep');return JSON.stringify(c.i.validationMessage)});
+T('own names',()=>['checkValidity','validity','form','labels','willValidate'].map(k=>k in c));
+// readonly
+T('readonly',()=>{c.setAttribute('readonly','');const r=c.i.willValidate;c.removeAttribute('readonly');return r});
+// submit data
+const fd=(f=f1)=>[...new FormData(f)].map(([k,v])=>k+'='+(typeof v==='string'?v:v.constructor.name+':'+v.name+':'+v.type+':'+v.size));
+T('fd0',()=>fd()); c.i.setFormValue('cv');d.i.setFormValue('dv','dstate');b.i.setFormValue('bv');a.i.setFormValue('av');T('fd1',()=>fd());
+T('fd file',()=>{c.i.setFormValue(new File(['abc'],'t.txt',{type:'text/plain'}));return fd()});
+T('fd blob',()=>c.i.setFormValue(new Blob(['x'])));
+T('fd formdata',()=>{const x=new FormData();x.append('k1','v1');x.append('k2',new File(['zz'],'z'));x.append('k1','v3');c.i.setFormValue(x);x.append('late','1');return fd()});
+T('fd num',()=>{c.i.setFormValue(12);return fd()});T('fd undef',()=>{c.i.setFormValue(undefined);return fd()});T('fd null',()=>{c.i.setFormValue(null);return fd()});T('fd none',()=>c.i.setFormValue());
+T('fd empty',()=>{c.i.setFormValue('');return fd()});
+T('noname',()=>{c.i.setFormValue('q');c.removeAttribute('name');const r=fd();const x=new FormData();x.append('z','1');c.i.setFormValue(x);r.push(...fd());c.setAttribute('name','');c.i.setFormValue('w');r.push(...fd());c.setAttribute('name','nc');return r});
+T('formdata ev',()=>{f1.addEventListener('formdata',E=>{ev.push('formdata '+E.bubbles+E.cancelable+[...E.formData.keys()]);E.formData.append('extra','1')},{once:true});return fd()});flush('fdev');
+ev=[];
+// disabling
+T('en fs',()=>{$('fs').disabled=false;return a.matches(':disabled')});flush('en fs');T('dis fs',()=>{$('fs').disabled=true});flush('dis fs');
+T('dis a too',()=>{a.setAttribute('disabled','')});flush('dis a');T('en fs2',()=>{$('fs').disabled=false});flush('en fs2');T('en a',()=>{a.removeAttribute('disabled')});flush('en a');
+T('b en',()=>{b.removeAttribute('disabled');b.setAttribute('disabled','');b.setAttribute('disabled','x')});flush('b en');
+// association
+T('move c to f2',()=>{$('f2').append(c)});flush('move');T('move c out',()=>{root.append(c)});flush('out');
+T('form attr',()=>{c.setAttribute('form','f2')});flush('form attr');T('form attr bad',()=>{c.setAttribute('form','root')});flush('bad');T('rm attr',()=>{c.removeAttribute('form')});flush('rm');
+T('remove f1',()=>{f1.remove()});flush('remove f1');T('d.form',()=>d.i.form);T('a.form',()=>a.i.form);
+T('back f1',()=>{root.prepend(f1)});flush('back');T('rename',()=>{f1.id='zz'});flush('rename');T('rename back',()=>{f1.id='f1'});flush('rename back');
+T('new',()=>{const n=document.createElement('x-f');n.id='n';$('f2').append(n);n.remove()});flush('new');
+T('detached form',()=>{const f=document.createElement('form');f.id='df';const n=document.createElement('x-f');n.id='n2';f.append(n);const r=[n.i.form,f.elements.length];n.remove();return r});flush('detached');
+T('html',()=>{$('f2').innerHTML='<fieldset disabled><x-f id=h1></x-f></fieldset>';});flush('html');
+// reset
+T('reset',()=>{f1.addEventListener('reset',()=>ev.push('reset ev'));f1.reset();ev.push('after reset()')});flush('reset');
+// states
+const st=c.i.states;T('st',()=>[(st.add('on'),0),st.has('on'),st.size,c.matches(':state(on)'),getComputedStyle(c).borderColor]);T('st2',()=>{st.add('--old');st.add('on');return [...st]});
+T('st del',()=>[st.delete('on'),st.delete('on'),c.matches(':state(on)'),getComputedStyle(c).borderColor]);T('st iter',()=>{st.add('x y');const o=[];st.forEach((v,k,s)=>o.push(v+k+(s===st)));return [...o,...st.entries(),...st.keys(),...st.values()]});T('st clear',()=>{st.clear();return st.size});
+T('st sel',()=>['x-f:state(a b)','x-f:state()','x-f:state','x-f:--on','x-f:state("a")','x-f:state( a )','x-f:state(--a)'].map(s=>{try{document.querySelector(s);return 'ok'}catch(e){return e.name}}));
+T('st bad',()=>st.add());T('st proto',()=>Object.getOwnPropertyNames(CustomStateSet.prototype).sort());
+// aria
+T('aria',()=>['role','ariaLabel','ariaChecked'].map(k=>c.i[k]));T('aria2',()=>{c.i.ariaLabel='L';c.i.ariaChecked=true;c.i.role='checkbox';return [c.i.ariaLabel,c.i.ariaChecked,c.i.role,c.getAttribute('aria-label')]});T('aria null',()=>{c.i.ariaLabel=null;return c.i.ariaLabel});T('aria undef',()=>{c.i.ariaLabel=undefined;return c.i.ariaLabel});
+T('aria els',()=>{c.i.ariaLabelledByElements=[a,b];return [c.i.ariaLabelledByElements,c.i.ariaDescribedByElements,c.i.ariaActiveDescendantElement]});T('aria els bad',()=>{c.i.ariaLabelledByElements=[1]});
+T('el aria',()=>{const o=[a.ariaLabel,a.role];a.ariaLabel='q';a.role='tab';o.push(a.getAttribute('aria-label'),a.getAttribute('role'));a.ariaLabel=null;o.push(a.hasAttribute('aria-label'));return o.concat(a.ariaChecked,a.ariaBusy)});
+
+// labels, clicks
+[b,c,d].forEach(x=>x.addEventListener('click',E=>ev.push('click '+x.id+' '+E.target.id+' '+E.isTrusted+E.detail)));
+$('l1').textContent='x';
+T('lab dis',()=>{$('l1').click()});flush('lab dis');T('dis click()',()=>{b.click();b.dispatchEvent(new MouseEvent('click'))});flush('dis click');
+T('lab en',()=>{b.removeAttribute('disabled');ev=[];$('l1').click()});flush('lab en');
+T('lab focus',()=>{b.tabIndex=0;$('l1').click();return document.activeElement.id});flush('lab focus');
+T('lab for div',()=>{$('l1').htmlFor='root';return $('l1').control});
+T('lab plain ce',()=>{p.id='pp';root.append(p);$('l1').htmlFor='pp';const r=$('l1').control;$('l1').htmlFor='b';return r});
+T('nested label',()=>[...$('l2').querySelectorAll('*')].length);
+// clone, submit
+T('clone',()=>{const k=b.cloneNode();const r=[k.i.validity.valid,k.matches(':disabled')];return r});flush('clone');
+T('formAssoc false',()=>{class Z extends HTMLElement{static formAssociated=0;formAssociatedCallback(){ev.push('no')}constructor(){super();this.i=this.attachInternals()}};customElements.define('x-z',Z);const z=new Z();f1.append(z);return [f1.elements.length,(()=>{try{return z.i.form}catch(e){return e.name}})()]});flush('fa');
+T('in ctor',()=>{class W extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals();this.i.setFormValue('w');this.i.setValidity({customError:true},'bad');ev.push(show(this.i.form)+' '+this.i.willValidate+' '+this.i.labels.length)}};f1.insertAdjacentHTML('beforeend','<x-w name=w id=w></x-w>');customElements.define('x-w',W);return fd()});flush('in ctor');
+// submission
+let sub=0;f1.addEventListener('submit',E=>{E.preventDefault();ev.push('submit '+(E.submitter&&E.submitter.id))});
+T('submit invalid',()=>{f1.requestSubmit()});flush('sub1');T('noval',()=>{f1.noValidate=true;f1.requestSubmit();f1.noValidate=false});flush('sub2');
+T('submit ok',()=>{$('w').i.setValidity({});f1.requestSubmit()});flush('sub3');
+T('get order',()=>{const o=[];const q=document.createElement('x-ord');class O extends HTMLElement{};for(const k of ['observedAttributes','disabledFeatures','formAssociated'])Object.defineProperty(O,k,{get(){o.push(k);return k==='formAssociated'?true:[]}});for(const k of ['connectedCallback','disconnectedCallback','adoptedCallback','attributeChangedCallback','connectedMoveCallback','formAssociatedCallback','formResetCallback','formDisabledCallback','formStateRestoreCallback'])Object.defineProperty(O.prototype,k,{get(){o.push(k);return ()=>{}}});customElements.define('x-ord',O);return o});
+T('bad cb',()=>{class O extends HTMLElement{static formAssociated=true};O.prototype.formResetCallback=5;customElements.define('x-bad',O)});
+L('done');
+</script>

@@ -4,6 +4,7 @@ const b = @import("bind.zig");
 const events = @import("events.zig");
 const tree = @import("tree.zig");
 const forms = @import("forms.zig");
+const graphemes = @import("../font/graphemes.zig");
 const nodes = @import("nodes.zig");
 const range = @import("range.zig");
 const Point = range.Point;
@@ -55,12 +56,21 @@ fn field(page: *Page) ?*Node {
     return n;
 }
 
-fn replaceInField(page: *Page, n: *Node, start: u32, end: u32, new: []const u8, input: Input) Error!bool {
+fn allowed(n: *const Node, old: []const u8, start: u32, end: u32, new: []const u8) []const u8 {
+    const most = std.fmt.parseInt(u31, n.attr("maxlength") orelse return new, 10) catch return new;
+    const kept = forms.utf16Length(old) -| (end - start);
+    return new[0..forms.byteOffset(new, @as(usize, most) -| kept)];
+}
+
+fn replaceInField(page: *Page, n: *Node, start: u32, end: u32, wanted: []const u8, input: Input) Error!bool {
     if (!try fire(page, n, "beforeinput", input, true)) return false;
     const a = b.scratch(page.engine.vm);
     const old = try forms.valueOf(a, n);
+    const new = allowed(n, old, start, end, wanted);
     const joined = try std.mem.concat(a, u8, &.{ old[0..forms.byteOffset(old, start)], new, old[forms.byteOffset(old, end)..] });
     try forms.setValue(n, joined);
+    (try n.ensureState()).was_edited = true;
+    try @import("validation.zig").changed(n);
     const at = start + @as(u32, @intCast(forms.utf16Length(new)));
     (try n.ensureState()).selection = .{ at, at };
     _ = try fire(page, n, "input", input, false);
@@ -106,12 +116,8 @@ pub fn step(page: *Page, from: Point, forward: bool) ?Point {
     if (p.node.data == .text) {
         const text = tree.textOf(p.node);
         const at = forms.byteOffset(text, p.offset);
-        if (forward and at < text.len) return .{ .node = p.node, .offset = p.offset + if (text[at] >= 0xF0) @as(u32, 2) else 1 };
-        if (!forward and at > 0) {
-            var i = at - 1;
-            while (i > 0 and text[i] & 0xC0 == 0x80) i -= 1;
-            return .{ .node = p.node, .offset = p.offset - if (text[i] >= 0xF0) @as(u32, 2) else 1 };
-        }
+        if (forward and at < text.len) return .{ .node = p.node, .offset = @intCast(forms.unitOffset(text, graphemes.next(text, at))) };
+        if (!forward and at > 0) return .{ .node = p.node, .offset = @intCast(forms.unitOffset(text, graphemes.previous(text, at))) };
     }
     var previous: ?*Node = null;
     var it: ?*Node = host;

@@ -26,6 +26,7 @@ const typed_array = @import("typed_array.zig");
 const proxy = @import("proxy.zig");
 const Module = @import("Module.zig");
 const interpreter = @import("interpreter.zig");
+const native = @import("jit.zig");
 
 const Vm = @This();
 
@@ -68,7 +69,9 @@ function_shapes: [2]Growth = @splat(.{}),
 result_shape: Growth = .{},
 absent: ?*Object = null,
 realm_count: u32 = 0,
+global_epochs: u32 = 0,
 wasm: @import("../wasm/store.zig").State,
+jit: native.State = .{},
 
 const Growth = struct { from: ?*Shape = null, to: *Shape = undefined };
 
@@ -100,6 +103,8 @@ pub const Frame = struct {
     previous_realm: *Realm,
     resume_mode: ResumeMode = .next,
     resume_value: Value = .undefined,
+    upvalue_table: [*]*Upvalue,
+    return_address: usize = 0,
 
     pub const ResumeMode = enum(u8) { next, throw, return_ };
 };
@@ -135,7 +140,7 @@ pub const WellKnown = enum {
 const symbol_count = @typeInfo(WellKnown).@"enum".field_names.len;
 
 const stack_size = 1 << 20;
-const max_depth = 12000;
+pub const max_depth = 12000;
 
 pub fn create(gpa: Allocator) Allocator.Error!*Vm {
     const vm = try gpa.create(Vm);
@@ -160,6 +165,7 @@ pub fn create(gpa: Allocator) Allocator.Error!*Vm {
 pub fn destroy(vm: *Vm) void {
     const gpa = vm.gpa;
     vm.heap.deinit();
+    vm.jit.deinit(gpa);
     vm.wasm.deinit();
     vm.atoms.deinit(gpa);
     vm.symbol_registry.deinit(gpa);
@@ -456,13 +462,13 @@ pub fn newClosure(vm: *Vm, code: *Code, frame: *Frame) Allocator.Error!*Object {
     c.* = .{ .code = code, .realm = vm.realm, .module = frame.closure.module };
     if (large) {
         c.owned = try vm.gpa.alloc(*Upvalue, code.upvalues.len);
-        c.external = c.owned.?[0..0];
+        c.external = c.owned.?.ptr;
     }
     const own = frame.closure.upvalues();
-    const tail: [*]*Upvalue = if (c.owned) |o| o.ptr else @ptrFromInt(@intFromPtr(c) + @sizeOf(Closure));
+    const tail = c.upvalues().ptr;
     for (code.upvalues, 0..) |u, i| {
         tail[i] = if (u.from_parent_register) try vm.openUpvalue(frame, &frame.registers[u.index]) else own[u.index];
-        if (c.owned) |o| c.external = o[0 .. i + 1] else c.upvalue_count += 1;
+        c.upvalue_count += 1;
     }
     if (code.kind == .arrow) c.home = frame.closure.home;
     return vm.functionObject(c);
@@ -583,6 +589,11 @@ pub const Descriptor = struct {
         return d.getter != null or d.setter != null;
     }
 };
+
+pub fn nextGlobalEpoch(vm: *Vm) u32 {
+    vm.global_epochs += 1;
+    return vm.global_epochs;
+}
 
 fn propertyAt(o: *Object, e: *const object.Entry) Property {
     const v = o.slot(e.slot).*;
@@ -1552,6 +1563,7 @@ pub fn pushFrame(vm: *Vm, callee: *Object, this: Value, new_target: Value, args:
     var unset: usize = n;
     while (unset < code.register_count) : (unset += 4) registers[unset..][0..4].* = @splat(.undefined);
     vm.stack_top = top + code.register_count;
+    if (vm.depth > 0) vm.frames[vm.depth - 1].return_address = 0;
     vm.frames[vm.depth] = .{
         .code = code,
         .closure = closure,
@@ -1563,6 +1575,7 @@ pub fn pushFrame(vm: *Vm, callee: *Object, this: Value, new_target: Value, args:
         .arguments = args,
         .previous_top = top,
         .previous_realm = vm.realm,
+        .upvalue_table = closure.upvalues().ptr,
     };
     vm.depth += 1;
     vm.realm = closure.realm;
@@ -1647,13 +1660,13 @@ pub fn directEval(vm: *Vm, frame: *Frame, env_id: u16, arg: Value) Error!Value {
     cl.* = .{ .code = code, .realm = vm.realm, .module = frame.closure.module };
     if (large) {
         cl.owned = try vm.gpa.alloc(*Upvalue, env.len);
-        cl.external = cl.owned.?[0..0];
+        cl.external = cl.owned.?.ptr;
     }
     const own = frame.closure.upvalues();
-    const tail: [*]*Upvalue = if (cl.owned) |o| o.ptr else @ptrFromInt(@intFromPtr(cl) + @sizeOf(Closure));
+    const tail = cl.upvalues().ptr;
     for (env, 0..) |eb, i| {
         tail[i] = if (eb.from_register) try vm.openUpvalue(frame, &frame.registers[eb.index]) else own[eb.index];
-        if (cl.owned) |o| cl.external = o[0 .. i + 1] else cl.upvalue_count += 1;
+        cl.upvalue_count += 1;
     }
     const f = try vm.functionObject(cl);
     try vm.checkNative();

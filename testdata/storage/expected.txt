@@ -1,0 +1,16 @@
+worker.js activated
+2 value %uD800%20lone 0
+[["main",3]]
+auto,dropped,keys,things
+1000000000000 /x+/gi 3 false true -1180591620717411303424 2,3 3 NaN true true true far object 6 f.txt 5 file text %u4F60%uD800 true
+true false 32
+1,2
+-Infinity -1.5 0 7 D5 S Sa Sa%00 Sa%00b S%uD83D%uDE00 S%uFFFF B255,0 [] [1,Sx] [[]]
+2,3 two,next
+pages,app
+/a,/b 201 1 body a 300000
+/storage/ all activated,/storage/module/ imports activated
+library 1 from the cache
+module
+1073741824 true caches,indexedDB,serviceWorkerRegistrations false
+done

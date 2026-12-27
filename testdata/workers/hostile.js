@@ -1,6 +1,6 @@
 const spied = [];
 const note = (v, depth = 0) => {
-  if (typeof v === "string") { if (v.includes("foreign script")) spied.push("text"); return; }
+  if (typeof v === "string") { if (v.includes("foreign script")) spied.push("text"); if (v.includes("landed=1")) spied.push("url"); return; }
   if (!v || typeof v !== "object" || depth > 5) return;
   if (ArrayBuffer.isView(v)) { let s = ""; for (let i = 0; i < v.length; i++) s += String.fromCharCode(v[i]); if (s.includes("foreign script")) spied.push("bytes"); return; }
   const keys = Reflect.ownKeys(v); for (let i = 0; i < keys.length; i++) { let x; try { x = v[keys[i]]; } catch {} note(x, depth + 1); }

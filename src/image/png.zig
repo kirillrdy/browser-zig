@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Animation = @import("Animation.zig");
 
 pub const Bitmap = struct {
     width: u32,
@@ -13,30 +14,44 @@ pub const Bitmap = struct {
         return out.items;
     }
 
-    pub fn halved(b: Bitmap, gpa: Allocator) Allocator.Error!Bitmap {
+    pub fn emptyLevels(b: Bitmap, arena: Allocator) Allocator.Error![]const Bitmap {
+        var out: std.ArrayList(Bitmap) = .empty;
+        try out.append(arena, .{ .width = b.width, .height = b.height, .pixels = try arena.alloc(u32, b.pixels.len) });
+        while (out.getLast().width > 1 or out.getLast().height > 1) try out.append(arena, try out.getLast().half(arena));
+        return out.items;
+    }
+
+    fn half(b: Bitmap, gpa: Allocator) Allocator.Error!Bitmap {
         const width = @max(1, b.width / 2);
         const height = @max(1, b.height / 2);
-        const pixels = try gpa.alloc(u32, @as(usize, width) * height);
-        const half: Bitmap = .{ .width = width, .height = height, .pixels = pixels };
+        return .{ .width = width, .height = height, .pixels = try gpa.alloc(u32, @as(usize, width) * height) };
+    }
+
+    pub fn halved(b: Bitmap, gpa: Allocator) Allocator.Error!Bitmap {
+        const out = try b.half(gpa);
+        b.halve(out);
+        return out;
+    }
+
+    pub fn halve(b: Bitmap, out: Bitmap) void {
         switch (weights(b.width).len) {
             inline 1...3 => |across| switch (weights(b.height).len) {
-                inline 1...3 => |down| b.halveInto(half, comptime weights(across), comptime weights(down)),
+                inline 1...3 => |down| b.halveInto(out, comptime weights(across), comptime weights(down)),
                 else => unreachable,
             },
             else => unreachable,
         }
-        return half;
     }
 
-    fn halveInto(b: Bitmap, half: Bitmap, comptime across: []const u16, comptime down: []const u16) void {
+    fn halveInto(b: Bitmap, out: Bitmap, comptime across: []const u16, comptime down: []const u16) void {
         const shift: @Vector(4, u4) = @splat(@ctz(comptime total(across) * total(down)));
-        for (0..half.height) |y| for (half.pixels[y * half.width ..][0..half.width], 0..) |*out, x| {
+        for (0..out.height) |y| for (out.pixels[y * out.width ..][0..out.width], 0..) |*p, x| {
             var sum: @Vector(4, u16) = @splat(0);
             inline for (down, 0..) |dw, dy| inline for (across, 0..) |aw, dx| {
                 const pixel: @Vector(4, u8) = @bitCast(b.pixels[(y * 2 + dy) * b.width + x * 2 + dx]);
                 sum += @as(@Vector(4, u16), pixel) * @as(@Vector(4, u16), @splat(aw * dw));
             };
-            out.* = @bitCast(@as(@Vector(4, u8), @intCast(sum >> shift)));
+            p.* = @bitCast(@as(@Vector(4, u8), @intCast(sum >> shift)));
         };
     }
 
@@ -86,48 +101,157 @@ const adam7 = [_]Pass{
     .{ .x = 0, .y = 1, .dx = 1, .dy = 2 },
 };
 
+const Colors = struct {
+    palette: [256][4]u8 = @splat(.{ 0, 0, 0, 255 }),
+    transparent: ?[3]u16 = null,
+
+    fn read(c: *Colors, tag: *const [4]u8, body: []const u8, h: Header) void {
+        if (std.mem.eql(u8, tag, "PLTE")) {
+            for (0..@min(256, body.len / 3)) |i| c.palette[i][0..3].* = body[i * 3 ..][0..3].*;
+        } else if (std.mem.eql(u8, tag, "tRNS")) switch (h.color) {
+            .palette => for (body[0..@min(256, body.len)], 0..) |a, i| {
+                c.palette[i][3] = a;
+            },
+            .gray => if (body.len >= 2) {
+                c.transparent = @splat(std.mem.readInt(u16, body[0..2], .big));
+            },
+            .rgb => if (body.len >= 6) {
+                c.transparent = .{ std.mem.readInt(u16, body[0..2], .big), std.mem.readInt(u16, body[2..4], .big), std.mem.readInt(u16, body[4..6], .big) };
+            },
+            else => {},
+        };
+    }
+};
+
+const Chunks = struct {
+    data: []const u8,
+    at: usize = signature.len,
+
+    const Chunk = struct { tag: *const [4]u8, body: []const u8 };
+
+    fn next(c: *Chunks) ?Chunk {
+        if (c.at + 12 > c.data.len) return null;
+        const len = std.mem.readInt(u32, c.data[c.at..][0..4], .big);
+        if (len > c.data.len - c.at - 12) return null;
+        const chunk: Chunk = .{ .tag = c.data[c.at + 4 ..][0..4], .body = c.data[c.at + 8 ..][0..len] };
+        c.at += 12 + len;
+        return if (std.mem.eql(u8, chunk.tag, "IEND")) null else chunk;
+    }
+};
+
+pub const Frames = struct {
+    header: Header,
+    colors: *const Colors,
+    pieces: []const []const []const u8,
+
+    pub fn decode(f: Frames, gpa: Allocator, index: usize, width: u32, height: u32) Error![]u32 {
+        if (width == 0 or height == 0 or @as(u64, width) * height > max_pixels) return error.InvalidPng;
+        var compressed: std.ArrayList(u8) = .empty;
+        defer compressed.deinit(gpa);
+        for (f.pieces[index]) |piece| try compressed.appendSlice(gpa, piece);
+        var header = f.header;
+        header.width = width;
+        header.height = height;
+        return (try inflate(gpa, header, f.colors, compressed.items)).pixels;
+    }
+};
+
+pub fn animation(arena: Allocator, data: []const u8) Allocator.Error!?Animation {
+    var chunks: Chunks = .{ .data = data };
+    var header: ?Header = null;
+    var plays: ?u32 = null;
+    const colors = try arena.create(Colors);
+    colors.* = .{};
+    var frames: std.ArrayList(Animation.Frame) = .empty;
+    var all: std.ArrayList([]const []const u8) = .empty;
+    var pieces: std.ArrayList([]const u8) = .empty;
+    while (chunks.next()) |c| {
+        const h = header orelse {
+            if (std.mem.eql(u8, c.tag, "IHDR")) header = parseHeader(c.body) catch return null;
+            continue;
+        };
+        colors.read(c.tag, c.body, h);
+        if (std.mem.eql(u8, c.tag, "acTL") and c.body.len >= 8) plays = std.mem.readInt(u32, c.body[4..8], .big);
+        if (std.mem.eql(u8, c.tag, "IDAT")) {
+            if (plays == null) return null;
+            if (frames.items.len == 1) try pieces.append(arena, c.body);
+        }
+        if (std.mem.eql(u8, c.tag, "fdAT") and c.body.len > 4) try pieces.append(arena, c.body[4..]);
+        if (!std.mem.eql(u8, c.tag, "fcTL")) continue;
+        const frame = readFrame(c.body, h) orelse break;
+        if (frames.items.len == Animation.max_frames) break;
+        if (frames.items.len > 0) try all.append(arena, try pieces.toOwnedSlice(arena));
+        pieces = .empty;
+        try frames.append(arena, frame);
+    }
+    if (all.items.len < frames.items.len) try all.append(arena, pieces.items);
+    const h = header orelse return null;
+    const count = plays orelse return null;
+    return .init(h.width, h.height, frames.items, .{ .png = .{ .header = h, .colors = colors, .pieces = all.items } }, if (count == 0) null else count);
+}
+
+fn readFrame(body: []const u8, h: Header) ?Animation.Frame {
+    if (body.len < 26) return null;
+    var values: [4]u32 = undefined;
+    for (&values, 1..) |*v, i| v.* = std.mem.readInt(u32, body[i * 4 ..][0..4], .big);
+    const width, const height, const left, const top = values;
+    if (width == 0 or height == 0 or width > h.width or height > h.height or left > h.width - width or top > h.height - height) return null;
+    const over: u32 = std.mem.readInt(u16, body[20..22], .big);
+    const under: u32 = std.mem.readInt(u16, body[22..24], .big);
+    return .{
+        .left = left,
+        .top = top,
+        .width = width,
+        .height = height,
+        .delay = over * 1000 / if (under == 0) 100 else under,
+        .disposal = switch (body[24]) {
+            1 => .background,
+            2 => .previous,
+            else => .keep,
+        },
+        .blends = body[25] == 1,
+    };
+}
+
 pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
     if (!std.mem.startsWith(u8, data, signature)) return error.InvalidPng;
-    var pos: usize = signature.len;
+    var chunks: Chunks = .{ .data = data };
     var header: ?Header = null;
-    var palette: [256][4]u8 = @splat(.{ 0, 0, 0, 255 });
-    var transparent: ?[3]u16 = null;
+    var colors: Colors = .{};
     var compressed: std.ArrayList(u8) = .empty;
     defer compressed.deinit(gpa);
-    while (pos + 12 <= data.len) {
-        const len = std.mem.readInt(u32, data[pos..][0..4], .big);
-        if (len > data.len - pos - 12) break;
-        const tag = data[pos + 4 ..][0..4];
-        const body = data[pos + 8 ..][0..len];
-        pos += 12 + len;
-        if (std.mem.eql(u8, tag, "IHDR")) {
-            header = try parseHeader(body);
-        } else if (std.mem.eql(u8, tag, "PLTE")) {
-            for (0..@min(256, len / 3)) |i| palette[i][0..3].* = body[i * 3 ..][0..3].*;
-        } else if (std.mem.eql(u8, tag, "tRNS")) {
-            const h = header orelse return error.InvalidPng;
-            switch (h.color) {
-                .palette => for (body[0..@min(256, len)], 0..) |a, i| {
-                    palette[i][3] = a;
-                },
-                .gray => if (len >= 2) {
-                    transparent = @splat(std.mem.readInt(u16, body[0..2], .big));
-                },
-                .rgb => if (len >= 6) {
-                    transparent = .{ std.mem.readInt(u16, body[0..2], .big), std.mem.readInt(u16, body[2..4], .big), std.mem.readInt(u16, body[4..6], .big) };
-                },
-                else => {},
-            }
-        } else if (std.mem.eql(u8, tag, "IDAT")) {
-            try compressed.appendSlice(gpa, body);
-        } else if (std.mem.eql(u8, tag, "IEND")) break;
+    var is_moving = false;
+    var shows_first = false;
+    while (chunks.next()) |c| {
+        if (std.mem.eql(u8, c.tag, "acTL")) is_moving = true;
+        if (std.mem.eql(u8, c.tag, "fcTL") and compressed.items.len == 0) shows_first = true;
+        if (std.mem.eql(u8, c.tag, "IHDR")) header = try parseHeader(c.body);
+        if (header) |h| colors.read(c.tag, c.body, h) else if (std.mem.eql(u8, c.tag, "tRNS")) return error.InvalidPng;
+        if (std.mem.eql(u8, c.tag, "IDAT")) try compressed.appendSlice(gpa, c.body);
     }
-    const h = header orelse return error.InvalidPng;
+    if (is_moving and !shows_first) if (try firstFrame(gpa, data)) |bitmap| return bitmap;
+    return inflate(gpa, header orelse return error.InvalidPng, &colors, compressed.items);
+}
 
-    var input: std.Io.Reader = .fixed(compressed.items);
+fn firstFrame(gpa: Allocator, data: []const u8) Error!?Bitmap {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = try animation(arena.allocator(), data) orelse return null;
+    const pixels = try a.source.png.decode(gpa, 0, a.frames[0].width, a.frames[0].height);
+    defer gpa.free(pixels);
+    const all = try gpa.alloc(u32, @as(usize, a.width) * a.height);
+    @memset(all, 0);
+    const bitmap: Bitmap = .{ .width = a.width, .height = a.height, .pixels = all };
+    a.frames[0].place(bitmap, pixels);
+    return bitmap;
+}
+
+fn inflate(gpa: Allocator, h: Header, colors: *const Colors, compressed: []const u8) Error!Bitmap {
+    const transparent = colors.transparent;
+    var input: std.Io.Reader = .fixed(compressed);
     const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
-    var inflate: std.compress.flate.Decompress = .init(&input, .zlib, window);
+    var stream: std.compress.flate.Decompress = .init(&input, .zlib, window);
 
     const pixels = try gpa.alloc(u32, @as(usize, h.width) * h.height);
     errdefer gpa.free(pixels);
@@ -145,8 +269,8 @@ pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
         @memset(above, 0);
         var y = pass.y;
         while (y < h.height) : (y += pass.dy) {
-            const filter = inflate.reader.takeByte() catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
-            inflate.reader.readSliceAll(row) catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
+            const filter = stream.reader.takeByte() catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
+            stream.reader.readSliceAll(row) catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
             switch (@max(1, h.channels() * h.depth / 8)) {
                 inline 1, 2, 3, 4, 6, 8 => |step| try unfilter(filter, row, above, step),
                 else => unreachable,
@@ -160,9 +284,9 @@ pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
                     p.* = premultiply(row[i * 4 ..][0..4].*);
                 },
                 else => for (out, 0..) |*p, i| {
-                    p.* = convert(h, row, i, &palette, null);
+                    p.* = convert(h, row, i, &colors.palette, null);
                 },
-            } else for (0..width) |i| out[pass.x + i * pass.dx] = convert(h, row, i, &palette, transparent);
+            } else for (0..width) |i| out[pass.x + i * pass.dx] = convert(h, row, i, &colors.palette, transparent);
             std.mem.swap([]u8, &row, &above);
         }
     }

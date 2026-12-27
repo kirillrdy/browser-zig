@@ -48,6 +48,10 @@ realm: *js.Realm,
 id: u32,
 is_worker: bool = false,
 is_ending: bool = false,
+is_starting: bool = false,
+bypasses_cache: bool = false,
+prefers_cache: bool = false,
+sources: std.StringHashMapUnmanaged(net.Response) = .empty,
 owner: ?*Page = null,
 origin_url: ?[]const u8 = null,
 fonts: @import("font/WebFonts.zig") = undefined,
@@ -85,6 +89,9 @@ selection: ?*range.Range = null,
 selection_backward: bool = false,
 selection_object: ?*Object = null,
 contexts: std.ArrayList(*canvas.Context) = .empty,
+internals: std.ArrayList(*@import("web/internals.zig")) = .empty,
+linked_controls: std.ArrayList(*Node) = .empty,
+has_custom_controls: bool = false,
 players: std.ArrayList(*media.Media) = .empty,
 frame_callbacks: std.ArrayList(FrameCallback) = .empty,
 frame_id: i32 = 0,
@@ -195,6 +202,7 @@ fn setDocument(page: *Page, url: []const u8) Allocator.Error!void {
     page.document = try .create(page.arena.allocator());
     page.document.page = page;
     page.document.has_view = true;
+    page.document.validity = @import("web/validation.zig").validityOf;
     page.url = try page.keep(url);
     page.base_url = page.url;
     page.images.base_url = page.base_url;
@@ -203,6 +211,7 @@ fn setDocument(page: *Page, url: []const u8) Allocator.Error!void {
 pub fn deinit(page: *Page) void {
     const gpa = page.gpa;
     for (page.contexts.items) |c| c.deinit();
+    for (page.internals.items) |i| i.destroy(gpa);
     for (page.players.items) |m| m.deinit();
     for (page.listened.items) |l| l.items.deinit(gpa);
     page.listeners.items.deinit(gpa);
@@ -261,6 +270,7 @@ pub fn trace(page: *Page, h: *Heap) void {
     if (page.selection) |r| h.markOptional(r.object);
     h.markOptional(page.selection_object);
     for (page.contexts.items) |c| c.trace(h);
+    for (page.internals.items) |i| i.trace(h);
     for (page.players.items) |m| h.markCell(m.object);
     for (page.frame_callbacks.items) |f| h.mark(f.callback);
     for (page.entries.items) |e| h.mark(e.state);
@@ -275,7 +285,7 @@ pub fn prototype(page: *const Page, i: interfaces.Interface) *Object {
 
 pub fn wrapNode(page: *Page, node: *Node) Error!Value {
     const vm = page.engine.vm;
-    const o = try vm.newObjectWith(page.prototype(interfaces.forNode(node)), .platform);
+    const o = try vm.newObjectWith(page.prototype(interfaces.forNode(node)), if (node.isTag(.form)) .host else .platform);
     o.data = .{ .host = .{ .class = &b.node_class, .ptr = node } };
     node.wrapper = o;
     try page.wrappers.append(page.arena.allocator(), o);
@@ -330,6 +340,8 @@ pub fn open(page: *Page, to: Engine.Destination) Error!void {
         return page.show(url, html);
     }
     page.url = try page.keep(url);
+    page.bypasses_cache = to.cache == .reload;
+    page.prefers_cache = to.cache == .force_cache;
     var headers: [1]std.http.Header = undefined;
     var request = to.request(&headers);
     request.is_navigation = true;
@@ -347,6 +359,7 @@ pub fn show(page: *Page, url: []const u8, html: []const u8) Error!void {
     page.document.root.document = page.document;
     page.document.page = page;
     page.document.has_view = true;
+    page.document.validity = @import("web/validation.zig").validityOf;
     try workers.located(page);
     try loading.start(page, html);
 }
@@ -706,6 +719,15 @@ pub fn isFocusable(node: *const Node) bool {
     };
 }
 
+pub fn focusTarget(node: *Node) ?*Node {
+    if (isFocusable(node)) return node;
+    const root = node.shadow orelse return null;
+    if (root.state == null or !root.state.?.delegates_focus) return null;
+    var it: ?*Node = root;
+    while (it) |n| : (it = n.following(root)) if (focusTarget(n)) |t| return t;
+    return null;
+}
+
 pub fn editingHost(node: *Node) ?*Node {
     var host: ?*Node = null;
     var it: ?*Node = node;
@@ -846,7 +868,7 @@ fn hashEvent(vm: *js.Vm, c: *const js.Vm.Call) Error!Value {
 
 pub fn reload(page: *Page) Error!void {
     if (page.is_worker) return;
-    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = page.url });
+    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = page.url, .cache = .no_cache });
     page.engine.navigation = .reload;
 }
 

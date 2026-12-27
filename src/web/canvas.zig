@@ -86,6 +86,7 @@ const State = struct {
     italic: bool = false,
     text_align: []const u8 = "start",
     text_baseline: []const u8 = "alphabetic",
+    direction: []const u8 = "inherit",
     line_cap: []const u8 = "butt",
     line_join: []const u8 = "miter",
     composite: []const u8 = "source-over",
@@ -175,6 +176,17 @@ pub const Context = struct {
         defer outline.deinit();
         try Stroker.stroke(&outline, &source, c.state.line_width);
         try c.fillPath(&outline, .nonzero, c.state.stroke);
+    }
+
+    fn isRightToLeft(c: *Context) Allocator.Error!bool {
+        if (!std.mem.eql(u8, c.state.direction, "inherit")) return std.mem.eql(u8, c.state.direction, "rtl");
+        const computed = (try c.page.computedStyle(c.node)) orelse return false;
+        return computed.style.is_rtl;
+    }
+
+    fn lineOf(c: *Context, string: []const u8) Allocator.Error![]Library.Text.Part {
+        const direction: u1 = @intFromBool(try c.isRightToLeft());
+        return Library.Text.line(c.page.engine.lib, c.page.engine.scratch.allocator(), try c.textStyle(), string, direction);
     }
 
     fn textStyle(c: *Context) Allocator.Error!Library.TextStyle {
@@ -608,7 +620,7 @@ fn block(vm: *Vm, c: *const Call) Error!Value {
 fn measure(vm: *Vm, c: *const Call) Error!Value {
     const x = try this(vm, c);
     const style = try x.textStyle();
-    const width = try x.page.engine.lib.textWidth(style, try b.string(vm, c.arg(0)));
+    const width = Library.Text.widthOf(try x.lineOf(try b.string(vm, c.arg(0))));
     const o = try vm.newObjectWith(x.page.prototype(.TextMetrics), .object);
     const font = style.face.font();
     const scale = style.face.scale(style.size);
@@ -630,12 +642,14 @@ fn text(vm: *Vm, c: *const Call) Error!Value {
     if (!std.math.isFinite(px) or !std.math.isFinite(py) or string.len == 0) return .undefined;
     const s = &x.state;
     const lib = x.page.engine.lib;
+    const eql = std.mem.eql;
     const style = try x.textStyle();
-    const width = try lib.textWidth(style, string);
+    const parts = try x.lineOf(string);
+    const width = Library.Text.widthOf(parts);
+    const ends = eql(u8, s.text_align, "right") or eql(u8, s.text_align, if (try x.isRightToLeft()) "start" else "end");
     const font = style.face.font();
     const scale = style.face.scale(style.size);
-    const eql = std.mem.eql;
-    const dx: f32 = if (eql(u8, s.text_align, "center")) -width / 2 else if (eql(u8, s.text_align, "right") or eql(u8, s.text_align, "end")) -width else 0;
+    const dx: f32 = if (eql(u8, s.text_align, "center")) -width / 2 else if (ends) -width else 0;
     const dy: f32 = if (eql(u8, s.text_baseline, "middle")) (font.ascent - font.descent) * scale / 2 else if (eql(u8, s.text_baseline, "top") or eql(u8, s.text_baseline, "hanging")) font.ascent * scale else if (eql(u8, s.text_baseline, "bottom") or eql(u8, s.text_baseline, "ideographic")) -font.descent * scale else 0;
     const paint = if (c.native().magic == 0) s.fill else s.stroke;
     var ink = switch (paint) {
@@ -644,7 +658,7 @@ fn text(vm: *Vm, c: *const Call) Error!Value {
     };
     ink.a = @intFromFloat(@round(@as(f32, @floatFromInt(ink.a)) * s.alpha));
     var canvas = x.target();
-    try drawTextTransformed(&canvas, lib, style, s.transform, @as(f32, @floatCast(px)) + dx, @as(f32, @floatCast(py)) + dy, string, ink);
+    for (parts) |p| try drawTextTransformed(&canvas, lib, p.style, s.transform, @as(f32, @floatCast(px)) + dx + p.x, @as(f32, @floatCast(py)) + dy, p.text, ink);
     x.painted();
     return .undefined;
 }
@@ -652,7 +666,10 @@ fn text(vm: *Vm, c: *const Call) Error!Value {
 pub fn drawTextTransformed(canvas: *Canvas, lib: *Library, style: Library.TextStyle, t: Transform, x: f32, y: f32, string: []const u8, ink: Color) Allocator.Error!void {
     if (t.b == 0 and t.c == 0 and t.a == t.d and t.a > 0) {
         const at = t.apply(.{ x, y });
-        return canvas.drawText(lib, .{ .face = style.face, .size = style.size * t.a, .letter_spacing = style.letter_spacing * t.a }, at[0], at[1], string, ink);
+        var scaled = style;
+        scaled.size *= t.a;
+        scaled.letter_spacing *= t.a;
+        return canvas.drawText(lib, scaled, at[0], at[1], string, ink);
     }
     var scratch: std.heap.ArenaAllocator = .init(lib.gpa);
     defer scratch.deinit();
@@ -660,7 +677,7 @@ pub fn drawTextTransformed(canvas: *Canvas, lib: *Library, style: Library.TextSt
     while (try it.next()) |glyph| {
         _ = scratch.reset(.retain_capacity);
         var path = (try lib.outline(scratch.allocator(), glyph.face, glyph.index, style.size)) orelse continue;
-        path.transform = t.compose(.{ .e = x + glyph.x, .f = y });
+        path.transform = t.compose(.{ .e = x + glyph.x, .f = y + glyph.y });
         path.gpa = lib.gpa;
         try path.fill(canvas, .nonzero, ink, true);
     }
@@ -685,7 +702,7 @@ fn getSetting(vm: *Vm, c: *const Call) Error!Value {
         .globalCompositeOperation => b.text(vm, s.composite),
         .shadowColor => b.atom(vm, "rgba(0, 0, 0, 0)"),
         .filter => b.atom(vm, "none"),
-        .direction => b.atom(vm, "ltr"),
+        .direction => b.text(vm, s.direction),
         .imageSmoothingQuality => b.atom(vm, "low"),
         .letterSpacing => b.atom(vm, "0px"),
     };
@@ -710,12 +727,15 @@ fn setSetting(vm: *Vm, c: *const Call) Error!Value {
                 else => s.dash_offset = f,
             }
         },
-        .font, .textAlign, .textBaseline, .lineCap, .lineJoin, .globalCompositeOperation => {
+        .font, .textAlign, .textBaseline, .lineCap, .lineJoin, .globalCompositeOperation, .direction => {
             const given = try b.string(vm, c.arg(0));
             const v = try x.page.keep(given);
             switch (which) {
                 .textAlign => s.text_align = v,
                 .textBaseline => s.text_baseline = v,
+                .direction => for ([_][]const u8{ "ltr", "rtl", "inherit" }) |known| if (std.mem.eql(u8, v, known)) {
+                    s.direction = known;
+                },
                 .lineCap => s.line_cap = v,
                 .lineJoin => s.line_join = v,
                 .globalCompositeOperation => s.composite = v,

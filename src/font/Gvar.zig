@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Table = @import("TrueType.zig").Table;
-const max_axes = @import("Cff2.zig").max_axes;
+const max_axes = @import("Variations.zig").max_axes;
 
 const Gvar = @This();
 

@@ -1,11 +1,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const net = @import("../net.zig");
+const Connection = @import("../net/Connection.zig");
 const Page = @import("../Page.zig");
 const js = @import("../js/js.zig");
 const b = @import("bind.zig");
 const Engine = @import("Engine.zig");
 const loading = @import("loading.zig");
+const site_data = @import("site_data.zig");
+const serialize = @import("serialize.zig");
 const url_parser = @import("url.zig");
 const Vm = b.Vm;
 const Value = b.Value;
@@ -27,7 +30,7 @@ pub fn isTrusted(a: Allocator, url: []const u8) Allocator.Error!bool {
     const u = try url_parser.parse(a, url, null) orelse return false;
     if (std.mem.eql(u8, u.scheme, "https:")) return true;
     if (!std.mem.eql(u8, u.scheme, "http:")) return false;
-    return std.mem.eql(u8, u.host, "localhost") or std.mem.endsWith(u8, u.host, ".localhost") or std.mem.startsWith(u8, u.host, "127.") or std.mem.eql(u8, u.host, "[::1]");
+    return Connection.isLoopback(u.host);
 }
 
 pub fn match(e: *const Engine, url: []const u8) ?*Page {
@@ -41,11 +44,39 @@ pub fn match(e: *const Engine, url: []const u8) ?*Page {
 
 pub fn handlerFor(e: *Engine, options: net.Request, page: *const Page) Allocator.Error!?*Page {
     if ((page.is_worker and page.owner == null) or !isRemote(options.url)) return null;
+    if (page.bypasses_cache and page.loader.phase != .complete) return null;
+    if (isNavigation(options)) try restore(e, options.url);
     const worker = (if (isNavigation(options)) match(e, options.url) else page.controller) orelse return null;
     if (worker.is_ending) return null;
+    if (worker.is_starting) return worker;
     const kind: Value = .string(try e.vm.intern("fetch"));
     for (worker.listeners.items.items) |l| if (l.type == kind) return worker;
     return null;
+}
+
+fn restore(e: *Engine, url: []const u8) Allocator.Error!void {
+    const a = e.scratch.allocator();
+    if (!try isTrusted(a, url)) return;
+    const origin = try site_data.originOf(a, url);
+    if (!try e.data.isFirstUse(origin)) return;
+    const store = &e.data.store;
+    const log = try store.logOf(try store.siteOf(origin, false), "workers");
+    for (try store.keys(log, a, site_data.registration_prefix)) |key| {
+        const parts = try serialize.plainKeys(a, key) orelse continue;
+        if (parts.len != 3 or !std.mem.startsWith(u8, parts[1], origin) or !std.mem.startsWith(u8, parts[2], origin)) continue;
+        revive(e, parts[1], parts[2]) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    }
+}
+
+fn revive(e: *Engine, scope: []const u8, url: []const u8) Error!void {
+    const page = try Page.createWorker(e, url, null);
+    page.is_starting = true;
+    const kept = try e.gpa.dupe(u8, scope);
+    e.active.append(e.gpa, .{ .scope = kept, .page = page }) catch |err| {
+        e.gpa.free(kept);
+        return err;
+    };
+    _ = try e.callback(try e.vm.getNamed(page.prelude, "revive"), .undefined, &.{try b.text(e.vm, scope)});
 }
 
 pub fn send(e: *Engine, page: *Page, name: []const u8, argument: Value) Error!void {
@@ -100,6 +131,13 @@ pub fn deliver(e: *Engine, worker: *Page, id: u32) Error!void {
         if (isNavigation(q)) .int(0) else client,
         if (q.is_navigation and q.destination == .document) client else .int(0),
         try b.text(vm, net.acceptOf(q.destination)),
+        try b.text(vm, switch (q.cache) {
+            .no_store => "no-store",
+            .no_cache => "no-cache",
+            .force_cache => "force-cache",
+            .only_if_cached => "only-if-cached",
+            inline else => |t| @tagName(t),
+        }),
     }))});
 }
 
@@ -200,7 +238,8 @@ pub fn located(page: *Page) Error!void {
         _ = try vm.call(try vm.getNamed(page.prelude, "hideWorkers"), .undefined, &.{});
         return;
     }
-    page.controller = match(e, page.url);
+    try restore(e, page.url);
+    page.controller = if (page.bypasses_cache) null else match(e, page.url);
     if (page.controller) |w| try send(e, w, "visited", .empty);
 }
 
@@ -328,10 +367,40 @@ fn runScript(vm: *Vm, c: *const Call) Error!Value {
 
 fn importModule(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOf(vm);
-    const e = page.engine;
     const url = try b.string(vm, c.arg(0));
-    if (e.resources.fetchRemove(url)) |entry| entry.value.release();
     return loading.importModule(page, page.base_url, url);
+}
+
+fn keepSource(vm: *Vm, c: *const Call) Error!Value {
+    const page = b.pageOf(vm);
+    const names = try b.string(vm, c.arg(0));
+    const bytes = js.typed_array.bytesOf(c.arg(1)) orelse return .undefined;
+    const split = std.mem.findScalar(u8, names, ' ') orelse names.len;
+    const url = try page.keep(names[0..split]);
+    const landed = if (split < names.len) try page.keep(names[split + 1 ..]) else url;
+    try page.sources.put(page.arena.allocator(), url, .{ .url = landed, .body = try page.keep(bytes), .content_type = "text/javascript; charset=utf-8", .status = 200 });
+    return .undefined;
+}
+
+fn moduleSources(vm: *Vm, _: *const Call) Error!Value {
+    const page = b.pageOf(vm);
+    const list = try vm.newArray(&.{});
+    for (page.loader.held.items) |r| {
+        if (r.request.destination != .script or !r.ok()) continue;
+        const asked = r.request.url;
+        const landed = r.response.?.url;
+        const name = if (std.mem.eql(u8, asked, landed)) asked else try std.fmt.allocPrint(b.scratch(vm), "{s} {s}", .{ asked, landed });
+        const array = try js.typed_array.newArray(vm, .uint8, r.body().len);
+        try list.push(&vm.heap, try b.text(vm, name));
+        try list.push(&vm.heap, .object(array));
+        @memcpy(js.typed_array.bytesOf(.object(array)).?[0..r.body().len], r.body());
+    }
+    return .object(list);
+}
+
+fn evaluated(vm: *Vm, _: *const Call) Error!Value {
+    b.pageOf(vm).is_starting = false;
+    return .undefined;
 }
 
 fn report(vm: *Vm, c: *const Call) Error!Value {
@@ -359,12 +428,21 @@ fn fetchNow(vm: *Vm, c: *const Call) Error!Value {
     const url = try b.string(vm, c.arg(0));
     if (e.blobs.get(url)) |blob| return bytesAndType(vm, blob.bytes, blob.content_type);
     if (std.ascii.startsWithIgnoreCase(url, "blob:") or !net.mayAccess(page.ownUrl(), url)) return .null;
-    const response = net.send(arena.allocator(), e.client, &e.cookies, .{ .url = url, .initiator = page.ownUrl(), .is_third_party = try page.isThirdParty(), .destination = .script }) catch |err| switch (err) {
+    var request: net.Request = .{ .url = url, .initiator = page.ownUrl(), .is_third_party = try page.isThirdParty(), .destination = .script };
+    request.partition = try Engine.partitionOf(arena.allocator(), page, request);
+    if (c.args.len > 1) request.cache = std.meta.stringToEnum(net.Cache.Mode, try underscored(vm, c.arg(1))) orelse .default;
+    const response = net.send(arena.allocator(), e.client, &e.cookies, request) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .null,
     };
     if (isRemote(url) and (response.status < 200 or response.status > 299)) return .null;
     return bytesAndType(vm, response.body, response.content_type);
+}
+
+pub fn underscored(vm: *Vm, v: Value) Error![]const u8 {
+    const text = try b.scratch(vm).dupe(u8, try b.string(vm, v));
+    std.mem.replaceScalar(u8, text, '-', '_');
+    return text;
 }
 
 fn bytesAndType(vm: *Vm, bytes: []const u8, content_type: []const u8) Error!Value {
@@ -386,6 +464,9 @@ pub const functions = [_]@import("window.zig").NativeEntry{
     .{ "navigateClient", .{}, navigateClient },
     .{ "runScript", .{}, runScript },
     .{ "importModule", .{}, importModule },
+    .{ "keepSource", .{}, keepSource },
+    .{ "moduleSources", .{}, moduleSources },
+    .{ "evaluated", .{}, evaluated },
     .{ "fetchNow", .{}, fetchNow },
     .{ "vault", .{}, vault },
     .{ "report", .{}, report },

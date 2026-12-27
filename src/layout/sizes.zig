@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const css = @import("../css/style.zig");
 const Style = css.Style;
 const Library = @import("../font/Library.zig");
+const FeatureList = @import("../css/font_features.zig").List;
 const svg = @import("../image/svg.zig");
 
 pub const unbounded: f32 = 1e8;
@@ -144,12 +145,19 @@ pub fn replacedSize(s: *const Style, natural: svg.Size, container_width: ?f32, h
 }
 
 pub fn textStyle(lib: *Library, s: *const Style) Allocator.Error!Library.TextStyle {
-    const request: Library.Request = .{ .families = s.font_family, .weight = s.font_weight, .italic = s.italic };
+    const request: Library.Request = .{ .families = s.font_family, .weight = s.font_weight, .italic = s.italic, .allowed = s.synthesis };
     const choice: @import("../font/WebFonts.zig").Choice = if (s.fonts) |f| try f.select(request) else .{ .face = try lib.select(request), .web = null };
     return .{
         .face = choice.face,
         .web = choice.web,
         .size = s.font_size,
         .letter_spacing = s.letter_spacing,
+        .features = try featuresOf(lib, s),
     };
+}
+
+fn featuresOf(lib: *Library, s: *const Style) Allocator.Error!*const Library.Text.Features {
+    if (s.variant == @TypeOf(s.variant){} and s.feature_settings.len == 0 and s.letter_spacing == 0 and s.language.len == 0) return &Library.Text.Features.default;
+    const list: FeatureList = .of(s.variant, s.feature_settings, s.letter_spacing != 0);
+    return lib.text.intern(.{ .items = list.slice(), .language = if (s.language.len <= 64) s.language else "" });
 }

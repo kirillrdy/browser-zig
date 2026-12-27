@@ -289,7 +289,7 @@ pub fn hit(lib: *Library, node: *Node, outer: Transform, x: f32, y: f32) Allocat
     return null;
 }
 
-const Run = struct { text: []const u8, x: f32, y: f32, width: f32, style: *const css.Style };
+const Run = struct { text: []const u8, x: f32, y: f32, width: f32, style: *const css.Style, is_rtl: bool = false };
 
 const Runs = struct {
     lib: *Library,
@@ -320,9 +320,11 @@ const Runs = struct {
                 const text = std.mem.trim(u8, t.items, "\t\r\n");
                 if (text.len == 0) continue;
                 const face = try sizes.textStyle(r.lib, style);
-                const width = try r.lib.textWidth(face, text);
-                try r.list.append(r.lib.gpa, .{ .text = text, .x = r.x, .y = r.y + baselineOffset(style, face), .width = width, .style = style });
-                r.x += width;
+                var arena: std.heap.ArenaAllocator = .init(r.lib.gpa);
+                defer arena.deinit();
+                const parts = try Library.Text.line(r.lib, arena.allocator(), face, text, @intFromBool(style.is_rtl));
+                for (parts) |p| try r.list.append(r.lib.gpa, .{ .text = p.text, .x = r.x + p.x, .y = r.y + baselineOffset(style, face), .width = p.width, .style = style, .is_rtl = p.style.is_rtl });
+                r.x += Library.Text.widthOf(parts);
             },
             .element => |e| if (std.mem.eql(u8, e.name, "tspan") or std.mem.eql(u8, e.name, "a") or std.mem.eql(u8, e.name, "textPath")) try r.walk(c),
             else => {},
@@ -337,9 +339,9 @@ const Runs = struct {
         const last = runs[runs.len - 1];
         const total = last.x + last.width - runs[0].x;
         const shift: f32 = switch (runs[0].style.text_anchor) {
-            .start => 0,
+            .start => if (runs[0].style.is_rtl) -total else 0,
             .middle => -total / 2,
-            .end => -total,
+            .end => if (runs[0].style.is_rtl) 0 else -total,
         };
         for (runs) |*run| run.x += shift;
     }
@@ -558,7 +560,9 @@ const Drawing = struct {
         for (runs.list.items) |r| {
             if (!r.style.visible) continue;
             const color = d.paint(r.style, r.style.fill, r.style.fill_opacity * opacity) orelse continue;
-            try web_canvas.drawTextTransformed(d.canvas, d.lib, try sizes.textStyle(d.lib, r.style), transform, r.x, r.y, r.text, color);
+            var style = try sizes.textStyle(d.lib, r.style);
+            style.is_rtl = r.is_rtl;
+            try web_canvas.drawTextTransformed(d.canvas, d.lib, style, transform, r.x, r.y, r.text, color);
         }
     }
 

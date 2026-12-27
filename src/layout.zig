@@ -49,6 +49,7 @@ pub const Box = struct {
     wants_height: bool = false,
     has_layers: bool = false,
     is_pseudo: bool = false,
+    level: u8 = 0,
     content_shift: f32 = 0,
     through: [2]f32 = .{ 0, 0 },
     flow: ?Flow = null,
@@ -63,6 +64,7 @@ pub const Box = struct {
     const Flow = struct {
         width: f32,
         base: ?f32,
+        is_rtl: bool,
         x: f32,
         y: f32,
         first: ?Cursor.First,
@@ -98,6 +100,10 @@ pub const Box = struct {
             .block, .list_item, .table_row_group, .table_header_group, .table_footer_group, .table_row, .table_caption => box.style.float != .none,
             else => true,
         };
+    }
+
+    pub fn isInRightToLeft(box: *const Box) bool {
+        return if (box.parent) |p| p.style.is_rtl else box.style.is_rtl;
     }
 
     pub fn holds(box: *const Box, position: css.Position) bool {
@@ -144,8 +150,9 @@ pub const Inline = union(enum) {
     box: *Box,
     float: *Box,
     absolute: *Box,
+    direction: bool,
 
-    pub const Text = struct { text: []const u8, origin: Origin, words: ?[]const Word = null };
+    pub const Text = struct { text: []const u8, origin: Origin, words: ?[]const Word = null, offset: u32 = 0, level: u8 = 0, around: [2]u21 = .{ 0, 0 } };
     pub const Word = struct { end: u32, can_break_after: bool, width: f32, lead: f32, above: f32, below: f32 };
 };
 
@@ -161,12 +168,25 @@ pub const Fragment = struct {
     top: f32,
     height: f32,
     offset: u32 = 0,
+    level: u8 = 0,
+    around: [2]u21 = .{ 0, 0 },
     content: union(enum) {
         text: []const u8,
         element: [2]bool,
         box: *Box,
     },
     origin: Origin,
+
+    pub fn isRightToLeft(f: *const Fragment) bool {
+        return f.level & 1 == 1;
+    }
+
+    pub fn textStyle(f: *const Fragment, lib: *Library) Allocator.Error!Library.TextStyle {
+        var style = try sizes.textStyle(lib, f.origin.style);
+        style.is_rtl = f.isRightToLeft();
+        style.around = f.around;
+        return style;
+    }
 };
 
 pub const Tree = struct {
@@ -336,13 +356,14 @@ pub const Layout = struct {
 
     fn block(l: *Layout, box: *Box, container_x: f32, container_width: f32, cursor: *Cursor, floats: *Floats) Allocator.Error!void {
         if (floats.items.items.len > 0 or box.has_floats or box.isIndependent()) return l.blockIn(box, container_x, container_width, cursor, floats);
-        const known = if (box.flow) |f| f.width == container_width and f.base == l.base else false;
+        const known = if (box.flow) |f| f.width == container_width and f.base == l.base and f.is_rtl == box.isInRightToLeft() else false;
         if (!known) {
             var inner: Cursor = .{};
             try l.blockIn(box, 0, container_width, &inner, floats);
             box.flow = .{
                 .width = container_width,
                 .base = l.base,
+                .is_rtl = box.isInRightToLeft(),
                 .x = box.x,
                 .y = box.y,
                 .first = inner.first,
@@ -400,6 +421,7 @@ pub const Layout = struct {
         var margin_left = margins[3];
         const free = container_width - content - edges.horizontal() - margins[3] - margins[1];
         if (left_auto and free > 0) margin_left = if (right_auto) snap(free / 2) else free;
+        if (box.isInRightToLeft() and (free <= 0 or !(left_auto or right_auto))) margin_left += free;
         const x = container_x + margin_left;
 
         cursor.addMargin(margins[0]);
@@ -482,7 +504,7 @@ pub const Layout = struct {
         for (box.children) |child| {
             if (child.isOut()) {
                 child.static = null;
-                child.x = x;
+                child.x = if (box.style.is_rtl) x + width else x;
                 child.y = cursor.y + cursor.positive + cursor.negative;
                 continue;
             }
@@ -629,7 +651,9 @@ pub const Layout = struct {
         const top = s.inset[0].resolveOrNull(height);
         const bottom = s.inset[2].resolveOrNull(height);
 
-        const room = width - (left orelse if (right == null) static[0] else 0) - (right orelse 0);
+        const is_rtl = box.isInRightToLeft() and !isFlexible((box.parent orelse box).style);
+        const unset = left == null and right == null;
+        const room = if (unset and is_rtl) static[0] else width - (left orelse if (unset) static[0] else 0) - (right orelse 0);
         const content = if (box.replaced) |r|
             replacedSize(s, r.natural, width, height)[0]
         else if (try l.specifiedWidth(box, s.width, width, room, edges)) |w|
@@ -655,7 +679,9 @@ pub const Layout = struct {
         const add_y = if (auto_top and free_y > 0) (if (auto_bottom) snap(free_y / 2) else free_y) else 0;
 
         const aligned = staticAlignment(box, margins);
-        const x = if (left) |v| v + margins[3] + add_x else if (right) |v| width - v - margins[1] - box.width else static[0] + aligned[0] + margins[3];
+        const holder_is_rtl = if (holder) |h| h.style.is_rtl else is_rtl;
+        const prefers_right = holder_is_rtl and right != null and !auto_left and !auto_right;
+        const x = if (unset and is_rtl) static[0] - margins[1] - box.width else if (left != null and !prefers_right) left.? + margins[3] + add_x else if (right) |v| width - v - margins[1] - box.width else static[0] + aligned[0] + margins[3];
         const y = if (top) |v| v + margins[0] + add_y else if (bottom) |v| height - v - margins[2] - box.height else static[1] + aligned[1] + margins[0];
         box.x = snap(x) + area[0] - off[0];
         box.y = snap(y) + area[1] - off[1];
@@ -675,15 +701,25 @@ pub const Layout = struct {
         const across = itemAlignment(p, box.style);
         if (p.display == .grid or p.display == .inline_grid) {
             const along = if (box.style.justify_self == .auto) p.justify_items else box.style.justify_self;
-            return .{ alignedStart(along, free[0]), alignedStart(across, free[1]) };
+            const start = alignedStart(along, free[0]);
+            return .{ if (p.is_rtl) free[0] - start else start, alignedStart(across, free[1]) };
         }
         const row = p.flex_direction.isRow();
-        const reversed = p.flex_direction == .row_reverse or p.flex_direction == .column_reverse;
+        const reversed = isReversed(p);
         const main_free = free[if (row) 0 else 1];
         const along = alignedStart(p.justify_content, main_free);
         const main = if (reversed) main_free - along else along;
         const cross = alignedStart(across, free[if (row) 1 else 0]);
-        return if (row) .{ main, cross } else .{ cross, main };
+        return if (row) .{ main, cross } else .{ if (p.is_rtl) free[0] - cross else cross, main };
+    }
+
+    fn isReversed(s: *const Style) bool {
+        return switch (s.flex_direction) {
+            .row => s.is_rtl,
+            .row_reverse => !s.is_rtl,
+            .column => false,
+            .column_reverse => true,
+        };
     }
 
     fn alignedStart(how: css.Align, free: f32) f32 {
@@ -966,6 +1002,8 @@ pub const Layout = struct {
                 for (lines_found) |*line| line.cross += snap(@max(0, free) / @as(f32, @floatFromInt(lines_found.len)));
             } else lines_at = .init(s.align_content, free, lines_found.len);
         };
+        const reversed = isReversed(s);
+        const sides = mainMargins(row, reversed);
         var main_end: f32 = 0;
         var cross_at = lines_at.start;
         for (lines_found) |line| {
@@ -973,7 +1011,7 @@ pub const Layout = struct {
             var auto_margins: f32 = 0;
             for (line.items) |item| {
                 used += item.outer();
-                for (mainMargins(row)) |side| if (item.box.style.margin[side] == .auto) {
+                for (sides) |side| if (item.box.style.margin[side] == .auto) {
                     auto_margins += 1;
                 };
             }
@@ -984,7 +1022,6 @@ pub const Layout = struct {
             var at = spread.start;
             for (line.items) |*item| {
                 const c = item.box.style;
-                const sides = mainMargins(row);
                 if (c.margin[sides[0]] == .auto) at += share;
                 if (stretches(s, item, row) and row) {
                     const h = constrainHeight(c, line.cross - item.cross_extra, item.edges) + item.edges.top + item.edges.bottom;
@@ -993,10 +1030,10 @@ pub const Layout = struct {
                 const b = item.box;
                 const main_outer = item.outer();
                 const main_at = at + item.margins[sides[0]];
-                const reversed = s.flex_direction == .row_reverse or s.flex_direction == .column_reverse;
                 const main_box = main_outer - item.margins[sides[0]] - item.margins[sides[1]];
                 const main_position = if (reversed) size - main_at - main_box else main_at;
-                const cross_position = cross_at + alignItem(s, item, row, line.cross);
+                const line_at = if (!row and s.is_rtl) width - cross_at - line.cross else cross_at;
+                const cross_position = line_at + alignItem(s, item, row, line.cross);
                 b.x = x + if (row) main_position else cross_position;
                 b.y = y + if (row) cross_position else main_position;
                 l.shift(b, width);
@@ -1011,8 +1048,9 @@ pub const Layout = struct {
 
     const Line = struct { items: []Item, cross: f32 };
 
-    fn mainMargins(row: bool) [2]usize {
-        return if (row) .{ 3, 1 } else .{ 0, 2 };
+    fn mainMargins(row: bool, reversed: bool) [2]usize {
+        const sides: [2]usize = if (row) .{ 3, 1 } else .{ 0, 2 };
+        return if (reversed) .{ sides[1], sides[0] } else sides;
     }
 
     fn itemAlignment(container: *const Style, item: *const Style) css.Align {
@@ -1023,7 +1061,7 @@ pub const Layout = struct {
         const c = item.box.style;
         const alignment = itemAlignment(container, c);
         if (alignment != .normal and alignment != .stretch) return false;
-        const cross = mainMargins(!row);
+        const cross = mainMargins(!row, false);
         if (c.margin[cross[0]] == .auto or c.margin[cross[1]] == .auto) return false;
         return if (row) c.height == .auto else c.width == .auto and item.box.replaced == null;
     }
@@ -1034,8 +1072,13 @@ pub const Layout = struct {
     }
 
     pub fn alignItem(container: *const Style, item: *const Item, row: bool, line: f32) f32 {
+        const is_mirrored = !row and container.is_rtl;
+        const at = alignFromStart(container, item, row, line, mainMargins(!row, is_mirrored));
+        return if (is_mirrored) line - at - item.box.width else at;
+    }
+
+    fn alignFromStart(container: *const Style, item: *const Item, row: bool, line: f32, sides: [2]usize) f32 {
         const c = item.box.style;
-        const sides = mainMargins(!row);
         const size = if (row) item.box.height else item.box.width;
         const start = item.margins[sides[0]];
         const free = line - size - start - item.margins[sides[1]];
@@ -1128,6 +1171,7 @@ pub const Layout = struct {
             .x = x,
             .y = y,
             .width = width,
+            .is_rtl = box.style.is_rtl,
             .indent = snap(box.style.text_indent.resolve(if (width == unbounded) 0 else width)),
         };
         breaker.startLine();

@@ -5,9 +5,11 @@ const keys = @import("../keys.zig");
 const layout = @import("../layout.zig");
 const controls = @import("../media/controls.zig");
 const media = @import("media.zig");
+const pointer = @import("pointer.zig");
 const activation = @import("activation.zig");
 const b = @import("bind.zig");
 const editing = @import("editing.zig");
+const graphemes = @import("../font/graphemes.zig");
 const Engine = @import("Engine.zig");
 const events = @import("events.zig");
 const forms = @import("forms.zig");
@@ -61,6 +63,7 @@ fn forgetDead(i: *Input) void {
             @field(i, name) = null;
         };
     }
+    if (i.engine.capture.page) |p| if (!i.isLive(p)) i.engine.capture.forget();
     if (i.pressed == null) {
         i.pressed_node = null;
         i.anchor = null;
@@ -79,6 +82,13 @@ fn forgetDead(i: *Input) void {
     if (i.anchor) |a| if (!(if (a == .point) a.point.node else a.field.node).isConnected()) {
         i.anchor = null;
     };
+}
+
+fn dismissNotice(i: *Input) void {
+    const notice = i.engine.liveNotice() orelse return;
+    i.engine.notice = null;
+    notice.page.needs_paint = true;
+    markTop(notice.page);
 }
 
 fn begin(i: *Input) ?*Page {
@@ -101,6 +111,16 @@ fn locate(top: *Page, x: f32, y: f32) Error!?Spot {
         at = .{ at[0] - origin[0], at[1] - origin[1] };
         page = child;
     }
+}
+
+fn aim(i: *Input, top: *Page, x: f32, y: f32) Error!?Spot {
+    const capture = &i.engine.capture;
+    try pointer.process(capture);
+    const n = capture.node orelse return locate(top, x, y);
+    const page = b.pageOfNode(n);
+    if (!i.isLive(page)) return locate(top, x, y);
+    const at = try inside(page, top, x, y);
+    return .{ .page = page, .node = n, .x = at[0], .y = at[1] };
 }
 
 fn frameOrigin(page: *Page, node: *Node) Error!?[2]f32 {
@@ -130,24 +150,35 @@ pub fn outside(page: *Page, x: f32, y: f32) Error![2]f32 {
 fn mouse(i: *Input, spot: Spot, name: []const u8, button: u8, detail: u32, related: ?*Node, bubbles: bool) Error!bool {
     const is_pointer = std.mem.startsWith(u8, name, "pointer") or std.mem.eql(u8, name, "click");
     const m = i.modifiers;
+    const vm = i.engine.vm;
+    var fields: std.ArrayList(events.FieldValue) = .empty;
+    try fields.appendSlice(b.scratch(vm), &.{
+        .{ "view", .object(spot.page.window.?) },
+        .{ "detail", .int(@intCast(detail)) },
+        .{ "clientX", .number(spot.x) },
+        .{ "clientY", .number(spot.y) },
+        .{ "screenX", .number(spot.x) },
+        .{ "screenY", .number(spot.y) },
+        .{ "button", .int(button) },
+        .{ "buttons", .int(i.buttons) },
+        .{ "ctrlKey", .boolean(m.ctrl) },
+        .{ "shiftKey", .boolean(m.shift) },
+        .{ "altKey", .boolean(m.alt) },
+    });
+    if (is_pointer) try fields.appendSlice(b.scratch(vm), &.{
+        .{ "pointerId", .int(pointer.mouse_id) },
+        .{ "pointerType", try b.atom(vm, "mouse") },
+        .{ "isPrimary", .true },
+        .{ "width", .int(1) },
+        .{ "height", .int(1) },
+        .{ "pressure", .number(if (i.buttons != 0) 0.5 else 0) },
+    });
     return events.fire(spot.page, try b.wrap(spot.node), if (is_pointer) "PointerEvent" else "MouseEvent", name, .{
         .bubbles = bubbles,
         .cancelable = bubbles,
         .composed = bubbles,
         .related = try b.wrapOptional(related),
-        .fields = &.{
-            .{ "view", .object(spot.page.window.?) },
-            .{ "detail", .int(@intCast(detail)) },
-            .{ "clientX", .number(spot.x) },
-            .{ "clientY", .number(spot.y) },
-            .{ "screenX", .number(spot.x) },
-            .{ "screenY", .number(spot.y) },
-            .{ "button", .int(button) },
-            .{ "buttons", .int(i.buttons) },
-            .{ "ctrlKey", .boolean(m.ctrl) },
-            .{ "shiftKey", .boolean(m.shift) },
-            .{ "altKey", .boolean(m.alt) },
-        },
+        .fields = fields.items,
     });
 }
 
@@ -162,7 +193,7 @@ pub fn move(i: *Input, x: f32, y: f32) Error!void {
         }
         try i.extend(page, at);
     }
-    const spot = (try locate(top, x, y)) orelse return i.leave();
+    const spot = (try i.aim(top, x, y)) orelse return i.leave();
     if (i.over) |old| if (old != spot.page) try i.hover(old, null, spot);
     i.over = spot.page;
     if (media.of(spot.node)) |m| m.touched = i.engine.now();
@@ -199,6 +230,7 @@ fn hover(i: *Input, page: *Page, new: ?*Node, at: Spot) Error!void {
             if (x.data != .element) continue;
             if (new) |other| if (x.contains(other)) break;
             spot.node = x;
+            _ = try i.mouse(spot, "pointerleave", 0, 0, new, false);
             _ = try i.mouse(spot, "mouseleave", 0, 0, new, false);
         }
     }
@@ -211,6 +243,7 @@ fn hover(i: *Input, page: *Page, new: ?*Node, at: Spot) Error!void {
             if (x.data != .element) continue;
             if (old) |other| if (other.isConnected() and x.contains(other)) break;
             spot.node = x;
+            _ = try i.mouse(spot, "pointerenter", 0, 0, old, false);
             _ = try i.mouse(spot, "mouseenter", 0, 0, old, false);
         }
     };
@@ -250,11 +283,13 @@ pub fn press(i: *Input, button: Button) Error!void {
     const top = i.begin() orelse return;
     const p = i.position orelse return;
     i.menu = null;
+    i.dismissNotice();
     i.buttons |= @as(u8, switch (button) {
         .left => 1,
         .right => 2,
         .middle => 4,
     });
+    i.engine.capture.is_down = true;
     const now = i.engine.now();
     i.engine.activated_at = now;
     const close = @abs(p[0] - i.last_click.x) < 4 and @abs(p[1] - i.last_click.y) < 4;
@@ -351,7 +386,7 @@ fn isWordByte(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
 }
 
-fn fieldOffset(page: *Page, n: *Node, value: []const u8, x: f32, y: f32) Error!u32 {
+pub fn fieldOffset(page: *Page, n: *Node, value: []const u8, x: f32, y: f32) Error!u32 {
     const shown = try geometry.fieldOffsetAt(page, n, x, y);
     const units = if (isPassword(n)) shown / 3 else forms.unitOffset(value, shown);
     return @intCast(@min(units, forms.utf16Length(value)));
@@ -417,6 +452,13 @@ fn setNumber(page: *Page, n: *Node, value: f64) Error!void {
     _ = try events.fire(page, try b.wrap(n), "Event", "input", .{ .bubbles = true, .composed = true });
 }
 
+fn endCapture(i: *Input) Error!void {
+    if (i.buttons != 0) return;
+    i.engine.capture.is_down = false;
+    i.engine.capture.pending = null;
+    try pointer.process(&i.engine.capture);
+}
+
 pub fn release(i: *Input, button: Button) Error!void {
     const top = i.begin() orelse return;
     i.buttons &= ~@as(u8, switch (button) {
@@ -435,11 +477,12 @@ pub fn release(i: *Input, button: Button) Error!void {
         x.document.active = null;
         try x.stateChanged(n);
     };
-    const p = i.position orelse return;
-    const spot = (try locate(top, p[0], p[1])) orelse return;
+    const p = i.position orelse return i.endCapture();
+    const spot = (try i.aim(top, p[0], p[1])) orelse return;
     const code = @backingInt(button);
     _ = try i.mouse(spot, "pointerup", code, 0, null, true);
     if (spot.node.isConnected() and i.isLive(spot.page)) _ = try i.mouse(spot, "mouseup", code, i.clicks, null, true);
+    try i.endCapture();
     if (slid) |n| if (n.isConnected() and !n.isTag(.video)) {
         _ = try events.fire(b.pageOfNode(n), try b.wrap(n), "Event", "change", .{ .bubbles = true });
     };
@@ -471,12 +514,13 @@ fn holds(n: *const Node, inner: *const Node) bool {
 
 fn isDisabledControl(n: *const Node) bool {
     return switch (n.tag() orelse return false) {
-        .button, .input, .select, .textarea => forms.isDisabled(n),
-        else => false,
+        .button, .input, .select, .textarea => n.isDisabled(),
+        else => n.isCustomControl() and n.isDisabled(),
     };
 }
 
 pub fn wheel(i: *Input, dx: f32, dy: f32) Error!void {
+    i.dismissNotice();
     const top = i.begin() orelse return;
     const p = i.position orelse return;
     i.menu = null;
@@ -542,6 +586,7 @@ pub fn focusedPage(i: *Input) ?*Page {
 
 pub fn key(i: *Input, code: u32, pressed: bool, repeat: bool) Error!bool {
     _ = i.begin() orelse return false;
+    if (pressed) i.dismissNotice();
     const page = i.focusedPage() orelse return false;
     if (pressed) i.engine.activated_at = i.engine.now();
     if (pressed) if (i.menu) |n| {
@@ -553,7 +598,7 @@ pub fn key(i: *Input, code: u32, pressed: bool, repeat: bool) Error!bool {
     const value = try b.wrap(target);
     const allowed = try i.keyEvent(page, value, if (pressed) "keydown" else "keyup", info, info.key_code, repeat);
     if (!pressed) {
-        if (allowed and code == keys.space and target.isConnected() and isButtonLike(target)) _ = try activation.click(target);
+        if (allowed and code == keys.space and target.isConnected() and isButtonLike(target)) _ = try activation.click(target, true);
         try i.engine.checkpoint();
         return true;
     }
@@ -667,11 +712,11 @@ fn keyDefault(i: *Input, page: *Page, code: u32, info: keys.Info) Error!bool {
     if (focused) |n| {
         if (code == keys.enter or code == keys.keypad_enter) {
             if (n.isTag(.a) or n.isTag(.button) or n.isTag(.summary)) {
-                _ = try activation.click(n);
+                _ = try activation.click(n, true);
                 return true;
             }
             if (n.isTag(.input)) {
-                if (isButtonLike(n) and forms.inputType(n) != .checkbox and forms.inputType(n) != .radio) _ = try activation.click(n) else try implicitSubmit(page, n);
+                if (isButtonLike(n) and forms.inputType(n) != .checkbox and forms.inputType(n) != .radio) _ = try activation.click(n, true) else try implicitSubmit(page, n);
                 return true;
             }
         }
@@ -730,7 +775,7 @@ fn implicitSubmit(page: *Page, n: *Node) Error!void {
         const submits = (x.isTag(.button) and std.ascii.eqlIgnoreCase(x.attr("type") orelse "submit", "submit")) or
             (x.isTag(.input) and (forms.inputType(x) == .submit or forms.inputType(x) == .image));
         if (!submits) continue;
-        if (!forms.isDisabled(x)) _ = try activation.click(x);
+        if (!forms.isDisabled(x)) _ = try activation.click(x, true);
         return;
     }
     try forms.requestSubmit(form, null);
@@ -794,12 +839,12 @@ fn moveInField(i: *Input, page: *Page, n: *Node, code: u32) Error!void {
     const line_start = if (std.mem.findScalarLast(u8, value[0..byte], '\n')) |x| x + 1 else 0;
     const line_end = std.mem.findScalarPos(u8, value, byte, '\n') orelse value.len;
     var to: usize = byte;
-    switch (code) {
+    const flips = (code == keys.left or code == keys.right) and try geometry.isRightToLeft(page, n);
+    switch (if (!flips) code else @as(u32, if (code == keys.left) keys.right else keys.left)) {
         keys.left => if (!i.modifiers.shift and s[0] != s[1]) {
             to = forms.byteOffset(value, s[0]);
         } else if (byte > 0) {
-            to -= 1;
-            while (to > 0 and value[to] & 0xC0 == 0x80) to -= 1;
+            to = graphemes.previous(value, byte);
             if (i.modifiers.ctrl) while (to > 0 and !(isWordByte(value[to]) and !isWordByte(value[to - 1]))) {
                 to -= 1;
             };
@@ -807,8 +852,7 @@ fn moveInField(i: *Input, page: *Page, n: *Node, code: u32) Error!void {
         keys.right => if (!i.modifiers.shift and s[0] != s[1]) {
             to = forms.byteOffset(value, s[1]);
         } else if (byte < value.len) {
-            to += 1;
-            while (to < value.len and value[to] & 0xC0 == 0x80) to += 1;
+            to = graphemes.next(value, byte);
             if (i.modifiers.ctrl) while (to < value.len and !(isWordByte(value[to - 1]) and !isWordByte(value[to]))) {
                 to += 1;
             };
@@ -843,7 +887,7 @@ fn moveInEditor(i: *Input, page: *Page, code: u32) Error!void {
     var to = from;
     switch (code) {
         keys.left, keys.right => {
-            const forward = code == keys.right;
+            const forward = (code == keys.right) != try geometry.isRightToLeft(page, from.node);
             if (!shift and !r.isCollapsed()) {
                 to = if (forward) r.end else r.start;
             } else to = editing.step(page, from, forward) orelse return;
@@ -852,8 +896,7 @@ fn moveInEditor(i: *Input, page: *Page, code: u32) Error!void {
             const caret = (try geometry.caretRect(page, from)) orelse return;
             const middle = caret.y + caret.height / 2;
             const x = switch (code) {
-                keys.home => 0,
-                keys.end => page.viewport.width - 1,
+                keys.home, keys.end => if ((code == keys.home) != try geometry.isRightToLeft(page, from.node)) 0 else page.viewport.width - 1,
                 else => caret.x,
             };
             const y = switch (code) {

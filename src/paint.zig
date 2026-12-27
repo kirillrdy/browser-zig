@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Canvas = @import("Canvas.zig");
 const Image = @import("Image.zig");
+const Animation = @import("image/Animation.zig");
 const Hairline = @import("Hairline.zig");
 const Library = @import("font/Library.zig");
 const Path = @import("Path.zig");
@@ -30,6 +31,7 @@ pub const Painter = struct {
     invert: bool = false,
     scroll: [2]f32 = .{ 0, 0 },
     video_area: ?*Canvas.Rect = null,
+    stage: ?*Animation.Stage = null,
 
     pub fn document(p: *Painter, tree: layout.Tree) Allocator.Error!void {
         p.canvas.tiles = .{ .top = Canvas.snap(p.y), .width = @intCast(p.canvas.width) };
@@ -316,8 +318,8 @@ pub const Painter = struct {
             const near = @min(row, rows - 1);
             const before = e.vertical[near * (columns + 1) + column].used() / 2;
             const after = e.vertical[near * (columns + 1) + column + 1].used() / 2;
-            const left = x + across[column] - before;
-            const r = p.deviceRect(left, y + down[row] - w, across[column + 1] - across[column] + before + after, w * 2);
+            const left = x + if (across[column] <= across[column + 1]) across[column] - before else across[column + 1] - after;
+            const r = p.deviceRect(left, y + down[row] - w, @abs(across[column + 1] - across[column]) + before + after, w * 2);
             p.borderLine(r, true, r.bottom - r.top, b.style, p.color(b.color.?));
         }
     }
@@ -433,15 +435,19 @@ pub const Painter = struct {
                 if (b.style.ellipsis and b.clip) {
                     const e = b.borders();
                     const right = b.width - e[1] - b.style.padding[1].resolve(b.width);
-                    if (f.x + f.width > right + 0.5) return p.shortened(s, b.style, left, baseline, string, right - f.x);
+                    const start = e[3] + b.style.padding[3].resolve(b.width);
+                    if (b.style.is_rtl) {
+                        if (f.x < start - 0.5) return p.shortened(f, b.style, x, baseline, f.x + f.width - start);
+                    } else if (f.x + f.width > right + 0.5) return p.shortened(f, b.style, x, baseline, right - f.x);
                 }
-                try p.text(s, left, baseline, string);
-                if (s.underline or s.line_through or s.overline) try p.decorate(s, left, baseline, f.width, string);
+                try p.run(f, left, baseline, string);
+                if (s.underline or s.line_through or s.overline) try p.decorate(f, left, baseline, f.width, string);
             },
         }
     }
 
-    fn decorate(p: *Painter, s: *const css.Style, x: f32, baseline: f32, width: f32, string: []const u8) Allocator.Error!void {
+    fn decorate(p: *Painter, f: *const layout.Fragment, x: f32, baseline: f32, width: f32, string: []const u8) Allocator.Error!void {
+        const s = f.origin.style;
         const ink = s.line_color orelse s.color;
         const thickness = @max(1 / p.scale, s.line_thickness orelse s.font_size / 10);
         const height: i32 = @max(1, @as(i32, @intFromFloat(@floor(@min(1e6, thickness * p.scale)))));
@@ -458,14 +464,14 @@ pub const Painter = struct {
         if (s.skip_ink) {
             var arena_state: std.heap.ArenaAllocator = .init(p.lib.gpa);
             defer arena_state.deinit();
-            const style = try layout.textStyle(p.lib, s);
+            const style = try f.textStyle(p.lib);
             var it: Library.GlyphIterator = .{ .lib = p.lib, .style = style, .text = string };
             while (try it.next()) |glyph| {
                 const mask = try p.lib.mask(glyph.face, glyph.index, style.size, 0);
-                if (mask.width == 0 or @as(f32, @floatFromInt(mask.top + @as(i32, @intCast(mask.height)))) < below) continue;
+                if (mask.width == 0 or @as(f32, @floatFromInt(mask.top + @as(i32, @intCast(mask.height)))) + glyph.y < below) continue;
                 const path = try p.lib.outline(arena_state.allocator(), glyph.face, glyph.index, style.size) orelse continue;
                 if (path.asRect() != null and mask.width > mask.height) continue;
-                const span = try path.spanBetween(below, below + @floor(thickness)) orelse continue;
+                const span = try path.spanBetween(below - glyph.y, below - glyph.y + @floor(thickness)) orelse continue;
                 const start = (@round((x + glyph.x + span[0] - thickness) * p.scale + p.x) - p.x) / p.scale;
                 const end = (@round((x + glyph.x + span[1] + thickness) * p.scale + p.x) - p.x) / p.scale;
                 if (start > from) try p.strokeLine(from, @min(start, x + width), top, height, ink);
@@ -482,24 +488,31 @@ pub const Painter = struct {
         try path.fill(p.canvas, .nonzero, p.color(c), true);
     }
 
-    fn shortened(p: *Painter, s: *const css.Style, holder: *const css.Style, x: f32, baseline: f32, string: []const u8, room: f32) Allocator.Error!void {
-        const style = try layout.textStyle(p.lib, s);
+    fn shortened(p: *Painter, f: *const layout.Fragment, holder: *const css.Style, x: f32, baseline: f32, room: f32) Allocator.Error!void {
+        const style = try f.textStyle(p.lib);
+        const s = f.origin.style;
+        const string = f.content.text;
         const dots = "\u{2026}";
-        const space = room - try p.lib.textWidth(try layout.textStyle(p.lib, holder), dots);
-        var end: usize = 0;
-        var width: f32 = 0;
-        while (end < string.len) {
-            var next = end;
-            _ = Library.decode(string, &next);
-            const w = try p.lib.textWidth(style, string[0..next]);
-            if (w > space) break;
-            width = w;
-            end = next;
-        }
+        const dots_width = try p.lib.textWidth(try layout.textStyle(p.lib, holder), dots);
         if (room <= 0) return;
-        try p.text(s, x, baseline, string[0..end]);
-        if ((s.underline or s.line_through or s.overline) and end > 0) try p.decorate(s, x, baseline, width, string[0..end]);
-        try p.text(holder, x + width, baseline, dots);
+        var arena: std.heap.ArenaAllocator = .init(p.lib.gpa);
+        defer arena.deinit();
+        const clusters = try Library.Text.clusters(p.lib, arena.allocator(), style, string);
+        const from_end = f.isRightToLeft() != holder.is_rtl;
+        var kept: [2]usize = if (from_end) .{ string.len, string.len } else .{ 0, 0 };
+        var width: f32 = 0;
+        for (0..clusters.len) |i| {
+            const c = clusters[if (from_end) clusters.len - 1 - i else i];
+            if (width + c.width > room - dots_width) break;
+            width += c.width;
+            if (from_end) kept[0] = c.start else kept[1] = c.end;
+        }
+        const shown = string[kept[0]..kept[1]];
+        const right = x + f.x + f.width;
+        const left = if (holder.is_rtl) right - width else x + f.x;
+        try p.run(f, left, baseline, shown);
+        if ((s.underline or s.line_through or s.overline) and shown.len > 0) try p.decorate(f, left, baseline, width, shown);
+        try p.text(holder, if (holder.is_rtl) left - dots_width else left + width, baseline, dots);
     }
 
     fn dropShadow(p: *Painter, s: *const css.Style, shadow: css.Shadow, x: f32, y: f32, w: f32, h: f32) Allocator.Error!void {
@@ -605,7 +618,15 @@ pub const Painter = struct {
     }
 
     pub fn text(p: *Painter, s: *const css.Style, x: f32, baseline: f32, string: []const u8) Allocator.Error!void {
-        var style = try layout.textStyle(p.lib, s);
+        return p.styled(try layout.textStyle(p.lib, s), s, x, baseline, string);
+    }
+
+    fn run(p: *Painter, f: *const layout.Fragment, x: f32, baseline: f32, string: []const u8) Allocator.Error!void {
+        return p.styled(try f.textStyle(p.lib), f.origin.style, x, baseline, string);
+    }
+
+    fn styled(p: *Painter, plain: Library.TextStyle, s: *const css.Style, x: f32, baseline: f32, string: []const u8) Allocator.Error!void {
+        var style = plain;
         style.size *= p.scale;
         style.letter_spacing *= p.scale;
         try p.canvas.drawText(p.lib, style, x * p.scale + p.x, baseline * p.scale + p.y, string, p.color(s.color));
@@ -618,11 +639,16 @@ pub const Painter = struct {
         const baseline = top + (firstBaseline(b) orelse ascent);
         if (m == .text) {
             const width = try p.lib.textWidth(style, m.text);
-            return p.text(s, left - width - s.font_size * 0.5, baseline, m.text);
+            const gap = try p.lib.textWidth(style, " ");
+            if (!s.is_rtl) return p.text(s, left - width - gap, baseline, m.text);
+            const digits = m.text[0 .. m.text.len - 1];
+            const right = left + b.width + gap;
+            try p.text(s, right, baseline, ".");
+            return p.text(s, right + width - try p.lib.textWidth(style, digits), baseline, digits);
         }
         const offset = @floor(ascent * 2 / 3);
         const size = @floor((offset + 1) / 2);
-        const x = left - offset - 8 + 1;
+        const x = if (s.is_rtl) left + b.width + 8 + offset - 1 - size else left - offset - 8 + 1;
         const y = baseline - ascent + @floor(3 * (ascent - offset) / 2);
         if (m == .square) return p.rect(x, y, size, size, s.color);
         const r = p.deviceRect(x, y, size, size);
@@ -706,7 +732,7 @@ pub const Painter = struct {
             },
             .frame => |n| if (Page.childOf(n)) |page| {
                 const at = p.deviceRect(x, y, width, height);
-                var inner: Painter = .{ .canvas = p.canvas, .lib = p.lib, .scale = p.scale, .x = @as(f32, @floatFromInt(at.left)) - page.scroll[0] * p.scale, .y = @as(f32, @floatFromInt(at.top)) - page.scroll[1] * p.scale, .invert = p.invert, .scroll = page.scroll, .video_area = p.video_area };
+                var inner: Painter = .{ .canvas = p.canvas, .lib = p.lib, .scale = p.scale, .x = @as(f32, @floatFromInt(at.left)) - page.scroll[0] * p.scale, .y = @as(f32, @floatFromInt(at.top)) - page.scroll[1] * p.scale, .invert = p.invert, .scroll = page.scroll, .video_area = p.video_area, .stage = p.stage };
                 try inner.contents(page.tree);
                 try inner.selection(page);
             },
@@ -755,6 +781,10 @@ pub const Painter = struct {
     fn image(p: *Painter, i: *const Image, x: f32, y: f32, w: f32, h: f32) Allocator.Error!void {
         const r = p.deviceRect(x, y, w, h);
         if (r.intersect(p.canvas.clip).isEmpty()) return;
+        if (i.animation != null) if (p.stage) |stage| {
+            if (p.video_area) |total| total.* = total.unite(r.intersect(p.canvas.clip));
+            return i.drawFrame(stage, p.lib, p.canvas, r, p.invert);
+        };
         try i.draw(p.lib, p.canvas, .{ w, h }, @floatFromInt(r.left), @floatFromInt(r.top), @floatFromInt(r.right - r.left), @floatFromInt(r.bottom - r.top), p.invert);
     }
 

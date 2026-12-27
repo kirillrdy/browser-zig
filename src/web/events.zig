@@ -217,12 +217,14 @@ fn thisEvent(vm: *Vm, c: *const Call) Error!*Event {
     return eventFrom(c.this) orelse vm.throwType("Illegal invocation", .{});
 }
 
+pub const FieldValue = struct { []const u8, Value };
+
 pub const Options = struct {
     bubbles: bool = false,
     cancelable: bool = false,
     composed: bool = false,
     trusted: bool = true,
-    fields: []const struct { []const u8, Value } = &.{},
+    fields: []const FieldValue = &.{},
     related: Value = .null,
 };
 
@@ -613,7 +615,7 @@ fn invoke(vm: *Vm, s: *Step, event: Value, e: *Event, capturing: bool) Error!voi
         if (l.is_handler) {
             if (callback == .undefined) callback = try compileHandler(vm, s, list, l);
             if (!Vm.isCallable(callback)) continue;
-            const is_error = s.page != null and std.mem.eql(u8, e.kind.name, "ErrorEvent");
+            const is_error = (s.page != null or b.hostPointer(object, &b.window_class) != null) and std.mem.eql(u8, e.kind.name, "ErrorEvent");
             const result = if (is_error)
                 try engine.callback(callback, object, &.{ e.fields[0], e.fields[1], e.fields[2], e.fields[3], e.fields[4] })
             else

@@ -19,6 +19,7 @@ ephemerons: std.ArrayList(*anyopaque) = .empty,
 live_external: usize = 0,
 collecting: bool = false,
 prototype_epoch: u32 = 1,
+stress: bool = false,
 
 pub const Kind = u8;
 const free_kind: Kind = 0xFF;
@@ -253,7 +254,7 @@ pub fn sweep(h: *Heap) void {
     const kept_external = h.live_external;
     h.live_external = 0;
     h.allocated = live + kept_external;
-    h.threshold = @max(least_threshold, h.allocated * 2);
+    h.threshold = if (h.stress) 0 else @max(least_threshold, h.allocated * 2);
 }
 
 pub fn countExternal(h: *Heap, bytes: usize) void {

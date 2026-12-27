@@ -109,6 +109,7 @@ pub const Options = struct {
     read_buffer: []u8,
     entropy: *const [entropy_len]u8,
     realtime_now: std.Io.Timestamp,
+    offers_http2: bool = true,
 
     ssl_key_log: ?*SslKeyLog = null,
     allow_truncation_attacks: bool = false,
@@ -205,7 +206,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         .x25519,
     })) ++ tls.extension(.psk_key_exchange_modes, array(u8, tls.PskKeyExchangeMode, .{
         .psk_dhe_ke,
-    })) ++ tls.extension(.application_layer_protocol_negotiation, array(u16, u8, "\x02h2\x08http/1.1".*)) ++ tls.extension(.key_share, array(
+    })) ++ tls.extension(.application_layer_protocol_negotiation, array(u16, u8, if (options.offers_http2) "\x02h2\x08http/1.1".* else "\x08http/1.1\x02\x0A\x0A".*)) ++ tls.extension(.key_share, array(
         u16,
         u8,
         int(u16, @backingInt(tls.NamedGroup.x25519_ml_kem768)) ++
@@ -1190,6 +1191,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
         .handshake => {
             var ct_i: usize = 0;
             while (true) {
+                if (cleartext.len - ct_i < 4) return failRead(c, error.TlsDecodeError);
                 const handshake_type: tls.HandshakeType = @fromBackingInt(@intCast(cleartext[ct_i]));
                 ct_i += 1;
                 const handshake_len = mem.readInt(u24, cleartext[ct_i..][0..3], .big);
@@ -1200,6 +1202,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                 switch (handshake_type) {
                     .new_session_ticket => {},
                     .key_update => {
+                        if (c.tls_version != .tls_1_3) return failRead(c, error.TlsUnexpectedMessage);
                         if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
                         switch (c.application_cipher) {
                             inline else => |*p| {
@@ -1673,4 +1676,29 @@ test "zero-length key_update body" {
             .client_iv = undefined,
         } } },
     ));
+}
+
+test "cut-off handshake records are refused" {
+    const AEAD = crypto.aead.chacha_poly.ChaCha20Poly1305;
+    const key: [AEAD.key_length]u8 = @splat(0);
+    const iv: [AEAD.nonce_length]u8 = @splat(0);
+    inline for (.{ "\x16", "\x04\x16", "\x04\x00\x00\x16", "\x04\x00\x00\x00\x04\x16" }) |plaintext| {
+        var ciphertext: [plaintext.len]u8 = undefined;
+        var tag: [AEAD.tag_length]u8 = undefined;
+        const content_len: u16 = plaintext.len + AEAD.tag_length;
+        const record_header = [_]u8{ 0x17, 0x03, 0x03 } ++ mem.toBytes(big(content_len));
+        AEAD.encrypt(&ciphertext, &tag, plaintext, &record_header, iv, key);
+        try std.testing.expectEqual(error.TlsDecodeError, testReadError(
+            &record_header ++ ciphertext ++ tag,
+            .tls_1_3,
+            .{ .CHACHA20_POLY1305_SHA256 = .{ .tls_1_3 = .{
+                .server_key = key,
+                .server_iv = iv,
+                .client_secret = undefined,
+                .server_secret = undefined,
+                .client_key = undefined,
+                .client_iv = undefined,
+            } } },
+        ));
+    }
 }

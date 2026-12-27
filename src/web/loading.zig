@@ -7,6 +7,7 @@ const Tokenizer = @import("../html/Tokenizer.zig");
 const css_parser = @import("../css/parser.zig");
 const Cascade = @import("../css/cascade.zig");
 const Image = @import("../Image.zig");
+const Animation = @import("../image/Animation.zig");
 const TreeBuilder = @import("../html/TreeBuilder.zig");
 const Page = @import("../Page.zig");
 const js = @import("../js/js.zig");
@@ -844,8 +845,18 @@ fn pictureFor(page: *Page, url: []const u8) Allocator.Error!*Picture {
     }
     const r = try page.engine.fetch(.{ .url = p.url, .destination = .image }, .{ .page = page, .context = p, .notify = pictureLoaded }, true);
     try hold(page, r);
-    if (r.finished) try page.images.map.put(a, p.url, try r.decodedImage());
+    if (r.finished) {
+        const image = try r.decodedImage();
+        try page.images.map.put(a, p.url, image);
+        if (image) |i| if (i.animation) |x| restart(page, x);
+    }
     return p;
+}
+
+fn restart(page: *Page, animation: *Animation) void {
+    var top = page;
+    while (top.parent) |parent| top = parent;
+    if (!animation.is_shown or top != page.engine.top) animation.started = page.engine.now();
 }
 
 fn pictureLoaded(context: *anyopaque, r: *Resource) Error!void {

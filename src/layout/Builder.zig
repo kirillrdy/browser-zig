@@ -15,6 +15,7 @@ const Marker = layout.Marker;
 const Replaced = layout.Replaced;
 const tables = @import("table.zig");
 const sizes = @import("sizes.zig");
+const paragraphs = @import("paragraphs.zig");
 const snap = sizes.snap;
 
 const Builder = @This();
@@ -213,9 +214,9 @@ fn pseudoElement(b: *Builder, out: *Contents, node: *Node, style: *const Style) 
     const is_out = style.position == .absolute or style.position == .fixed;
     if (style.display == .@"inline" and !is_out and style.float == .none) {
         const origin: Origin = .{ .node = node, .style = style };
-        try b.edge(out, origin, .left);
+        try b.edge(out, origin, true);
         try out.run.appendSlice(b.arena, &text);
-        try b.edge(out, origin, .right);
+        try b.edge(out, origin, false);
         return;
     }
     var contents: Contents = .{ .style = style };
@@ -239,19 +240,20 @@ fn pseudoElement(b: *Builder, out: *Contents, node: *Node, style: *const Style) 
 
 fn inlineElement(b: *Builder, out: *Contents, node: *Node, style: *const Style) Allocator.Error!void {
     const origin: Origin = .{ .node = node, .style = style };
-    try b.edge(out, origin, .left);
+    try b.edge(out, origin, true);
     try out.open.append(b.arena, origin);
     if (!try b.standIn(out, node, style)) try b.children(out, node, style);
     _ = out.open.pop();
-    try b.edge(out, origin, .right);
+    try b.edge(out, origin, false);
 }
 
-fn edge(b: *Builder, out: *Contents, origin: Origin, side: css.Side) Allocator.Error!void {
+fn edge(b: *Builder, out: *Contents, origin: Origin, before: bool) Allocator.Error!void {
+    const side: css.Side = if (before != origin.style.is_rtl) .left else .right;
     const edges: sizes.Edges = .init(origin.style, 0);
     try out.run.append(b.arena, .{ .edge = .{
         .margin = snap(origin.style.margin[@backingInt(side)].resolve(0)),
         .painted = if (side == .left) edges.left else edges.right,
-        .before = side == .left,
+        .before = before,
         .origin = origin,
     } });
 }
@@ -374,12 +376,12 @@ fn finishRun(b: *Builder, out: *Contents) Allocator.Error![]Inline {
             visible = true;
         },
         .float => visible = true,
-        .absolute => {},
+        .absolute, .direction => {},
         .edge => |e| if (e.painted != 0) {
             visible = true;
         },
     };
-    return if (visible) items else &.{};
+    return if (visible) paragraphs.split(b.arena, items, out.style) else &.{};
 }
 
 pub fn processText(arena: Allocator, text: []const u8, style: *const Style, after_space: *bool) Allocator.Error![]const u8 {

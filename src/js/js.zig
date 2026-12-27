@@ -5,6 +5,7 @@ pub const Object = @import("object.zig").Object;
 pub const object = @import("object.zig");
 pub const Realm = @import("Realm.zig");
 pub const Module = @import("Module.zig");
+pub const jit = @import("jit.zig");
 pub const Heap = @import("Heap.zig");
 pub const bytecode = @import("bytecode.zig");
 pub const promise = @import("promise.zig");
@@ -22,6 +23,8 @@ test {
     _ = @import("number.zig");
     _ = @import("unicode.zig");
     _ = @import("Pattern.zig");
+    _ = @import("jit/Assembler.zig");
+    _ = @import("jit/tests.zig");
     _ = @import("../wasm/code.zig");
     _ = @import("../wasm/Reader.zig");
     _ = @import("../wasm/numeric.zig");

@@ -12,6 +12,7 @@ const Viewport = css.Viewport;
 const CustomProperties = css.CustomProperties;
 
 const Cascade = @This();
+const directions = @import("directions.zig");
 
 pub const Sheets = struct {
     user_agent: *const parser.Stylesheet,
@@ -128,7 +129,7 @@ const StateRule = struct {
 
 const PositionRule = struct { compound: ?*const selector.Compound, effect: Invalidation };
 
-pub const StateSource = enum { value, checked, other };
+pub const StateSource = enum { value, checked, validity, other };
 
 const no_rules: RuleSet = .{};
 
@@ -149,12 +150,14 @@ document_rules: *const RuleSet = &no_rules,
 compiled: std.AutoHashMapUnmanaged(u64, *RuleSet) = .empty,
 provider: ?Provider = null,
 root_font_size: f32 = 16,
+has_auto_direction: bool = false,
 matched: std.EnumArray(selector.PseudoElement, std.ArrayList(Matched)) = .initFill(.empty),
 filter: Filter = everything,
 applied: std.ArrayList(Applied) = .empty,
 memo: std.AutoHashMapUnmanaged(u64, Memo) = .empty,
 generation: u32 = 1,
 changed: bool = false,
+uses_validity: bool = false,
 has_containers: bool = false,
 computed_count: usize = 0,
 initial_style: ?*const Style = null,
@@ -234,6 +237,7 @@ fn addSheet(c: *Cascade, rules: *RuleSet, sheet: *const parser.Stylesheet, origi
     for (sheet.media, active) |m, *on| {
         on.* = (if (m.parent) |p| active[p] else true) and media.matches(m.query, c.viewport);
     }
+    var known_states = rules.states.items.len;
     for (sheet.rules) |*rule| {
         rules.order += 1;
         if (rule.media) |m| if (!active[m]) continue;
@@ -243,6 +247,10 @@ fn addSheet(c: *Cascade, rules: *RuleSet, sheet: *const parser.Stylesheet, origi
                 else => {},
             }
             try recordFeatures(a, rules, s);
+            for (rules.states.items[known_states..]) |x| if (x.source == .validity) {
+                c.uses_validity = true;
+            };
+            known_states = rules.states.items.len;
             if (readsAttribute(rule.declarations)) for (rule.declarations) |d| {
                 if (d.property != .content) continue;
                 const at = (std.mem.find(u8, d.value, "attr(") orelse continue) + "attr(".len;
@@ -311,15 +319,19 @@ fn recordPart(a: Allocator, rules: *RuleSet, part: *const selector.Simple, compo
         },
         .nth => try rules.positions.append(a, .{ .compound = compound, .effect = effect }),
         .empty => try rules.parents.append(a, .{ .compound = compound, .effect = effect }),
-        .state, .checked, .disabled, .enabled => try rules.states.append(a, .{
+        .state, .custom_state, .checked, .disabled, .enabled => try rules.states.append(a, .{
             .compound = compound,
             .reaches_ancestors = compound == null or (part.* == .state and switch (part.state) {
-                .hover, .active, .focus_within => true,
+                .hover, .active, .focus_within, .valid, .invalid => true,
                 else => false,
             }),
             .source = switch (part.*) {
                 .checked => .checked,
-                .state => |state| if (state == .placeholder_shown) .value else .other,
+                .state => |state| switch (state) {
+                    .placeholder_shown => .value,
+                    .valid, .invalid => .validity,
+                    else => .other,
+                },
                 else => .other,
             },
             .effect = effect,
@@ -353,7 +365,7 @@ fn stateEffect(rules: *const RuleSet, node: *const Node, source: ?StateSource, i
     var effect: Invalidation = .{};
     for (rules.states.items) |*rule| {
         if (is_ancestor and !rule.reaches_ancestors) continue;
-        if (source) |s| if (rule.source != s) continue;
+        if (source) |s| if (rule.source != s and (rule.source != .validity or s == .other)) continue;
         if (rule.compound) |compound| if (!selector.mayMatch(compound, node)) continue;
         effect.merge(rule.effect);
     }
@@ -438,13 +450,24 @@ fn isStateAttribute(name: []const u8) bool {
 
 fn isPresentational(node: *const Node, name: []const u8) bool {
     if (node.element().?.namespace == .svg) return css.Property.fromName(name) != null;
-    for ([_][]const u8{ "bgcolor", "color", "text", "align", "width", "height", "size", "face", "nowrap", "hidden", "cellpadding", "cellspacing", "border", "valign" }) |n| {
+    for ([_][]const u8{ "bgcolor", "color", "text", "align", "width", "height", "size", "face", "nowrap", "hidden", "cellpadding", "cellspacing", "border", "valign", "lang", "xml:lang", "dir" }) |n| {
         if (std.mem.eql(u8, n, name)) return true;
     }
     return false;
 }
 
+pub fn textChanged(c: *Cascade, node: *Node) bool {
+    if (!c.has_auto_direction) return false;
+    var it: ?*Node = node;
+    while (it) |n| : (it = parentOf(n)) if (n.data == .element and directions.isAuto(n)) {
+        invalidateNode(n, .{ .self = true });
+        return true;
+    };
+    return false;
+}
+
 pub fn stateChanged(c: *Cascade, node: *Node, source: ?StateSource) Allocator.Error!void {
+    _ = c.textChanged(node);
     var it: ?*Node = node;
     while (it) |n| : (it = parentOf(n)) {
         if (n.data != .element) continue;
@@ -459,6 +482,7 @@ pub fn stateChanged(c: *Cascade, node: *Node, source: ?StateSource) Allocator.Er
 pub fn childrenChanged(c: *Cascade, parent: *Node) Allocator.Error!void {
     const owner = if (parent.isShadowRoot()) parent.host.? else parent;
     if (owner.data != .element and owner.data != .document) return;
+    _ = c.textChanged(owner);
     if (parent.isShadowRoot()) {
         owner.dirty.subtree = true;
     } else for ([_]*const RuleSet{ c.user_agent, try c.rulesAround(owner) }) |rules| {
@@ -672,6 +696,7 @@ fn collect(c: *Cascade, node: *Node) Allocator.Error!void {
 fn compute(c: *Cascade, node: *Node, pseudo: selector.PseudoElement, parent: *const Style, is_root: bool) Allocator.Error!?*const Style {
     const matched = c.matched.getPtr(pseudo).items;
     if (pseudo != .none and matched.len == 0) return null;
+    if (pseudo == .none and !c.has_auto_direction and directions.isAuto(node)) c.has_auto_direction = true;
     const hints = if (pseudo == .none) try css.presentationalHints(c.arena, node) else &.{};
     const own = if (pseudo == .none) node.attr("style") else null;
     const reads_attributes = pseudo != .none and for (matched) |m| {
@@ -825,6 +850,11 @@ fn apply(c: *Cascade, node: *const Node, parent: *const Style, is_root: bool) Al
         .style = style,
         .parent = parent,
         .units = .{ .em = parent.font_size, .rem = if (is_root) 16 else c.root_font_size, .viewport = c.viewport },
+    };
+    for (c.applied.items) |m| if (m.declaration.property == .direction) {
+        const value = m.declaration.value;
+        const known = if (std.mem.find(u8, value, "var(") != null) (try css.substitute(c.arena, value, style.custom, 0)) orelse "unset" else value;
+        try ctx.apply(.direction, parser.trim(known));
     };
     inline for (.{ true, false }) |font_pass| {
         for (c.applied.items) |m| {

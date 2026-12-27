@@ -91,10 +91,11 @@ pub fn collapse(arena: Allocator, box: *Box, t: *Table) Allocator.Error!void {
         out.* = .{};
         if (before != null and before == after) continue;
         var list: Candidates = .{};
-        if (before) |i| list.add(t.cells[i].box, .right);
-        if (after) |i| list.add(t.cells[i].box, .left);
+        const starts: css.Side, const ends: css.Side = if (box.style.is_rtl) .{ .right, .left } else .{ .left, .right };
+        if (before) |i| list.add(t.cells[i].box, ends);
+        if (after) |i| list.add(t.cells[i].box, starts);
         if (x == 0 or x == columns) {
-            const side: css.Side = if (x == 0) .left else .right;
+            const side = if (x == 0) starts else ends;
             list.add(t.rows[y].box, side);
             if (t.rows[y].group) |g| list.add(g, side);
             list.add(box, side);
@@ -108,9 +109,10 @@ pub fn collapse(arena: Allocator, box: *Box, t: *Table) Allocator.Error!void {
             widths[0] = @max(widths[0], horizontal[c.row * columns + x].used());
             widths[2] = @max(widths[2], horizontal[end * columns + x].used());
         }
+        const start: usize, const finish: usize = if (box.style.is_rtl) .{ 1, 3 } else .{ 3, 1 };
         for (c.row..end) |y| {
-            widths[3] = @max(widths[3], vertical[y * (columns + 1) + c.column].used());
-            widths[1] = @max(widths[1], vertical[y * (columns + 1) + c.column + c.columns].used());
+            widths[start] = @max(widths[start], vertical[y * (columns + 1) + c.column].used());
+            widths[finish] = @max(widths[finish], vertical[y * (columns + 1) + c.column + c.columns].used());
         }
         try halve(arena, c.box, widths);
     }
@@ -119,9 +121,10 @@ pub fn collapse(arena: Allocator, box: *Box, t: *Table) Allocator.Error!void {
         widths[0] = @max(widths[0], horizontal[x].used());
         widths[2] = @max(widths[2], horizontal[rows * columns + x].used());
     }
+    const start: usize, const finish: usize = if (box.style.is_rtl) .{ 1, 3 } else .{ 3, 1 };
     for (0..rows) |y| {
-        widths[3] = @max(widths[3], vertical[y * (columns + 1)].used());
-        widths[1] = @max(widths[1], vertical[y * (columns + 1) + columns].used());
+        widths[start] = @max(widths[start], vertical[y * (columns + 1)].used());
+        widths[finish] = @max(widths[finish], vertical[y * (columns + 1) + columns].used());
     }
     try halve(arena, box, widths);
     const plain = @constCast(box.style);
@@ -385,7 +388,8 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
         const needs_height = for (c.box.children) |child| {
             if (sizes.isPercent(child.style.height)) break true;
         } else false;
-        try l.independent(c.box, spanOf(widths, 0, c.column, spacing[0]) + if (c.column > 0) spacing[0] else 0, 0, outside, content, if (needs_height) @max(0, full - edges.top - edges.bottom) else null);
+        const before = spanOf(widths, 0, c.column, spacing[0]) + if (c.column > 0) spacing[0] else 0;
+        try l.independent(c.box, if (box.style.is_rtl) inner_width - before - outside else before, 0, outside, content, if (needs_height) @max(0, full - edges.top - edges.bottom) else null);
         const free = full - c.box.height;
         c.box.height = full;
         c.box.moveContents(switch (c.box.style.vertical_align) {
@@ -395,7 +399,7 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
         });
     }
     if (t.edges) |e| {
-        for (e.lines[0], 0..) |*v, i| v.* = x + sum(widths[0..i]);
+        for (e.lines[0], 0..) |*v, i| v.* = x + if (box.style.is_rtl) inner_width - sum(widths[0..i]) else sum(widths[0..i]);
         @memcpy(e.lines[1], row_tops);
     }
     return row_tops[t.rows.len] - spacing[1] + outer[1];

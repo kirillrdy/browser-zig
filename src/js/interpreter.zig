@@ -13,6 +13,7 @@ const Instruction = bytecode.Instruction;
 const BigInt = @import("bigint.zig").BigInt;
 const number = @import("number.zig");
 const generator = @import("generator.zig");
+const jit = @import("jit.zig");
 const function = @import("function.zig");
 const object_builtins = @import("builtins/object.zig");
 const promise = @import("promise.zig");
@@ -24,7 +25,7 @@ pub fn run(vm: *Vm, pending: ?Value) Error!Value {
         if (!vm.handleException()) return error.JsException;
     }
     while (true) {
-        return execute(vm) catch |err| {
+        return begin(vm) catch |err| {
             switch (err) {
                 error.JsException => {},
                 error.OutOfMemory => {
@@ -47,6 +48,20 @@ pub fn run(vm: *Vm, pending: ?Value) Error!Value {
     }
 }
 
+inline fn begin(vm: *Vm) Error!Value {
+    if (jit.enabled) {
+        const frame = &vm.frames[vm.depth - 1];
+        if (frame.pc == 0) _ = jit.warm(vm, frame.code, call_heat);
+        const target = jit.entry(frame.code, frame.pc);
+        if (target != 0) switch (jit.enter(vm, frame, target)) {
+            .interpret => {},
+            .returned => return vm.jit.result,
+            .failed => return vm.jit.failure,
+        };
+    }
+    return execute(false, vm);
+}
+
 const specials = [_]Value{ .undefined, .null, .false, .true, .empty };
 
 inline fn topFrame(vm: *Vm) struct { *Vm.Frame, [*]Value, *Code, [*]const Instruction, [*]*bytecode.Upvalue } {
@@ -54,61 +69,98 @@ inline fn topFrame(vm: *Vm) struct { *Vm.Frame, [*]Value, *Code, [*]const Instru
     return .{ frame, frame.registers, frame.code, frame.code.instructions.ptr, frame.closure.upvalues().ptr };
 }
 
-fn execute(vm: *Vm) Error!Value {
+inline fn fetch(comptime single: bool, instructions: [*]const Instruction, pc: usize) Instruction {
+    return if (single) .{ .op = .leave } else instructions[pc];
+}
+
+pub noinline fn step(vm: *Vm) Error!u32 {
+    _ = try execute(true, vm);
+    return vm.frames[vm.depth - 1].pc;
+}
+
+fn execute(comptime single: bool, vm: *Vm) Error!Value {
     var frame, var regs, var code, var instructions, var upvalues = topFrame(vm);
     var pc: usize = frame.pc;
     errdefer frame.pc = @intCast(pc);
+    var native: usize = 0;
+    var fresh = true;
 
     while (true) {
-        var i = instructions[pc];
+        var i: Instruction = if (single and !fresh) .{ .op = .leave } else instructions[pc];
+        if (single) fresh = false;
         pc += 1;
         sw: switch (i.op) {
+            .leave => if (single) {
+                frame.pc = @intCast(pc - 1);
+                return .undefined;
+            } else unreachable,
+            .enter_native => if (!single and jit.enabled) {
+                const outcome = jit.enter(vm, frame, native);
+                native = 0;
+                switch (outcome) {
+                    .interpret => {},
+                    .returned => return vm.jit.result,
+                    .failed => {
+                        frame = &vm.frames[vm.depth - 1];
+                        pc = frame.pc;
+                        return vm.jit.failure;
+                    },
+                }
+                frame, regs, code, instructions, upvalues = topFrame(vm);
+                pc = frame.pc;
+                i = fetch(single, instructions, pc);
+                pc += 1;
+                continue :sw i.op;
+            } else unreachable,
             .data, .nop => {},
             .load_constant => {
                 regs[i.a] = code.constants[i.index()];
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .load_int => {
                 regs[i.a] = .int(i.bc());
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .load_value => {
                 regs[i.a] = specials[i.x];
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .move => {
                 regs[i.a] = regs[i.b];
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .get_upvalue => {
                 regs[i.a] = upvalues[i.b].location.*;
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .set_upvalue => {
                 upvalues[i.a].location.* = regs[i.b];
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .check_initialized => {
                 if (i.x == 1) {
-                    if (regs[i.a] != .empty) return vm.throwError(.reference_error, "Super constructor may only be called once", .{});
+                    if (regs[i.a] != .empty) {
+                        frame.pc = @intCast(pc);
+                        return vm.throwError(.reference_error, "Super constructor may only be called once", .{});
+                    }
                 } else if (regs[i.a] == .empty) {
                     @branchHint(.cold);
                     frame.pc = @intCast(pc);
                     return throwUninitialized(vm, code.constants[i.index()]);
                 }
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -118,11 +170,11 @@ fn execute(vm: *Vm) Error!Value {
             },
             .get_global => {
                 const cache = &code.caches[i.index()];
-                if (cache.holder) |h| if (h.shape == cache.shape and cache.epoch == vm.realm.id) {
+                if (cache.holder) |h| if (h.shape == cache.shape and cache.epoch == vm.realm.global_epoch) {
                     const v = h.slot(cache.slot).*;
                     if (v != .empty) {
                         regs[i.a] = v;
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
@@ -131,15 +183,29 @@ fn execute(vm: *Vm) Error!Value {
                 regs[i.a] = try getGlobal(vm, cache, i.x == 1);
             },
             .set_global => {
+                const cache = &code.caches[i.index()];
+                if (cache.holder) |h| if (h.shape == cache.shape and cache.epoch == vm.realm.global_epoch) {
+                    const slot = h.slot(cache.slot);
+                    if (slot.* != .empty) {
+                        slot.* = regs[i.a];
+                        i = fetch(single, instructions, pc);
+                        pc += 1;
+                        continue :sw i.op;
+                    }
+                };
                 frame.pc = @intCast(pc);
-                try setGlobal(vm, code.caches[i.index()].key, regs[i.a], i.x == 1);
+                try setGlobal(vm, cache, regs[i.a], i.x == 1);
             },
             .init_global => {
+                frame.pc = @intCast(pc);
                 const key = code.caches[i.index()].key;
                 const l = vm.realm.lexicals;
                 if (l.shape.find(key)) |e| l.slot(e.slot).* = regs[i.a] else try vm.setProperty(.object(vm.realm.global), key, regs[i.a], false);
             },
-            .declare_global => try declareGlobal(vm, code.caches[i.index()].key, i.x, regs[i.a]),
+            .declare_global => {
+                frame.pc = @intCast(pc);
+                try declareGlobal(vm, code.caches[i.index()].key, i.x, regs[i.a]);
+            },
             .get_property => {
                 const base = regs[i.b];
                 const cache = &code.caches[i.cacheIndex()];
@@ -149,7 +215,7 @@ fn execute(vm: *Vm) Error!Value {
                         if (cache.holder) |h| {
                             if (cache.epoch == vm.heap.prototype_epoch) {
                                 regs[i.a] = h.slot(cache.slot).*;
-                                i = instructions[pc];
+                                i = fetch(single, instructions, pc);
                                 pc += 1;
                                 continue :sw i.op;
                             }
@@ -157,7 +223,7 @@ fn execute(vm: *Vm) Error!Value {
                             const v = o.slot(cache.slot).*;
                             if (v != .empty) {
                                 regs[i.a] = v;
-                                i = instructions[pc];
+                                i = fetch(single, instructions, pc);
                                 pc += 1;
                                 continue :sw i.op;
                             }
@@ -166,7 +232,7 @@ fn execute(vm: *Vm) Error!Value {
                 }
                 frame.pc = @intCast(pc);
                 regs[i.a] = try vm.getCached(base, cache);
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -182,13 +248,13 @@ fn execute(vm: *Vm) Error!Value {
                                 o.shape = next;
                                 o.slot(cache.slot).* = regs[i.b];
                                 if (o.is_prototype) vm.heap.prototype_epoch +%= 1;
-                                i = instructions[pc];
+                                i = fetch(single, instructions, pc);
                                 pc += 1;
                                 continue :sw i.op;
                             }
                         } else {
                             o.slot(cache.slot).* = regs[i.b];
-                            i = instructions[pc];
+                            i = fetch(single, instructions, pc);
                             pc += 1;
                             continue :sw i.op;
                         }
@@ -196,7 +262,7 @@ fn execute(vm: *Vm) Error!Value {
                 }
                 frame.pc = @intCast(pc);
                 try vm.setCached(base, cache, regs[i.b], code.strict);
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -210,21 +276,21 @@ fn execute(vm: *Vm) Error!Value {
                         const v = o.elements[n];
                         if (v != .empty) {
                             regs[i.a] = v;
-                            i = instructions[pc];
+                            i = fetch(single, instructions, pc);
                             pc += 1;
                             continue :sw i.op;
                         }
                     }
                     if (o.class == .typed_array) if (typed_array.fastGet(o, n)) |v| {
                         regs[i.a] = v;
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     };
                 }
                 frame.pc = @intCast(pc);
                 regs[i.a] = try getIndex(vm, base, key);
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -236,13 +302,18 @@ fn execute(vm: *Vm) Error!Value {
                     const n: u32 = @bitCast(key.asInt());
                     if (n < o.element_count and o.elements[n] != .empty and (o.class == .array or o.class == .object)) {
                         o.elements[n] = regs[i.c];
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
                     if (o.class == .array and n == o.element_count and n == o.length and vm.hasFastIteration(o) and o.extensible and o.length_writable) {
                         try o.setElement(&vm.heap, n, regs[i.c]);
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
+                        pc += 1;
+                        continue :sw i.op;
+                    }
+                    if (o.class == .typed_array and typed_array.fastSet(o, n, regs[i.c])) {
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
@@ -252,12 +323,14 @@ fn execute(vm: *Vm) Error!Value {
                 try vm.setProperty(base, try vm.toKey(key), regs[i.c], code.strict);
             },
             .get_super => {
+                frame.pc = @intCast(pc);
                 const home = frame.closure.home orelse return vm.throwError(.syntax_error, "'super' keyword unexpected here", .{});
                 const p = home.shape.prototype;
                 const key = try vm.toKey(regs[i.c]);
                 regs[i.a] = if (p) |x| try vm.getFrom(x, key, regs[i.b]) else return vm.throwType("Cannot read properties of null", .{});
             },
             .set_super => {
+                frame.pc = @intCast(pc);
                 const home = frame.closure.home orelse return vm.throwError(.syntax_error, "'super' keyword unexpected here", .{});
                 const key = try vm.toKey(regs[i.b]);
                 const p = home.shape.prototype orelse return vm.throwType("Cannot set properties of null", .{});
@@ -291,6 +364,7 @@ fn execute(vm: *Vm) Error!Value {
                 }
             },
             .define_private => {
+                frame.pc = @intCast(pc);
                 const o = regs[i.a].asObject();
                 const key = regs[i.b];
                 if (i.x & 6 != 0) {
@@ -311,6 +385,7 @@ fn execute(vm: *Vm) Error!Value {
                 }
             },
             .has_private => {
+                frame.pc = @intCast(pc);
                 if (!regs[i.b].isObject()) return vm.throwType("Cannot use 'in' operator to search for a private field in a non-object", .{});
                 regs[i.a] = .boolean(regs[i.b].asObject().shape.find(regs[i.c]) != null);
             },
@@ -324,6 +399,7 @@ fn execute(vm: *Vm) Error!Value {
                 regs[i.a] = .boolean(ok);
             },
             .delete_global => {
+                frame.pc = @intCast(pc);
                 const key = code.caches[i.index()].key;
                 regs[i.a] = .boolean(vm.realm.lexicals.shape.find(key) == null and try vm.deleteOwn(vm.realm.global, key));
             },
@@ -334,7 +410,7 @@ fn execute(vm: *Vm) Error!Value {
                     const r, const overflow = @addWithOverflow(a.asInt(), b.asInt());
                     if (overflow == 0) {
                         regs[i.a] = .int(r);
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
@@ -351,31 +427,46 @@ fn execute(vm: *Vm) Error!Value {
                     const r, const overflow = @subWithOverflow(a.asInt(), b.asInt());
                     if (overflow == 0) {
                         regs[i.a] = .int(r);
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
                 }
-                regs[i.a] = if (a.isNumber() and b.isNumber()) .number(a.asNumber() - b.asNumber()) else try arithmetic(vm, .sub, a, b);
+                regs[i.a] = if (a.isNumber() and b.isNumber()) .number(a.asNumber() - b.asNumber()) else blk: {
+                    frame.pc = @intCast(pc);
+                    break :blk try arithmetic(vm, .sub, a, b);
+                };
             },
             .mul => {
                 const a = regs[i.b];
                 const b = regs[i.c];
-                regs[i.a] = if (a.isNumber() and b.isNumber()) .number(a.asNumber() * b.asNumber()) else try arithmetic(vm, .mul, a, b);
+                regs[i.a] = if (a.isNumber() and b.isNumber()) .number(a.asNumber() * b.asNumber()) else blk: {
+                    frame.pc = @intCast(pc);
+                    break :blk try arithmetic(vm, .mul, a, b);
+                };
             },
             .div => {
                 const a = regs[i.b];
                 const b = regs[i.c];
-                regs[i.a] = if (a.isNumber() and b.isNumber()) .number(a.asNumber() / b.asNumber()) else try arithmetic(vm, .div, a, b);
+                regs[i.a] = if (a.isNumber() and b.isNumber()) .number(a.asNumber() / b.asNumber()) else blk: {
+                    frame.pc = @intCast(pc);
+                    break :blk try arithmetic(vm, .div, a, b);
+                };
             },
             .mod => {
                 const a = regs[i.b];
                 const b = regs[i.c];
                 if (a.isInt() and b.isInt() and a.asInt() >= 0 and b.asInt() > 0) {
                     regs[i.a] = .int(@rem(a.asInt(), b.asInt()));
-                } else regs[i.a] = if (a.isNumber() and b.isNumber()) .number(remainder(a.asNumber(), b.asNumber())) else try arithmetic(vm, .mod, a, b);
+                } else regs[i.a] = if (a.isNumber() and b.isNumber()) .number(remainder(a.asNumber(), b.asNumber())) else blk: {
+                    frame.pc = @intCast(pc);
+                    break :blk try arithmetic(vm, .mod, a, b);
+                };
             },
-            .exp => regs[i.a] = try arithmetic(vm, .exp, regs[i.b], regs[i.c]),
+            .exp => {
+                frame.pc = @intCast(pc);
+                regs[i.a] = try arithmetic(vm, .exp, regs[i.b], regs[i.c]);
+            },
             inline .bit_and, .bit_or, .bit_xor, .shl, .shr, .ushr => |op| {
                 const a = regs[i.b];
                 const b = regs[i.c];
@@ -383,29 +474,35 @@ fn execute(vm: *Vm) Error!Value {
                     const x = if (a.isInt()) a.asInt() else number.toInt32(a.asDouble());
                     const y = if (b.isInt()) b.asInt() else number.toInt32(b.asDouble());
                     regs[i.a] = bitwise(op, x, y);
-                } else regs[i.a] = try bitwiseSlow(vm, op, a, b);
+                } else {
+                    frame.pc = @intCast(pc);
+                    regs[i.a] = try bitwiseSlow(vm, op, a, b);
+                }
             },
-            .eq => regs[i.a] = .boolean(try vm.looseEquals(regs[i.b], regs[i.c])),
-            .ne => regs[i.a] = .boolean(!try vm.looseEquals(regs[i.b], regs[i.c])),
+            .eq, .ne => {
+                frame.pc = @intCast(pc);
+                regs[i.a] = .boolean(try vm.looseEquals(regs[i.b], regs[i.c]) == (i.op == .eq));
+            },
             .seq => {
                 regs[i.a] = .boolean(regs[i.b].strictEquals(regs[i.c]));
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .sne => {
                 regs[i.a] = .boolean(!regs[i.b].strictEquals(regs[i.c]));
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             inline .lt, .le, .gt, .ge => |op| {
-                regs[i.a] = .boolean(try relation(vm, op, regs[i.b], regs[i.c]));
-                i = instructions[pc];
+                regs[i.a] = .boolean(try relation(vm, frame, pc, op, regs[i.b], regs[i.c]));
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .in => {
+                frame.pc = @intCast(pc);
                 if (!regs[i.c].isObject()) return vm.throwType("Cannot use 'in' operator to search for a key in a non-object", .{});
                 regs[i.a] = .boolean(try vm.hasProperty(regs[i.c].asObject(), try vm.toKey(regs[i.b])));
             },
@@ -416,17 +513,19 @@ fn execute(vm: *Vm) Error!Value {
             .negate => {
                 const v = regs[i.b];
                 if (v.isNumber()) regs[i.a] = .number(-v.asNumber()) else {
+                    frame.pc = @intCast(pc);
                     const n = try vm.toNumeric(v);
                     regs[i.a] = if (n.isBigInt()) .bigint(try n.asBigInt().negate(&vm.heap)) else .number(-n.asNumber());
                 }
             },
             .not => {
                 regs[i.a] = .boolean(!regs[i.b].truthy());
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .bit_not => {
+                frame.pc = @intCast(pc);
                 const n = try vm.toNumeric(regs[i.b]);
                 if (n.isBigInt()) {
                     const one = try BigInt.fromInt(&vm.heap, -1);
@@ -435,21 +534,27 @@ fn execute(vm: *Vm) Error!Value {
             },
             .typeof => {
                 regs[i.a] = vm.typeofName(regs[i.b]);
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .to_number => {
                 const v = regs[i.b];
+                frame.pc = @intCast(pc);
                 regs[i.a] = if (v.isNumber()) v else .number(try vm.toNumber(v));
             },
-            .to_numeric => regs[i.a] = try vm.toNumeric(regs[i.b]),
+            .to_numeric => {
+                frame.pc = @intCast(pc);
+                regs[i.a] = try vm.toNumeric(regs[i.b]);
+            },
             .to_string => {
+                frame.pc = @intCast(pc);
                 const v = regs[i.b];
                 if (v.isSymbol()) return vm.throwType("Cannot convert a Symbol value to a string", .{});
                 regs[i.a] = .string(try vm.toString(v));
             },
             .to_key => {
+                frame.pc = @intCast(pc);
                 if (i.x == 1 and regs[i.c].isNullish()) return vm.throwType("Cannot read properties of {s}", .{if (regs[i.c] == .null) "null" else "undefined"});
                 regs[i.a] = try vm.toKey(regs[i.b]);
             },
@@ -460,11 +565,12 @@ fn execute(vm: *Vm) Error!Value {
                     const r, const overflow = @addWithOverflow(v.asInt(), delta);
                     if (overflow == 0) {
                         regs[i.a] = .int(r);
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
                 }
+                frame.pc = @intCast(pc);
                 const n = try vm.toNumeric(v);
                 regs[i.a] = if (n.isBigInt()) try add(vm, n, .bigint(try .fromInt(&vm.heap, delta))) else .number(n.asNumber() + @as(f64, @floatFromInt(delta)));
             },
@@ -475,7 +581,13 @@ fn execute(vm: *Vm) Error!Value {
                     if (vm.interrupt) return error.Terminated;
                     vm.collect();
                 }
-                i = instructions[pc];
+                if (!single and jit.enabled and offset < 0 and jit.warm(vm, code, 1)) {
+                    frame.pc = @intCast(pc);
+                    native = jit.entry(code, pc);
+                    if (native != 0) i = .{ .op = .enter_native };
+                    if (native != 0) continue :sw i.op;
+                }
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -483,7 +595,7 @@ fn execute(vm: *Vm) Error!Value {
                 if (regs[i.a].truthy()) {
                     pc = @intCast(@as(i64, @intCast(pc)) + i.bc());
                 }
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -491,7 +603,7 @@ fn execute(vm: *Vm) Error!Value {
                 if (!regs[i.a].truthy()) {
                     pc = @intCast(@as(i64, @intCast(pc)) + i.bc());
                 }
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -499,7 +611,7 @@ fn execute(vm: *Vm) Error!Value {
                 if (regs[i.a].isNullish()) {
                     pc = @intCast(@as(i64, @intCast(pc)) + i.bc());
                 }
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -507,7 +619,7 @@ fn execute(vm: *Vm) Error!Value {
                 if (regs[i.a] == .undefined) {
                     pc = @intCast(@as(i64, @intCast(pc)) + i.bc());
                 }
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -515,7 +627,7 @@ fn execute(vm: *Vm) Error!Value {
                 if (regs[i.a] != .undefined) {
                     pc = @intCast(@as(i64, @intCast(pc)) + i.bc());
                 }
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -526,10 +638,10 @@ fn execute(vm: *Vm) Error!Value {
                     .jump_gt => .gt,
                     else => .ge,
                 };
-                const r = try relation(vm, relational, regs[i.a], regs[i.b]);
+                const r = try relation(vm, frame, pc, relational, regs[i.a], regs[i.b]);
                 pc += 1;
                 if (r == (i.x != 0)) pc = @intCast(@as(i64, @intCast(pc)) + instructions[pc - 1].bc());
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -537,15 +649,16 @@ fn execute(vm: *Vm) Error!Value {
                 const r = regs[i.a].strictEquals(regs[i.b]);
                 pc += 1;
                 if (r == (i.x != 0)) pc = @intCast(@as(i64, @intCast(pc)) + instructions[pc - 1].bc());
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .jump_eq => {
+                frame.pc = @intCast(pc);
                 const r = try vm.looseEquals(regs[i.a], regs[i.b]);
                 pc += 1;
                 if (r == (i.x != 0)) pc = @intCast(@as(i64, @intCast(pc)) + instructions[pc - 1].bc());
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -558,51 +671,23 @@ fn execute(vm: *Vm) Error!Value {
                 } else {
                     regs[i.a] = try vm.call(callee_v, regs[i.b + 1], regs[i.b + 2 .. i.b + 2 + count]);
                 }
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
             .call => {
-                var callee = regs[i.b];
-                var this = regs[i.b + 1];
-                var args = regs[i.b + 2 ..][0..i.c];
+                if (single) unreachable;
                 frame.pc = @intCast(pc);
-                if (callee.isObject()) {
-                    var o = callee.asObject();
-                    if (o.class == .native_function and Vm.isCallable(this)) {
-                        const native = o.cell(function.Native).function;
-                        if (native == &object_builtins.call and args.len > 0) {
-                            callee = this;
-                            o = callee.asObject();
-                            this = args[0];
-                            args = args[1..];
-                        } else if (native == &object_builtins.apply and args.len > 0 and args.len <= 2) {
-                            if (try applyFrame(vm, this.asObject(), args[0], if (args.len > 1) args[1] else .undefined)) {
-                                frame, regs, code, instructions, upvalues = topFrame(vm);
-                                frame.destination = i.a;
-                                pc = 0;
-                                i = instructions[pc];
-                                pc += 1;
-                                continue :sw i.op;
-                            }
-                        }
-                    }
-                    if (o.class == .function) {
-                        const target = o.cell(Closure).code;
-                        if (!target.is_generator and !target.is_async and !target.is_class_constructor) {
-                            try vm.pushFrame(o, this, .undefined, args, false);
-                            frame, regs, code, instructions, upvalues = topFrame(vm);
-                            frame.destination = i.a;
-                            pc = 0;
-                            i = instructions[pc];
-                            pc += 1;
-                            continue :sw i.op;
-                        }
+                if (try beginCall(vm, frame, i)) {
+                    frame, regs, code, instructions, upvalues = topFrame(vm);
+                    pc = 0;
+                    if (jit.enabled and jit.warm(vm, code, call_heat)) {
+                        native = jit.entry(code, 0);
+                        i = .{ .op = .enter_native };
+                        continue :sw i.op;
                     }
                 }
-                if (!Vm.isCallable(callee)) return throwNotCallable(vm, code, @intCast(pc - 1), callee);
-                regs[i.a] = try vm.call(callee, this, args);
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -612,23 +697,20 @@ fn execute(vm: *Vm) Error!Value {
                 regs[i.a] = try vm.call(regs[i.b], regs[i.b + 1], try denseArguments(vm, regs[i.b + 2]));
             },
             .construct, .construct_spread => {
-                const callee = regs[i.b];
+                if (single) unreachable;
                 frame.pc = @intCast(pc);
-                if (!Vm.isConstructor(callee)) return throwNotConstructor(vm, code, @intCast(pc - 1), callee);
-                const args = if (i.op == .construct) regs[i.b + 2 ..][0..i.c] else try denseArguments(vm, regs[i.b + 2]);
-                const o = callee.asObject();
-                if (o.class == .function and !o.cell(Closure).code.is_derived) {
-                    const this = try vm.newObjectWith(try vm.prototypeFor(callee, .object_prototype), .object);
-                    try vm.pushFrame(o, .object(this), callee, args, false);
+                if (try beginConstruct(vm, frame, i)) {
                     frame, regs, code, instructions, upvalues = topFrame(vm);
-                    frame.destination = i.a;
-                    frame.is_construct = true;
                     pc = 0;
-                    i = instructions[pc];
-                    pc += 1;
-                    continue :sw i.op;
+                    if (jit.enabled and jit.warm(vm, code, call_heat)) {
+                        native = jit.entry(code, 0);
+                        i = .{ .op = .enter_native };
+                        continue :sw i.op;
+                    }
                 }
-                regs[i.a] = try vm.construct(callee, args, callee);
+                i = fetch(single, instructions, pc);
+                pc += 1;
+                continue :sw i.op;
             },
             .super_call, .super_call_spread => {
                 const parent = regs[i.b].asObject().shape.prototype;
@@ -638,10 +720,14 @@ fn execute(vm: *Vm) Error!Value {
                 regs[i.a] = try vm.construct(.object(parent.?), args, regs[i.b + 1]);
             },
             .ret => {
+                if (single) unreachable;
                 var v = regs[i.a];
                 if (frame.upvalues != null) Vm.closeUpvalues(frame, 0);
                 if (frame.is_construct and !v.isObject()) {
-                    if (code.is_derived) return vm.throwType("Derived constructors may only return object or undefined", .{});
+                    if (code.is_derived) {
+                        frame.pc = @intCast(pc);
+                        return vm.throwType("Derived constructors may only return object or undefined", .{});
+                    }
                     v = frame.this;
                 }
                 const is_entry = frame.is_entry;
@@ -651,7 +737,13 @@ fn execute(vm: *Vm) Error!Value {
                 frame, regs, code, instructions, upvalues = topFrame(vm);
                 pc = frame.pc;
                 regs[destination] = v;
-                i = instructions[pc];
+                if (jit.enabled) {
+                    vm.jit.result = v;
+                    native = if (frame.return_address != 0) frame.return_address else jit.entry(code, pc);
+                    if (native != 0) i = .{ .op = .enter_native };
+                    if (native != 0) continue :sw i.op;
+                }
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -690,7 +782,7 @@ fn execute(vm: *Vm) Error!Value {
                     try o.reserveSlots(&vm.heap, cache.slot + 1);
                     o.shape = cache.next_shape.?;
                     o.slot(cache.slot).* = regs[i.b];
-                    i = instructions[pc];
+                    i = fetch(single, instructions, pc);
                     pc += 1;
                     continue :sw i.op;
                 }
@@ -702,17 +794,20 @@ fn execute(vm: *Vm) Error!Value {
                         cache.next_shape = o.shape;
                         cache.slot = before.slot_count;
                     }
-                    i = instructions[pc];
+                    i = fetch(single, instructions, pc);
                     pc += 1;
                     continue :sw i.op;
                 }
+                frame.pc = @intCast(pc);
                 try vm.define(o, cache.key, regs[i.b], .data);
             },
             .define_index => {
+                frame.pc = @intCast(pc);
                 const key = try vm.toKey(regs[i.b]);
                 try vm.define(regs[i.a].asObject(), key, regs[i.c], .data);
             },
             .define_method => {
+                frame.pc = @intCast(pc);
                 const o = regs[i.a].asObject();
                 const key = try vm.toKey(regs[i.b]);
                 const flags: object.Flags = .{ .writable = true, .configurable = true, .enumerable = i.x & 1 != 0 };
@@ -720,17 +815,22 @@ fn execute(vm: *Vm) Error!Value {
                 if (i.x & 2 != 0) try vm.defineAccessor(o, key, f, null, flags) else if (i.x & 4 != 0) try vm.defineAccessor(o, key, null, f, flags) else try vm.define(o, key, .object(f), flags);
             },
             .set_literal_prototype => {
+                frame.pc = @intCast(pc);
                 const v = regs[i.b];
                 if (v.isObject() or v == .null) try regs[i.a].asObject().setPrototypeRaw(&vm.heap, v.toObjectOrNull());
             },
             .copy_properties => {
+                frame.pc = @intCast(pc);
                 const excluded: []const Value = if (i.x == 1) regs[i.c..][0..instructions[pc].a] else &.{};
                 if (i.x == 1) pc += 1;
                 try copyProperties(vm, regs[i.a].asObject(), regs[i.b], excluded);
             },
             .closure => regs[i.a] = .object(try vm.newClosure(code.functions[i.index()], frame)),
             .set_home => regs[i.a].asObject().cell(Closure).home = regs[i.b].asObject(),
-            .set_name => try setName(vm, regs[i.a].asObject(), regs[i.b], i.x),
+            .set_name => {
+                frame.pc = @intCast(pc);
+                try setName(vm, regs[i.a].asObject(), regs[i.b], i.x);
+            },
             .class => {
                 frame.pc = @intCast(pc);
                 try defineClass(vm, frame, code.functions[instructions[pc].index()], regs[i.a..], if (i.x == 1) regs[i.b] else .empty);
@@ -747,13 +847,17 @@ fn execute(vm: *Vm) Error!Value {
                 regs[i.a] = .symbol(s);
             },
             .regexp => {
+                frame.pc = @intCast(pc);
                 const r = code.regexps[i.index()];
                 regs[i.a] = .object(try @import("regexp.zig").create(vm, r.pattern, r.flags));
             },
-            .template_object => regs[i.a] = .object(try templateObject(vm, &code.templates[i.index()])),
+            .template_object => {
+                frame.pc = @intCast(pc);
+                regs[i.a] = .object(try templateObject(vm, &code.templates[i.index()]));
+            },
             .load_this => {
                 regs[i.a] = if (code.strict or frame.this.isObject() or code.kind == .constructor) frame.this else if (frame.this.isNullish()) vm.realm.this else .object(try vm.toObject(frame.this));
-                i = instructions[pc];
+                i = fetch(single, instructions, pc);
                 pc += 1;
                 continue :sw i.op;
             },
@@ -768,23 +872,23 @@ fn execute(vm: *Vm) Error!Value {
             .iterator_next => {
                 const base = regs[i.b..];
                 pc += 1;
+                frame.pc = @intCast(pc);
                 if (base[1].isInt()) {
                     const o = base[0].asObject();
                     const n: u32 = @intCast(base[1].asInt());
                     if (n < o.length) {
                         base[1] = .int(@intCast(n + 1));
                         regs[i.a] = if (n < o.element_count and o.elements[n] != .empty) o.elements[n] else try vm.get(base[0], .int(@intCast(n)));
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
                 } else {
-                    frame.pc = @intCast(pc);
                     const r = try vm.call(base[1], base[0], &.{});
                     if (!r.isObject()) return vm.throwType("Iterator result is not an object", .{});
                     if (!(try vm.get(r, vm.name(.done))).truthy()) {
                         regs[i.a] = try vm.get(r, vm.name(.value));
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
@@ -811,13 +915,13 @@ fn execute(vm: *Vm) Error!Value {
                         const f = try vm.getMethod(base[0], vm.name(.@"return")) orelse continue;
                         const r = try vm.call(f, base[0], &.{});
                         if (!r.isObject()) return vm.throwType("Iterator result is not an object", .{});
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
                     const f = vm.getMethod(base[0], vm.name(.@"return")) catch continue orelse continue;
                     _ = vm.call(f, base[0], &.{}) catch |err| if (err != error.JsException) return err;
-                    i = instructions[pc];
+                    i = fetch(single, instructions, pc);
                     pc += 1;
                     continue :sw i.op;
                 }
@@ -826,17 +930,23 @@ fn execute(vm: *Vm) Error!Value {
                 if (i.x == 2) regs[i.b] = r else if (!r.isObject()) return vm.throwType("Iterator result is not an object", .{});
             },
             .iterator_result_value => {
+                frame.pc = @intCast(pc);
                 const r = regs[i.b];
                 if (!r.isObject()) return vm.throwType("Iterator result is not an object", .{});
                 regs[i.c] = .boolean((try vm.get(r, vm.name(.done))).truthy());
                 regs[i.a] = try vm.get(r, vm.name(.value));
             },
-            .for_in_start => regs[i.a] = try generator.ForIn.start(vm, regs[i.b]),
+            .for_in_start => {
+                frame.pc = @intCast(pc);
+                regs[i.a] = try generator.ForIn.start(vm, regs[i.b]);
+            },
             .for_in_next => {
+                frame.pc = @intCast(pc);
                 pc += 1;
                 if (try regs[i.b].asCell(generator.ForIn).next(vm)) |key| regs[i.a] = key else pc = @intCast(@as(i64, @intCast(pc)) + instructions[pc - 1].bc());
             },
             .initial_yield, .yield, .await => {
+                if (single) unreachable;
                 const v = if (i.op == .initial_yield) Value.undefined else regs[i.b];
                 frame.pc = @intCast(pc);
                 generator.suspendFrame(vm, frame, switch (i.op) {
@@ -862,6 +972,7 @@ fn execute(vm: *Vm) Error!Value {
                 pc = @intCast(@as(i64, @intCast(pc)) + i.bc());
             },
             .generator_return => {
+                if (single) unreachable;
                 frame.pc = @intCast(pc);
                 frame.generator.?.return_value = regs[i.a];
                 vm.exception = .generator_return;
@@ -888,6 +999,7 @@ fn execute(vm: *Vm) Error!Value {
                 pc = @intCast(@as(i64, @intCast(pc)) + i.bc());
             },
             .yield_star => {
+                if (single) unreachable;
                 frame.pc = @intCast(pc);
                 if (i.x == 1) {
                     const mode = frame.resume_mode;
@@ -906,7 +1018,7 @@ fn execute(vm: *Vm) Error!Value {
                         const f = try vm.getMethod(base[0], vm.name(.@"return")) orelse return vm.throwType("The iterator does not provide a 'throw' method", .{});
                         regs[i.a] = try vm.call(f, base[0], &.{});
                     }
-                    i = instructions[pc];
+                    i = fetch(single, instructions, pc);
                     pc += 1;
                     continue :sw i.op;
                 }
@@ -925,7 +1037,7 @@ fn execute(vm: *Vm) Error!Value {
                     }
                     const v = try iteratorStep(vm, base) orelse {
                         regs[i.a] = .undefined;
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     };
@@ -958,7 +1070,7 @@ fn execute(vm: *Vm) Error!Value {
                             return error.JsException;
                         }
                         regs[i.a] = v;
-                        i = instructions[pc];
+                        i = fetch(single, instructions, pc);
                         pc += 1;
                         continue :sw i.op;
                     }
@@ -973,6 +1085,7 @@ fn execute(vm: *Vm) Error!Value {
                 return vm.throwType("Cannot destructure '{s}' as it is {s}.", .{ @tagName(regs[i.a].typeOf()), @tagName(regs[i.a].typeOf()) });
             },
             .with_has => {
+                frame.pc = @intCast(pc);
                 const o = regs[i.b].asObject();
                 var found = try vm.hasProperty(o, regs[i.c]);
                 if (found) {
@@ -981,12 +1094,70 @@ fn execute(vm: *Vm) Error!Value {
                 }
                 regs[i.a] = .boolean(found);
             },
-            .to_object => regs[i.a] = .object(try vm.toObject(regs[i.b])),
-            .import_call => regs[i.a] = try importCall(vm, frame.closure, regs[i.b]),
+            .to_object => {
+                frame.pc = @intCast(pc);
+                regs[i.a] = .object(try vm.toObject(regs[i.b]));
+            },
+            .import_call => {
+                frame.pc = @intCast(pc);
+                regs[i.a] = try importCall(vm, frame.closure, regs[i.b]);
+            },
             .import_meta => regs[i.a] = if (vm.host.import_meta) |f| try f(vm.host.context.?, vm, frame.closure.module.?) else .undefined,
             .get_upvalue_checked, .set_upvalue_checked, .init_upvalue => unreachable,
         }
     }
+}
+
+pub const call_heat = 8;
+
+pub inline fn beginCall(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!bool {
+    const regs = frame.registers;
+    var callee = regs[i.b];
+    var this = regs[i.b + 1];
+    var args = regs[i.b + 2 ..][0..i.c];
+    if (callee.isObject()) {
+        var o = callee.asObject();
+        if (o.class == .native_function and Vm.isCallable(this)) {
+            const native = o.cell(function.Native).function;
+            if (native == &object_builtins.call and args.len > 0) {
+                callee = this;
+                o = callee.asObject();
+                this = args[0];
+                args = args[1..];
+            } else if (native == &object_builtins.apply and args.len > 0 and args.len <= 2) {
+                if (try applyFrame(vm, this.asObject(), args[0], if (args.len > 1) args[1] else .undefined)) {
+                    vm.frames[vm.depth - 1].destination = i.a;
+                    return true;
+                }
+            }
+        }
+        if (o.class == .function and o.cell(Closure).code.isPlain()) {
+            try vm.pushFrame(o, this, .undefined, args, false);
+            vm.frames[vm.depth - 1].destination = i.a;
+            return true;
+        }
+    }
+    if (!Vm.isCallable(callee)) return throwNotCallable(vm, frame.code, frame.pc - 1, callee);
+    regs[i.a] = try vm.call(callee, this, args);
+    return false;
+}
+
+pub inline fn beginConstruct(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!bool {
+    const regs = frame.registers;
+    const callee = regs[i.b];
+    if (!Vm.isConstructor(callee)) return throwNotConstructor(vm, frame.code, frame.pc - 1, callee);
+    const args = if (i.op == .construct) regs[i.b + 2 ..][0..i.c] else try denseArguments(vm, regs[i.b + 2]);
+    const o = callee.asObject();
+    if (o.class == .function and !o.cell(Closure).code.is_derived) {
+        const this = try vm.newObjectWith(try vm.prototypeFor(callee, .object_prototype), .object);
+        try vm.pushFrame(o, .object(this), callee, args, false);
+        const next = &vm.frames[vm.depth - 1];
+        next.destination = i.a;
+        next.is_construct = true;
+        return true;
+    }
+    regs[i.a] = try vm.construct(callee, args, callee);
+    return false;
 }
 
 fn applyFrame(vm: *Vm, f: *Object, this: Value, list: Value) Error!bool {
@@ -1063,14 +1234,14 @@ fn getGlobal(vm: *Vm, cache: *bytecode.Cache, quiet: bool) Error!Value {
         const v = r.lexicals.slot(e.slot).*;
         if (v == .empty) return throwUninitialized(vm, cache.key);
         cache.holder = r.lexicals;
-        cache.epoch = r.id;
+        cache.epoch = r.global_epoch;
         cache.shape = r.lexicals.shape;
         cache.slot = e.slot;
         return v;
     }
     if (r.global.class != .proxy) if (r.global.shape.find(cache.key)) |e| if (!e.flags.accessor) {
         cache.holder = r.global;
-        cache.epoch = r.id;
+        cache.epoch = r.global_epoch;
         cache.shape = r.global.shape;
         cache.slot = e.slot;
         return r.global.slot(e.slot).*;
@@ -1084,15 +1255,22 @@ fn getGlobal(vm: *Vm, cache: *bytecode.Cache, quiet: bool) Error!Value {
     return vm.getFrom(r.global, cache.key, r.this);
 }
 
-fn setGlobal(vm: *Vm, key: Value, value: Value, strict: bool) Error!void {
+fn setGlobal(vm: *Vm, cache: *bytecode.Cache, value: Value, strict: bool) Error!void {
     const r = vm.realm;
+    const key = cache.key;
     if (r.lexicals.shape.find(key)) |e| {
         const slot = r.lexicals.slot(e.slot);
         if (slot.* == .empty) return throwUninitialized(vm, key);
         if (!e.flags.writable) return vm.throwType("Assignment to constant variable.", .{});
         slot.* = value;
+        cache.* = .{ .key = key, .holder = r.lexicals, .shape = r.lexicals.shape, .slot = e.slot, .epoch = r.global_epoch };
         return;
     }
+    if (r.global.class == .object) if (r.global.shape.find(key)) |e| if (e.flags.writable and !e.flags.accessor) {
+        r.global.slot(e.slot).* = value;
+        cache.* = .{ .key = key, .holder = r.global, .shape = r.global.shape, .slot = e.slot, .epoch = r.global_epoch };
+        return;
+    };
     if (strict and !try vm.hasProperty(r.global, key)) {
         const text = try vm.describeKey(key);
         defer vm.gpa.free(text);
@@ -1111,12 +1289,15 @@ fn declareGlobal(vm: *Vm, key: Value, kind: u8, value: Value) Error!void {
     }
     switch (kind) {
         0 => if (!try vm.hasOwn(r.global, key)) try vm.define(r.global, key, .undefined, .{ .writable = true, .enumerable = true }),
-        1, 2 => try r.lexicals.addProperty(&vm.heap, key, .empty, .{ .writable = kind == 1, .enumerable = true }),
+        1, 2 => {
+            r.global_epoch = vm.nextGlobalEpoch();
+            try r.lexicals.addProperty(&vm.heap, key, .empty, .{ .writable = kind == 1, .enumerable = true });
+        },
         else => if (!try vm.defineOwn(r.global, key, .data(value, .{ .writable = true, .enumerable = true }))) try vm.setProperty(.object(r.global), key, value, true),
     }
 }
 
-fn getIndex(vm: *Vm, base: Value, key: Value) Error!Value {
+pub fn getIndex(vm: *Vm, base: Value, key: Value) Error!Value {
     if (base.isString() and key.isInt() and key.asInt() >= 0 and key.asInt() < base.asString().len) return vm.characterAt(base.asString(), @intCast(key.asInt()));
     if (base.isNullish()) {
         const text = if (key.isObject()) try vm.gpa.dupe(u8, "[object]") else try vm.describeKey(key);
@@ -1138,7 +1319,7 @@ pub fn add(vm: *Vm, a: Value, b: Value) Error!Value {
     return arithmetic(vm, .add, x, y);
 }
 
-fn remainder(x: f64, y: f64) f64 {
+pub fn remainder(x: f64, y: f64) f64 {
     if (std.math.isInf(y) and !std.math.isInf(x) and x == x) return x;
     if (y == 0 or std.math.isInf(x) or x != x or y != y) return std.math.nan(f64);
     const r = @rem(@abs(x), @abs(y));
@@ -1201,7 +1382,7 @@ fn bitwiseSlow(vm: *Vm, comptime op: bytecode.Op, a: Value, b: Value) Error!Valu
     return bitwise(op, number.toInt32(x.asNumber()), number.toInt32(y.asNumber()));
 }
 
-inline fn relation(vm: *Vm, comptime op: bytecode.Op, a: Value, b: Value) Error!bool {
+inline fn relation(vm: *Vm, frame: *Vm.Frame, pc: usize, comptime op: bytecode.Op, a: Value, b: Value) Error!bool {
     if (a.isInt() and b.isInt()) return switch (op) {
         .lt => a.asInt() < b.asInt(),
         .le => a.asInt() <= b.asInt(),
@@ -1216,6 +1397,7 @@ inline fn relation(vm: *Vm, comptime op: bytecode.Op, a: Value, b: Value) Error!
         .ge => a.asNumber() >= b.asNumber(),
         else => comptime unreachable,
     };
+    frame.pc = @intCast(pc);
     const order = try vm.compare(a, b, true) orelse return false;
     return switch (op) {
         .lt => order == .lt,

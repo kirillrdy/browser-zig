@@ -6,20 +6,21 @@ const geometry = @import("geometry.zig");
 const Painter = @import("../paint.zig").Painter;
 const keys = @import("../keys.zig");
 const net = @import("../net.zig");
+const serialize = @import("serialize.zig");
 const Engine = @import("Engine.zig");
 const Input = @import("input.zig");
 
 const gpa = std.testing.allocator;
 const io = std.testing.io;
 
-const Harness = struct {
+pub const Harness = struct {
     environ: std.process.Environ.Map,
     client: net.Pool,
     lib: *Library,
     engine: *Engine,
     input: Input,
 
-    fn init() !*Harness {
+    pub fn init() !*Harness {
         const h = try gpa.create(Harness);
         errdefer gpa.destroy(h);
         h.environ = .init(gpa);
@@ -32,7 +33,7 @@ const Harness = struct {
         return h;
     }
 
-    fn deinit(h: *Harness) void {
+    pub fn deinit(h: *Harness) void {
         h.input.deinit();
         h.engine.destroy();
         h.lib.deinit();
@@ -41,7 +42,7 @@ const Harness = struct {
         gpa.destroy(h);
     }
 
-    fn open(h: *Harness, html: []const u8, width: f32, height: f32) !*Page {
+    pub fn open(h: *Harness, html: []const u8, width: f32, height: f32) !*Page {
         var url: std.ArrayList(u8) = .empty;
         defer url.deinit(gpa);
         try url.appendSlice(gpa, "data:text/html;charset=utf-8,");
@@ -75,7 +76,7 @@ const Harness = struct {
         return error.NeverEnded;
     }
 
-    fn settle(h: *Harness) !void {
+    pub fn settle(h: *Harness) !void {
         for (0..4) |_| {
             try h.engine.turn();
             const wait = h.engine.timeout() orelse return;
@@ -83,7 +84,7 @@ const Harness = struct {
         }
     }
 
-    fn waitFor(h: *Harness, code: []const u8) !void {
+    pub fn waitFor(h: *Harness, code: []const u8) !void {
         for (0..4000) |_| {
             try h.settle();
             if (std.mem.eql(u8, try h.eval(code), "done")) return;
@@ -91,14 +92,14 @@ const Harness = struct {
         }
     }
 
-    fn eval(h: *Harness, code: []const u8) ![]const u8 {
+    pub fn eval(h: *Harness, code: []const u8) ![]const u8 {
         h.engine.vm.enterNative();
         h.engine.enter(h.engine.top.?);
         const v = try h.engine.vm.evaluate(code, "test");
         return h.engine.describe(v, 0);
     }
 
-    fn expect(h: *Harness, code: []const u8, wanted: []const u8) !void {
+    pub fn expect(h: *Harness, code: []const u8, wanted: []const u8) !void {
         errdefer std.debug.print("in {s}\n", .{code});
         try std.testing.expectEqualStrings(wanted, try h.eval(code));
     }
@@ -118,7 +119,7 @@ const Harness = struct {
         try h.settle();
     }
 
-    fn key(h: *Harness, code: u32) !void {
+    pub fn key(h: *Harness, code: u32) !void {
         _ = try h.input.key(code, true, false);
         _ = try h.input.key(code, false, false);
     }
@@ -938,14 +939,14 @@ test "random documents survive scripts, layout and painting" {
     var pixels: [100 * 80]u32 = undefined;
 
     const tags = [_][]const u8{ "div", "p", "span", "b", "ul", "li", "table", "td", "pre", "a", "input", "img alt=x", "br", "hr", "select", "h1", "textarea", "button", "/div", "/p", "/span", "/b", "/ul", "/li", "/table", "/pre" };
-    const texts = [_][]const u8{ "word ", "a-b", "\u{4e2d}\u{6587}", "\xff\xc3", "\n", "  ", "&nbsp;", "\u{200b}", "\t" };
-    const properties = [_][]const u8{ "margin", "padding", "border", "width", "height", "min-width", "max-width", "min-height", "display", "font-size", "line-height", "font", "text-indent", "text-align", "white-space", "letter-spacing", "vertical-align", "background", "box-sizing", "list-style", "color", "float", "clear", "flex", "gap", "flex-wrap", "grid-template-columns", "position", "border-radius", "overflow", "max-height", "top", "right", "flex-direction", "align-items", "box-shadow", "transform", "opacity" };
+    const texts = [_][]const u8{ "word ", "a-b", "\u{4e2d}\u{6587}", "\xff\xc3", "\n", "  ", "&nbsp;", "\u{200b}", "\t", "\u{5d0}\u{5d1} 1", "(\u{628}\u{644}\u{627}", "\u{202e}x", "\u{915}\u{94d}\u{937}\u{93f}" };
+    const properties = [_][]const u8{ "margin", "padding", "border", "width", "height", "min-width", "max-width", "min-height", "display", "font-size", "line-height", "font", "text-indent", "text-align", "white-space", "letter-spacing", "vertical-align", "background", "box-sizing", "list-style", "color", "float", "clear", "flex", "gap", "flex-wrap", "grid-template-columns", "position", "border-radius", "overflow", "max-height", "top", "right", "flex-direction", "align-items", "box-shadow", "transform", "opacity", "direction", "unicode-bidi", "margin-inline", "font-variant" };
     const values = [_][]const u8{
-        "0",            "-1e30px",          "1e30px",       "-50%",           "1000%",       "3px",           "auto",     "calc(100% - 5px)", "calc(1px / 0)", "inherit",  "initial", "1px solid red",
-        "9e9px dotted", "3px dashed #1234", "inline-block", "block",          "inline",      "list-item",     "pre",      "nowrap",           "pre-wrap",      "0.0001px", "super",   "1e9",
-        "right",        "center",           "border-box",   "10px/2 mono",    "lower-roman", "var(--x, 4px)", "-2em",     "thick double",     "flex",          "grid",     "left",    "table",
-        "both",         "wrap",             "1fr 2fr",      "repeat(3, 1fr)", "hidden",      "50%",           "relative", "inline-flex",      "absolute",      "column",   "fixed",   "0 1px 5px red",
-        "rotate(9deg)", "0.5",
+        "0",            "-1e30px",          "1e30px",       "-50%",           "1000%",       "3px",           "auto",      "calc(100% - 5px)", "calc(1px / 0)", "inherit",  "initial", "1px solid red",
+        "9e9px dotted", "3px dashed #1234", "inline-block", "block",          "inline",      "list-item",     "pre",       "nowrap",           "pre-wrap",      "0.0001px", "super",   "1e9",
+        "right",        "center",           "border-box",   "10px/2 mono",    "lower-roman", "var(--x, 4px)", "-2em",      "thick double",     "flex",          "grid",     "left",    "table",
+        "both",         "wrap",             "1fr 2fr",      "repeat(3, 1fr)", "hidden",      "50%",           "relative",  "inline-flex",      "absolute",      "column",   "fixed",   "0 1px 5px red",
+        "rotate(9deg)", "0.5",              "rtl",          "ltr",            "isolate",     "bidi-override", "plaintext", "small-caps",
     };
     var prng: std.Random.DefaultPrng = .init(42);
     const r = prng.random();
@@ -1213,16 +1214,219 @@ fn answerFile(request: *std.http.Server.Request, count: *u32) !void {
         const to = try std.fmt.allocPrint(a, "http://localhost:{s}/foreign.html", .{port});
         return request.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &.{.{ .name = "location", .value = to }} });
     }
+    if (std.mem.cutPrefix(u8, path, "/count/")) |rest| {
+        count.* += 1;
+        const text = try std.fmt.allocPrint(a, "{s}globalThis.seen = {d}; {s}", .{ if (std.mem.endsWith(u8, rest, ".html")) "<script>" else "", count.*, if (std.mem.endsWith(u8, rest, ".html")) "</script>" else "" });
+        const rule: std.http.Header = if (std.mem.startsWith(u8, rest, "fresh")) .{ .name = "cache-control", .value = "max-age=1000" } else if (std.mem.startsWith(u8, rest, "clear")) .{ .name = "clear-site-data", .value = "\"*\"" } else .{ .name = "cache-control", .value = "max-age=0" };
+        const cookie: std.http.Header = .{ .name = "set-cookie", .value = "seen=1; Max-Age=1000; Path=/" };
+        const type_: std.http.Header = .{ .name = "content-type", .value = if (std.mem.endsWith(u8, rest, "js")) "text/javascript" else "text/html" };
+        return request.respond(text, .{ .keep_alive = false, .extra_headers = if (std.mem.startsWith(u8, rest, "clear")) &.{ type_, rule } else &.{ type_, rule, cookie } });
+    }
+    if (std.mem.eql(u8, path, "/moved.js")) return request.respond("", .{ .status = .found, .keep_alive = false, .extra_headers = &.{.{ .name = "location", .value = "/foreign.js?landed=1" }} });
     const kind: []const u8 = if (std.mem.endsWith(u8, path, "js")) "text/javascript" else if (std.mem.endsWith(u8, path, ".css")) "text/css" else "text/html";
     const headers = [_]std.http.Header{.{ .name = "content-type", .value = kind }};
-    for ([_][]const u8{ "/live/", "/module/", "/refuses/", "/hostile/" }) |x| if (std.mem.eql(u8, x, path)) return request.respond("<p>frame", .{ .keep_alive = false, .extra_headers = &headers });
-    const name = try std.mem.concat(a, u8, &.{ if (std.mem.startsWith(u8, path, "/fonts/")) "testdata" else "testdata/workers", path, if (std.mem.endsWith(u8, path, "/")) "index.html" else "" });
+    for ([_][]const u8{ "/live/", "/module/", "/refuses/", "/hostile/", "/storage/", "/storage/module/" }) |x| if (std.mem.eql(u8, x, path)) return request.respond("<p>frame", .{ .keep_alive = false, .extra_headers = &headers });
+    const name = try std.mem.concat(a, u8, &.{ if (std.mem.startsWith(u8, path, "/fonts/") or std.mem.startsWith(u8, path, "/storage/")) "testdata" else "testdata/workers", path, if (std.mem.endsWith(u8, path, "/")) "index.html" else "" });
     var body = std.Io.Dir.cwd().readFileAlloc(io, name, a, .limited(1 << 20)) catch return request.respond("missing", .{ .status = .not_found, .keep_alive = false });
     if (std.mem.eql(u8, path, "/changing.js")) {
         count.* += 1;
         body = try std.fmt.allocPrint(a, "const count = {d};\n{s}", .{ count.*, body });
     }
     try request.respond(body, .{ .keep_alive = false, .extra_headers = &headers });
+}
+
+const Site = struct {
+    server: std.Io.net.Server,
+    serving: std.Io.Future(void),
+
+    fn start(s: *Site) !void {
+        s.server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+        s.serving = try io.concurrent(serveFiles, .{&s.server});
+    }
+
+    fn stop(s: *Site) void {
+        s.serving.cancel(io);
+        s.server.deinit(io);
+    }
+
+    fn url(s: *const Site, path: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}{s}", .{ s.server.socket.address.getPort(), path });
+    }
+};
+
+fn runFile(h: *Harness, path: []const u8) !void {
+    const code = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    defer gpa.free(code);
+    _ = try h.eval(code);
+    try h.waitFor("String(log.at(-1))");
+}
+
+test "site data is there after a restart" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const profile = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var site: Site = undefined;
+    try site.start();
+    var is_serving = true;
+    defer if (is_serving) site.stop();
+    const url = try site.url("/storage/");
+    defer gpa.free(url);
+    const missing = try site.url("/storage/gone.html");
+    defer gpa.free(missing);
+    {
+        const h = try Harness.init();
+        defer h.deinit();
+        try h.engine.data.store.start(profile);
+        try h.load(.{ .url = url });
+        try runFile(h, "testdata/storage/write.js");
+        try h.expect("log.join()", "done");
+    }
+    {
+        const h = try Harness.init();
+        defer h.deinit();
+        try h.engine.data.store.start(profile);
+        try h.load(.{ .url = url });
+        try runFile(h, "testdata/storage/read.js");
+        const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/storage/expected.txt", gpa, .limited(1 << 16));
+        defer gpa.free(wanted);
+        try h.expect("log.join(String.fromCharCode(10))", wanted);
+    }
+    site.stop();
+    is_serving = false;
+    const h = try Harness.init();
+    defer h.deinit();
+    try h.engine.data.store.start(profile);
+    try h.load(.{ .url = missing });
+    try h.expect("document.title + location.pathname", "offline/storage/gone.html");
+}
+
+fn readBody(h: *Harness, code: []const u8) ![]const u8 {
+    const script = try std.fmt.allocPrint(gpa, "log = []; ({s}).then((r) => r.text()).then((t) => log.push(/seen = (\\d+)/.exec(t)[1]), (e) => log.push(e.name)).then(() => log.push('done'))", .{code});
+    defer gpa.free(script);
+    _ = try h.eval(script);
+    try h.waitFor("String(log.at(-1))");
+    return h.eval("log[0]");
+}
+
+test "the HTTP cache lasts, keeps sites apart and follows reloads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const profile = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var site: Site = undefined;
+    try site.start();
+    defer site.stop();
+    const url = try site.url("/count/page.html");
+    defer gpa.free(url);
+    const other = try std.fmt.allocPrint(gpa, "http://localhost:{d}/count/page.html", .{site.server.socket.address.getPort()});
+    defer gpa.free(other);
+    const fresh = try std.fmt.allocPrint(gpa, "fetch('{s}/fresh', {{ mode: 'same-origin' }})", .{url[0 .. url.len - "/page.html".len]});
+    defer gpa.free(fresh);
+    const elsewhere = try std.fmt.allocPrint(gpa, "fetch('{s}/fresh', {{ mode: 'no-cors', credentials: 'include' }}).then(() => fetch('/count/number'))", .{url[0 .. url.len - "/page.html".len]});
+    defer gpa.free(elsewhere);
+    for (0..2) |round| {
+        const h = try Harness.init();
+        defer h.deinit();
+        h.client.cache = try net.Cache.open(gpa, io, profile);
+        defer h.client.cache.?.close();
+        defer h.engine.clearCache();
+        try h.load(.{ .url = url });
+        if (round == 1) {
+            try h.expect("seen", "7");
+            try std.testing.expectEqualStrings("2", try readBody(h, fresh));
+            try h.load(.{ .url = url, .cache = .force_cache });
+            try h.expect("seen", "7");
+            try h.load(.{ .url = url, .cache = .no_cache });
+            try h.expect("seen", "8");
+            continue;
+        }
+        try h.expect("seen", "1");
+        try std.testing.expectEqualStrings("2", try readBody(h, fresh));
+        try std.testing.expectEqualStrings("2", try readBody(h, fresh));
+        try std.testing.expectEqualStrings("3", try readBody(h, "fetch('/count/stale')"));
+        try std.testing.expectEqualStrings("3", try readBody(h, "fetch('/count/stale', { cache: 'force-cache' })"));
+        try std.testing.expectEqualStrings("TypeError", try readBody(h, "fetch('/count/never', { cache: 'only-if-cached', mode: 'same-origin' })"));
+        try h.load(.{ .url = other });
+        try h.expect("seen", "4");
+        try std.testing.expectEqualStrings("6", try readBody(h, elsewhere));
+    }
+}
+
+test "Clear-Site-Data removes what it names" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const profile = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var site: Site = undefined;
+    try site.start();
+    defer site.stop();
+    const url = try site.url("/storage/");
+    defer gpa.free(url);
+    {
+        const h = try Harness.init();
+        defer h.deinit();
+        h.client.cache = try net.Cache.open(gpa, io, profile);
+        defer h.client.cache.?.close();
+        try h.engine.data.store.start(profile);
+        try h.load(.{ .url = url });
+        try runFile(h, "testdata/storage/write.js");
+        try std.testing.expectEqualStrings("1", try readBody(h, "fetch('/count/fresh')"));
+        try h.expect("localStorage.length + document.cookie", "2seen=1");
+        try std.testing.expectEqualStrings("2", try readBody(h, "fetch('/count/clear')"));
+        try h.expect("localStorage.length + sessionStorage.length + document.cookie", "0");
+        try std.testing.expectEqualStrings("3", try readBody(h, "fetch('/count/fresh')"));
+        _ = try h.eval("setTimeout(() => {}); log = []; (async () => { log.push((await caches.keys()).length, (await indexedDB.databases()).length, (await navigator.serviceWorker.getRegistrations()).length); localStorage.after = 1; await caches.open('after'); })().catch((e) => log.push(e.stack)).then(() => log.push('done'))");
+        try h.waitFor("String(log.at(-1))");
+        try h.expect("log.join()", "0,0,0,done");
+    }
+    const h = try Harness.init();
+    defer h.deinit();
+    try h.engine.data.store.start(profile);
+    try h.load(.{ .url = url });
+    _ = try h.eval("setTimeout(() => {}); var log = []; (async () => { log.push(Object.keys(localStorage), await caches.keys(), (await indexedDB.databases()).length, (await navigator.serviceWorker.getRegistrations()).length, 'done'); })()");
+    try h.waitFor("String(log.at(-1))");
+    try h.expect("log.join()", "after,after,0,0,done");
+}
+
+test "stored values survive, in order, and damage to them is harmless" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("<p>x", 100, 100);
+    const vm = h.engine.vm;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    vm.enterNative();
+    h.engine.enter(h.engine.top.?);
+    const v = try vm.evaluate("var o = { a: [1, , 2.5, 'x', '\\u4f60'], d: new Date(5), r: /x/g, m: new Map([[1, new Set([2])]]), b: new Uint16Array([1, 2]).subarray(1), v: new DataView(new ArrayBuffer(9), 1, 4), n: -5n, e: new TypeError('m'), o: Object('s'), f: new Blob(['blob'], { type: 'a/b' }) }; o.self = o; o", "test");
+    const good = try serialize.encode(vm, a, v);
+    const back = (try serialize.decode(vm, good)).?;
+    try std.testing.expectEqualStrings(try h.engine.describe(v, 0), try h.engine.describe(back, 0));
+    try std.testing.expectEqualSlices(u8, good, try serialize.encode(vm, a, back));
+
+    const ordered = [_][]const u8{ "-Infinity", "-2", "-0.5", "0", "1e-300", "1", "Infinity", "new Date(-1)", "new Date(1)", "''", "'\\0'", "'a'", "'a\\0'", "'ab'", "'\\x7e'", "'\\x7f'", "'\\u407e'", "'\\u407f'", "'\\ud800'", "'\\uffff'", "new ArrayBuffer(0)", "new Uint8Array([0]).buffer", "new Uint8Array([255]).buffer", "[]", "[1]", "[1, 1]", "['']", "[[]]" };
+    var last: []const u8 = "";
+    for (ordered) |code| {
+        var out: std.ArrayList(u8) = .empty;
+        try serialize.encodeKey(vm, a, &out, try vm.evaluate(code, "test"));
+        try std.testing.expect(std.mem.lessThan(u8, last, out.items));
+        last = out.items;
+        var again: std.ArrayList(u8) = .empty;
+        try serialize.encodeKey(vm, a, &again, (try serialize.decodeKey(vm, out.items)).?);
+        try std.testing.expectEqualSlices(u8, out.items, again.items);
+    }
+
+    var random: std.Random.DefaultPrng = .init(3);
+    const r = random.random();
+    for (0..20000) |i| {
+        const from = if (i % 2 == 0) good else last;
+        const bad = try gpa.dupe(u8, from);
+        defer gpa.free(bad);
+        for (0..r.intRangeAtMost(usize, 1, 5)) |_| bad[r.uintLessThan(usize, bad.len)] = if (r.boolean()) r.int(u8) else r.uintLessThan(u8, 24);
+        const cut = bad[0..if (r.boolean()) bad.len else r.uintLessThan(usize, bad.len)];
+        _ = (if (i % 2 == 0) serialize.decode(vm, cut) else serialize.decodeKey(vm, cut)) catch |err| if (err != error.JsException) return err;
+    }
 }
 
 test "service workers behave like in other browsers" {
@@ -1253,7 +1457,7 @@ test "service workers behave like in other browsers" {
         \\  while (reg.active?.state !== "activated") await wait();
         \\  const frame = async (u) => { const f = document.createElement("iframe"); f.src = u; await new Promise((r) => { f.onload = r; document.body.append(f); }); return f; };
         \\  const f = await frame("../live/"); f.remove(); const inner = await frame("../hostile/");
-        \\  tried.push(await (await inner.contentWindow.fetch("steal?url=" + encodeURIComponent("http://localhost:" + location.port + "/foreign.js"))).text());
+        \\  tried.push(await (await inner.contentWindow.fetch("steal?url=" + encodeURIComponent("http://localhost:" + location.port + "/moved.js"))).text());
         \\  addEventListener("message", (e) => tried.push(e.data));
         \\  tried.push(await inner.contentWindow.fetch("file").then((r) => "read " + r.status, (e) => e.name));
         \\  for (const u of ["file", "forged", "headers"]) { const x = await frame("../hostile/" + u); await wait(); try { tried.push(u + " " + x.contentDocument?.title); } catch (e) { tried.push(e.name); } }
@@ -1467,4 +1671,206 @@ test "requests to other origins ask first" {
         try io.sleep(.fromMilliseconds(2), .awake);
     }
     try h.expect("log.join()", "GET,TypeError,PUT,TypeError,GET,TypeError,TypeError,TypeError,PUT,TypeError,done");
+}
+
+test "moving images repaint only while they are in view" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const file = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/images/slow.gif", gpa, .unlimited);
+    defer gpa.free(file);
+    var buf: [4096]u8 = undefined;
+    const url = try std.fmt.allocPrint(gpa, "data:image/gif;base64,{s}", .{std.base64.standard.Encoder.encode(&buf, file)});
+    defer gpa.free(url);
+    const html = try std.fmt.allocPrint(gpa,
+        \\<!doctype html><body style="margin:0"><style>div{{width:8px;height:8px}}img{{display:block}}</style><img id=i src="{0s}"><div style="background:url({0s})"></div>
+        \\<div style="background:image-set('none.png' type('image/x-none'), '{0s}' type('image/gif'), 'none.png' 1x, 'none.png' type('image/x-none'))"></div><picture><source type="image/x-none" srcset="none.png"><source type="image/webp" srcset="{0s}"><img></picture>
+    , .{url});
+    defer gpa.free(html);
+    const page = try h.open(html, 8, 32);
+    const engine = h.engine;
+    var pixels: [8 * 32]u32 = @splat(0);
+    var canvas: Canvas = .init(&pixels, 8, 32);
+    var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 1, .stage = engine.stage.begin(engine.now()) };
+    try painter.document(page.tree);
+    for ([_]usize{ 0, 8, 16, 24 }) |y| try std.testing.expectEqual(0xFFFF0000, pixels[y * 8]);
+    try std.testing.expect(engine.timeout().? > 50_000);
+    try std.testing.expect(!engine.stage.hasNews(engine.now()));
+
+    for (engine.stage.shown.items) |a| {
+        a.started -= 60_000;
+        a.seek(engine.now());
+        a.due = engine.now();
+    }
+    try engine.turn();
+    try std.testing.expect(page.has_new_frame);
+    try std.testing.expect(engine.stage.next() == null);
+    painter.stage = engine.stage.begin(engine.now());
+    try painter.document(page.tree);
+    for ([_]usize{ 0, 8, 16, 24 }) |y| try std.testing.expectEqual(0xFF0000FF, pixels[y * 8]);
+    try std.testing.expect(engine.timeout().? > 50_000);
+    try h.expect("var c = document.createElement('canvas').getContext('2d'); c.drawImage(i, 0, 0); c.getImageData(1, 1, 1, 1).data.join()", "255,0,0,255");
+
+    painter.y = -100;
+    painter.stage = engine.stage.begin(engine.now());
+    try painter.document(page.tree);
+    try std.testing.expectEqual(null, engine.stage.next());
+}
+
+const SocketServer = @import("../net/socket_server.zig");
+
+test "web sockets and event streams behave like in other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    h.engine.quiet = true;
+    var server: SocketServer = undefined;
+    try server.start(gpa, io, "testdata/sockets", 0);
+    defer server.stop();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/index.html", .{server.port()});
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    try h.waitFor("String(log.at(-1))");
+    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/sockets/expected.txt", gpa, .limited(1 << 18));
+    defer gpa.free(wanted);
+    try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
+}
+
+fn waitForSocketServer(h: ?*Harness, server: *SocketServer, wanted: []const u8) !void {
+    for (0..2000) |_| {
+        if (h) |x| try x.settle();
+        server.mutex.lockUncancelable(io);
+        defer server.mutex.unlock(io);
+        if (std.mem.eql(u8, server.last_buffer[0..server.last_len], wanted)) {
+            server.last_len = 0;
+            return;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.NeverSeen;
+}
+
+test "web sockets are limited, and close when their page goes away" {
+    const h = try Harness.init();
+    var is_open = true;
+    defer if (is_open) h.deinit();
+    var server: SocketServer = undefined;
+    try server.start(gpa, io, "testdata/sockets", 0);
+    defer server.stop();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/frame.html", .{server.port()});
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    try h.waitFor("s.readyState === 1 ? 'done' : ''");
+    try std.testing.expectEqual(1, h.engine.channels.list.items.len);
+    try h.load(.{ .url = url });
+    try waitForSocketServer(h, &server, "88:03e9 end");
+
+    _ = try h.eval(
+        \\var log = [], watch = (s) => new Promise((r) => { s.onerror = () => log.push("error"); s.onclose = (e) => { log.push(e.code, e.wasClean); r(); }; });
+        \\const huge = new WebSocket("/huge"); watch(huge).then(() => log.push("done"));
+    );
+    try h.waitFor("String(log.at(-1))");
+    try h.expect("log.join()", "error,1006,false,done");
+    try waitForSocketServer(h, &server, "88:03f1 end");
+
+    _ = try h.eval(
+        \\log = []; const many = Array.from({ length: 300 }, () => new WebSocket("/raw")); let refused = 0, opened = 0;
+        \\for (const x of many) { x.onclose = () => refused++; x.onopen = () => { if (++opened === 254) log.push("done"); }; }
+    );
+    try h.waitFor("String(log.at(-1))");
+    try h.expect("[opened, refused].join()", "254,46");
+    _ = try h.eval("for (const x of many) x.close(); s.close(3000)");
+    try h.waitFor("s.readyState === 3 && many.every((x) => x.readyState === 3) ? 'done' : ''");
+    try std.testing.expectEqual(0, h.engine.channels.list.items.len);
+
+    _ = try h.eval("var w = new WebSocket('/raw'), slow = new EventSource('/events/endless'), stuck = new WebSocket('/silent')");
+    try h.waitFor("w.readyState === 1 && slow.readyState === 1 ? 'done' : ''");
+    server.last_len = 0;
+    h.deinit();
+    is_open = false;
+    try waitForSocketServer(null, &server, "88:03e9 end");
+}
+
+test "secure pages do not open insecure sockets, and none read files" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var server: SocketServer = undefined;
+    try server.start(gpa, io, "testdata/sockets", 0);
+    defer server.stop();
+    const page = try h.open("<iframe id=f></iframe>", 100, 100);
+    page.origin_url = "https://example.com/";
+    const code = try std.fmt.allocPrint(gpa,
+        \\var log = [], open = (W, u) => {{ try {{ return new W(u); }} catch (e) {{ log.push(e.name); }} }};
+        \\open(WebSocket, "ws://example.com/"); open(f.contentWindow.WebSocket, "ws://127.example.com/"); open(WebSocket, "ws://[::2]/");
+        \\const own = open(WebSocket, "ws://127.0.0.1:{d}/headers"), file = open(EventSource, "file:///etc/passwd"), plain = open(EventSource, "http://example.com/");
+        \\own.onmessage = (e) => log.push("opened"); file.onerror = () => log.push("file " + file.readyState); plain.onerror = () => {{ log.push("plain " + plain.readyState); }};
+    , .{server.port()});
+    defer gpa.free(code);
+    _ = try h.eval(code);
+    try h.waitFor("log.length === 6 ? 'done' : ''");
+    try h.expect("log.sort().join()", "SecurityError,SecurityError,SecurityError,file 2,opened,plain 2");
+}
+
+fn expectConsole(h: *Harness, path: []const u8, wanted: []const u8) !void {
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    defer gpa.free(source);
+    const html = try std.mem.concat(gpa, u8, &.{ "<!doctype html><script>const said=[];console.log=(...a)=>said.push(a.map(String).join(' '))</script>", source });
+    defer gpa.free(html);
+    _ = try h.open(html, 1000, 800);
+    try h.expect("said.join(String.fromCharCode(10))", wanted);
+}
+
+test "ElementInternals behaves like in other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    try expectConsole(h, "testdata/internals.html", @embedFile("internals.txt"));
+}
+
+test "form validation behaves like in other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    try expectConsole(h, "testdata/validation.html", @embedFile("validation.txt"));
+}
+
+test "TextDecoder behaves like in other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    try expectConsole(h, "testdata/decoder.html", @embedFile("decoder.txt"));
+    try h.expect("new TextDecoder('utf-16le').decode(new Uint16Array([60, 98, 62]))", "<b>");
+}
+
+test "points on the page map to places in the text" {
+    const h = try Harness.init();
+    defer h.deinit();
+    try expectConsole(h, "testdata/caret.html", @embedFile("caret.txt"));
+}
+
+test "a captured pointer reports to its element" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<!doctype html><style>body{margin:0}div{width:50px;height:50px}</style><div id=a></div><div id=b></div>
+        \\<script>const log=[];const mid=id=>{const r=document.getElementById(id).getBoundingClientRect();return [r.x+25,r.y+25].join()};
+        \\for(const n of [a,b])for(const t of ['pointerdown','pointermove','pointerup','gotpointercapture','lostpointercapture'])n.addEventListener(t,e=>{log.push(n.id+t.slice(-6)+e.pointerId+e.pointerType);if(t=='pointerdown')n.setPointerCapture(e.pointerId)})</script>
+    , 400, 300);
+    try h.at("a");
+    try h.input.press(.left);
+    try h.input.move(25, 75);
+    try h.expect("a.hasPointerCapture(1)+log.join()", "trueaermove1mouse,aerdown1mouse,aapture1mouse,aermove1mouse");
+    _ = try h.eval("log.length=0");
+    try h.input.release(.left);
+    try h.input.move(25, 80);
+    try h.expect("a.hasPointerCapture(1)+log.join()", "falseanterup1mouse,aapture1mouse,bermove1mouse");
+}
+
+test "clicking a label reaches a custom control and nested rules style it" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<!doctype html><style>x-f{display:block;width:50px;height:20px;&:state(on){color:rgb(1, 2, 3)}}</style><form id=f><label id=l>name <x-f id=x name=q></x-f></label><fieldset disabled><x-f id=y></x-f></fieldset></form>
+        \\<script>const log=[];const mid=id=>{const r=document.getElementById(id).getBoundingClientRect();return [r.x+5,r.y+5].join()};
+        \\customElements.define('x-f',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals();this.onclick=e=>{log.push(this.id+e.isTrusted);this.i.setFormValue('v');this.i.states.add('on')}}})</script>
+    , 400, 300);
+    try h.click("l");
+    try h.expect("log.join()+new URLSearchParams(new FormData(f))+getComputedStyle(x).color", "xtrueq=vrgb(1, 2, 3)");
+    try h.click("y");
+    try h.expect("log.join()", "");
 }

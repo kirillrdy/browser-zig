@@ -127,6 +127,7 @@ pub fn parse(a: Allocator, raw: []const u8, base: ?[]const u8) Allocator.Error!?
     }
     if (authority.len == 0 and defaultPort(u.scheme) != null) return null;
     if (std.mem.findAny(u8, authority, " <>^|%#?") != null) return null;
+    if (std.mem.findAny(u8, authority, "[]") != null and (authority[0] != '[' or authority.len < 4 or std.mem.findAny(u8, authority[1 .. authority.len - 1], "[]") != null or authority[authority.len - 1] != ']')) return null;
     u.host = try std.ascii.allocLowerString(a, authority);
     u.path = if (special or end < rest.len) try normalize(a, if (end < rest.len) rest[end..] else "/") else "";
     return u;

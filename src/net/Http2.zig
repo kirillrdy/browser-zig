@@ -8,7 +8,7 @@ const Http2 = @This();
 
 pub const Error = error{ Canceled, OutOfMemory, ConnectionLost, Http2Refused, Http2StreamReset, Http2ProtocolError, StreamTooLong };
 
-pub const Reply = struct { status: u16, headers: []const Header, body: []const u8 };
+pub const Reply = struct { status: u16, headers: []const Header, body: []const u8, is_complete: bool = false, is_cached: bool = false, requested: i64 = 0, received: i64 = 0 };
 
 pub const max_frame = 16384;
 const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";

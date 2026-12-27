@@ -358,7 +358,8 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
         } else try l.independent(item, 0, 0, area_width, content, null);
         const left = across.start + (column_gap + across.between) * @as(f32, @floatFromInt(c.column)) + sum(widths[0..c.column]);
         const top = down.start + (row_gap + down.between) * @as(f32, @floatFromInt(c.row)) + sum(heights[0..c.row]);
-        item.x = x + left + Layout.alignItem(&.{ .align_items = justifyOf(s, item.style) }, &.{ .box = item, .edges = edges, .margins = margins, .base = 0, .min = 0, .max = 0, .main_extra = 0, .cross_extra = 0, .ignore_self = true }, false, area_width);
+        const across_at = if (s.is_rtl) width - left - area_width else left;
+        item.x = x + across_at + Layout.alignItem(&.{ .align_items = justifyOf(s, item.style), .is_rtl = s.is_rtl }, &.{ .box = item, .edges = edges, .margins = margins, .base = 0, .min = 0, .max = 0, .main_extra = 0, .cross_extra = 0, .ignore_self = true }, false, area_width);
         item.y = y + top + Layout.alignItem(s, &as_item, true, area_height);
         l.shift(item, area_width);
         l.base = null;
@@ -370,8 +371,10 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
         var area: Box.Area = .{};
         if (columns.start) |start| if (start < p.columns) {
             const end = @min(start + columns.span, p.columns);
-            c.x = x + across.start + (column_gap + across.between) * @as(f32, @floatFromInt(start)) + sum(widths[0..start]);
-            area.x = .{ c.x, sum(widths[start..end]) + gapsBetween(column_gap, end - start) };
+            const left = across.start + (column_gap + across.between) * @as(f32, @floatFromInt(start)) + sum(widths[0..start]);
+            const wide = sum(widths[start..end]) + gapsBetween(column_gap, end - start);
+            c.x = x + if (s.is_rtl) width - left - wide else left;
+            area.x = .{ c.x, wide };
         };
         if (rows.start) |start| if (start < p.rows) {
             const end = @min(start + rows.span, p.rows);

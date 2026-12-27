@@ -134,18 +134,17 @@ const Declarations = struct {
 };
 
 const other_names = [_][]const u8{
-    "transition",            "transition-property", "transition-duration",   "transition-delay",      "transition-timing-function", "animation",           "animation-name",
-    "animation-duration",    "animation-delay",     "animation-fill-mode",   "will-change",           "background-attachment",      "background-clip",     "background-origin",
-    "clip",                  "clip-path",           "contain",               "container-type",        "content-visibility",         "direction",           "font-variant",
-    "font-feature-settings", "font-stretch",        "hyphens",               "isolation",             "line-break",                 "mask",                "mix-blend-mode",
-    "overflow-anchor",       "page-break-after",    "page-break-inside",     "perspective",           "quotes",                     "resize",              "scroll-behavior",
-    "scroll-snap-type",      "stroke-linecap",      "stroke-linejoin",       "stroke-miterlimit",     "stroke-dashoffset",          "tab-size",            "table-layout",
-    "text-shadow",           "text-rendering",      "touch-action",          "unicode-bidi",          "word-spacing",               "writing-mode",        "zoom",
-    "backface-visibility",   "backdrop-filter",     "caret-color",           "color-scheme",          "columns",                    "column-count",        "column-width",
-    "rotate",                "scale",               "offset",                "paint-order",           "stop-color",                 "stop-opacity",        "vector-effect",
-    "grid",                  "grid-template",       "grid-auto-columns",     "justify-items",         "justify-self",               "list-style-position", "list-style-image",
-    "text-decoration-style", "text-align-last",     "background-position-x", "background-position-y", "object-position",            "overscroll-behavior", "font-kerning",
-    "font-variant-numeric",  "text-size-adjust",    "tap-highlight-color",   "font-smoothing",        "scrollbar-width",
+    "transition",          "transition-property", "transition-duration",   "transition-delay", "transition-timing-function", "animation",             "animation-name",
+    "animation-duration",  "animation-delay",     "animation-fill-mode",   "will-change",      "background-attachment",      "background-clip",       "background-origin",
+    "clip",                "clip-path",           "contain",               "container-type",   "content-visibility",         "font-stretch",          "hyphens",
+    "isolation",           "line-break",          "mask",                  "mix-blend-mode",   "overflow-anchor",            "page-break-after",      "page-break-inside",
+    "perspective",         "quotes",              "resize",                "scroll-behavior",  "scroll-snap-type",           "stroke-linecap",        "stroke-linejoin",
+    "stroke-miterlimit",   "stroke-dashoffset",   "tab-size",              "table-layout",     "text-shadow",                "touch-action",          "word-spacing",
+    "writing-mode",        "zoom",                "backface-visibility",   "backdrop-filter",  "caret-color",                "color-scheme",          "columns",
+    "column-count",        "column-width",        "rotate",                "scale",            "offset",                     "paint-order",           "stop-color",
+    "stop-opacity",        "vector-effect",       "grid",                  "grid-template",    "grid-auto-columns",          "justify-items",         "justify-self",
+    "list-style-position", "list-style-image",    "text-decoration-style", "text-align-last",  "background-position-x",      "background-position-y", "object-position",
+    "overscroll-behavior", "text-size-adjust",    "tap-highlight-color",   "font-smoothing",   "scrollbar-width",
 };
 
 fn isOther(name: []const u8) bool {
@@ -336,11 +335,12 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
     const all = (try page.computedStyle(node)) orelse return "";
     const s = if (before) all.before orelse return "" else if (after) all.after orelse return "" else all.style;
     if (std.mem.startsWith(u8, name, "--")) return css.CustomProperties.get(s.custom, name) orelse "";
-    const property = css.Property.fromName(name) orelse {
+    const logical = css.Property.fromName(name) orelse {
         const defaults = [_][2][]const u8{ .{ "transition-duration", "0s" }, .{ "transition-delay", "0s" }, .{ "transition-property", "all" }, .{ "animation-name", "none" }, .{ "animation-duration", "0s" }, .{ "animation-delay", "0s" }, .{ "will-change", "auto" }, .{ "contain", "none" }, .{ "perspective", "none" }, .{ "clip-path", "none" }, .{ "word-spacing", "0px" }, .{ "tab-size", "8" }, .{ "writing-mode", "horizontal-tb" }, .{ "zoom", "1" }, .{ "container-type", "normal" }, .{ "backdrop-filter", "none" } };
         for (defaults) |d| if (std.mem.eql(u8, d[0], name)) return d[1];
         return "";
     };
+    const property = logical.physical(s.is_rtl);
     const needs_box = switch (property) {
         .width, .height, .margin_top, .margin_right, .margin_bottom, .margin_left, .padding_top, .padding_right, .padding_bottom, .padding_left, .top, .left, .right, .bottom, .margin, .padding, .transform, .line_height => true,
         else => false,
@@ -361,7 +361,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
             .number => |n| px(a, n * s.font_size),
             .px => |v| px(a, v),
         },
-        .text_align => if (s.text_align == .left) "start" else @tagName(s.text_align),
+        .text_align => @tagName(s.text_align),
         .text_decoration, .text_decoration_line => if (s.underline) "underline" else if (s.line_through) "line-through" else if (s.overline) "overline" else "none",
         .text_transform => @tagName(s.text_transform),
         .text_indent => lengthText(a, s.text_indent, "0px"),
@@ -434,7 +434,20 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         .cursor => keyword(a, @tagName(s.cursor)),
         .pointer_events => if (s.pointer_events) "auto" else "none",
         .order => std.fmt.allocPrint(a, "{d}", .{s.order}),
-        .direction => "ltr",
+        .direction => if (s.is_rtl) "rtl" else "ltr",
+        .unicode_bidi => keyword(a, @tagName(s.unicode_bidi)),
+        .font_synthesis => if (s.synthesis.weight and s.synthesis.style) "weight style small-caps" else if (s.synthesis.weight) "weight small-caps" else if (s.synthesis.style) "style small-caps" else "small-caps",
+        .font_synthesis_weight => if (s.synthesis.weight) "auto" else "none",
+        .font_synthesis_style => if (s.synthesis.style) "auto" else "none",
+        .font_variant => s.variant.wholeText(a),
+        .font_variant_ligatures => s.variant.text(a, .ligatures),
+        .font_variant_caps => s.variant.text(a, .caps),
+        .font_variant_numeric => s.variant.text(a, .numeric),
+        .font_variant_east_asian => s.variant.text(a, .east_asian),
+        .font_variant_position => s.variant.text(a, .position),
+        .font_kerning => @tagName(s.variant.kerning),
+        .font_feature_settings => if (s.feature_settings.len == 0) "normal" else s.feature_settings,
+        .text_rendering => if (s.variant.fast) "optimizespeed" else "auto",
         .user_select => if (s.selectable) "auto" else "none",
         .text_anchor => @tagName(s.text_anchor),
         .fill, .stroke => switch (if (property == .fill) s.fill else s.stroke) {

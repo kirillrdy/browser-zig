@@ -76,7 +76,9 @@ pub fn after(vm: *Vm, target: *Node, e: *events.Event, x: Behaviour) Error!void 
                     else => {},
                 }
             }
-            if (!forms.isDisabled(control)) _ = try click(control);
+            if (forms.isDisabled(control)) return;
+            if (Page.focusTarget(control)) |t| try page.setFocus(t);
+            _ = try click(control, e.trusted);
         },
         .summary => {
             const details = n.parent orelse return;
@@ -111,7 +113,7 @@ fn submit(_: *Vm, button: *Node) Error!void {
     try forms.requestSubmit(form, button);
 }
 
-pub fn click(node: *Node) Error!bool {
+pub fn click(node: *Node, is_trusted: bool) Error!bool {
     const page = b.pageOfNode(node);
-    return events.fire(page, try b.wrap(node), "PointerEvent", "click", .{ .bubbles = true, .cancelable = true, .composed = true, .fields = &.{ .{ "view", .object(page.window.?) }, .{ "detail", .int(1) } } });
+    return events.fire(page, try b.wrap(node), "PointerEvent", "click", .{ .bubbles = true, .cancelable = true, .composed = true, .trusted = is_trusted, .fields = &.{ .{ "view", .object(page.window.?) }, .{ "pointerId", .int(-1) } } });
 }

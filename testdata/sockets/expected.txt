@@ -1,0 +1,493 @@
+url ftp://x/ SyntaxError 12 Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. 'ftp' is not allowed.
+url http://[ SyntaxError 12 Failed to construct 'WebSocket': The URL 'http://[' is invalid.
+url ws://x/#a SyntaxError 12 Failed to construct 'WebSocket': The URL contains a fragment identifier ('a'). Fragment identifiers are not allowed in WebSocket URLs.
+url ws://x/# SyntaxError 12 Failed to construct 'WebSocket': The URL contains a fragment identifier (''). Fragment identifiers are not allowed in WebSocket URLs.
+url ws://127.0.0.1:25/ ok ws://127.0.0.1:25/
+url ws://127.0.0.1:6000/ ok ws://127.0.0.1:6000/
+url mailto:x SyntaxError 12 Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. 'mailto' is not allowed.
+protocols ["a","a"] SyntaxError 12 Failed to construct 'WebSocket': The subprotocol 'a' is duplicated.
+protocols ["a","A","a"] SyntaxError 12 Failed to construct 'WebSocket': The subprotocol 'a' is duplicated.
+protocols [""] SyntaxError 12 Failed to construct 'WebSocket': The subprotocol '' is invalid.
+protocols "" SyntaxError 12 Failed to construct 'WebSocket': The subprotocol '' is invalid.
+protocols "a b" SyntaxError 12 Failed to construct 'WebSocket': The subprotocol 'a b' is invalid.
+protocols "a,b" SyntaxError 12 Failed to construct 'WebSocket': The subprotocol 'a,b' is invalid.
+protocols "(" SyntaxError 12 Failed to construct 'WebSocket': The subprotocol '(' is invalid.
+protocols {} SyntaxError 12 Failed to construct 'WebSocket': The subprotocol '[object Object]' is invalid.
+protocols null ok ws://x/
+none TypeError  Failed to construct 'WebSocket': 1 argument required, but only 0 present.
+call TypeError
+url /a?b ok ws://127.0.0.1:PORT/a?b
+2
+url ws:/x.test/y ok ws://x.test/y
+2
+url HTTPS://X.test ok wss://x.test/
+2
+url http://x.test:80/ ok ws://x.test/
+2
+url wss://u:p@x.test:443/%20 é ok wss://u:p@x.test/%20%20%C3%A9
+2
+0,1,2,3,3,1,WebSocket,[object WebSocket],0,1,2,1
+-- /echo
+start 0 blob 0 "" "" ws://127.0.0.1:PORT/echo
+blob
+early InvalidStateError 11 Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.
+open 1   false true false
+11
+70049
+no data TypeError  Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.
+close 1001 InvalidAccessError 15 Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 1001 is neither.
+close 999 InvalidAccessError 15 Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 999 is neither.
+close 2999 InvalidAccessError 15 Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 2999 is neither.
+close 5000 InvalidAccessError 15 Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 5000 is neither.
+close NaN InvalidAccessError 15 Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 0 is neither.
+close x InvalidAccessError 15 Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 0 is neither.
+close 1000 SyntaxError 12 Failed to execute 'close' on 'WebSocket': The close reason must not be greater than 123 UTF-8 bytes.
+close 70000 InvalidAccessError 15 Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. 65535 is neither.
+message 1 "héllo 😀" ws://127.0.0.1:PORT ""  0 true
+message 1 "" ws://127.0.0.1:PORT ""  0 true
+message 1 "�x" ws://127.0.0.1:PORT ""  0 true
+message 1 blob  2,3 ws://127.0.0.1:PORT ""  0 true
+message 1 blob  4,5 ws://127.0.0.1:PORT ""  0 true
+message 1 blob  0,0 ws://127.0.0.1:PORT ""  0 true
+message 1 blob  98,108,111,98 ws://127.0.0.1:PORT ""  0 true
+message 1 "12" ws://127.0.0.1:PORT ""  0 true
+message 1 "[object Object]" ws://127.0.0.1:PORT ""  0 true
+message 1 "null" ws://127.0.0.1:PORT ""  0 true
+message 1 70000 chars ws://127.0.0.1:PORT ""  0 true
+message 1 "end" ws://127.0.0.1:PORT ""  0 true
+closing 2
+4
+close 3 3000 "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé" true CloseEvent 4
+-- /echo
+open 1   false true false
+message 1 buffer 1,2,3 ws://127.0.0.1:PORT ""  0 true
+message 1 buffer  ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+-- /echo
+2
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /echo
+open 1   false true false
+close 3 4001 "é" true CloseEvent 0
+server saw 88:0fa1c3a9 end
+-- /raw
+open 1   false true false
+close 3 1005 "" true CloseEvent 0
+server saw 81:6162 88: end
+-- /raw
+open 1   false true false
+close 3 1000 "both" true CloseEvent 0
+server saw 88:03e8626f7468 end
+-- /echo
+open 1 b  false true false
+close 3 1005 "" true CloseEvent 0
+-- /echo
+open 1 one  false true false
+close 3 1005 "" true CloseEvent 0
+-- /bad/ignored
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/protocol
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/protocol
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/status
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/version
+open 1   false true false
+close 3 1005 "" true CloseEvent 0
+-- /bad/upgrade
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/connection
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/accept
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/twice
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/extension
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /bad/parameter
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /redirect
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /refuse
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /hangup
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- ws://127.0.0.1:3/
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+-- /headers
+open 1   false true false
+message 1 "Host\nConnection: Upgrade\nPragma: no-cache\nCache-Control: no-cache\nUser-Agent\nUpgrade: websocket\nOrigin\nSec-WebSocket-Version: 13\nAccept-Encoding\nAccept-Language\nCookie: plain=1; hidden=2; strict=3; shaken=4\nSec-WebSocket-Key\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\n" ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+-- ws://localhost:PORT/headers
+open 1   false true false
+message 1 "Host\nConnection: Upgrade\nPragma: no-cache\nCache-Control: no-cache\nUser-Agent\nUpgrade: websocket\nOrigin\nSec-WebSocket-Version: 13\nAccept-Encoding\nAccept-Language\nSec-WebSocket-Key\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\n" ws://localhost:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+plain=1; strict=3
+# ping and pong
+-- /raw?8902414289008a01788800
+open 1   false true false
+close 3 1005 "" true CloseEvent 0
+server saw 8a:4142 8a: 88: end
+# fragments
+-- /raw?0101618901700000800162880303e878
+open 1   false true false
+message 1 "ab" ws://127.0.0.1:PORT ""  0 true
+close 3 1000 "x" true CloseEvent 0
+server saw 8a:70 88:03e878 end
+# binary fragments
+-- /raw?0201018001028800
+open 1   false true false
+message 1 blob  1,2 ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+server saw 88: end
+# split character
+-- /raw?0101c38001a98800
+open 1   false true false
+message 1 "é" ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+server saw 88: end
+# bad text
+-- /raw?8101ff8800
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# surrogate
+-- /raw?8103eda080
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# overlong
+-- /raw?8102c080
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# cut off
+-- /raw?8101c3
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# masked
+-- /raw?81810000000061
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# rsv1
+-- /raw?c10161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# rsv2
+-- /raw?a10161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# rsv3
+-- /raw?910161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# opcode 3
+-- /raw?830161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# opcode 11
+-- /raw?8b00
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# continuation first
+-- /raw?800161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# text in text
+-- /raw?010161010162
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# fragmented ping
+-- /raw?090161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# long ping
+-- /raw?897e00800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# close 1 byte
+-- /raw?880103
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# close 999
+-- /raw?880203e7
+open 1   false true false
+close 3 999 "" true CloseEvent 0
+server saw 88:03e7 end
+# close 1004
+-- /raw?880203ec
+open 1   false true false
+close 3 1004 "" true CloseEvent 0
+server saw a complaint end
+# close 1005
+-- /raw?880203ed
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# close 1006
+-- /raw?880203ee
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# close 1012
+-- /raw?880203f4
+open 1   false true false
+close 3 1012 "" true CloseEvent 0
+server saw 88:03f4 end
+# close 1014
+-- /raw?880203f6
+open 1   false true false
+close 3 1014 "" true CloseEvent 0
+server saw 88:03f6 end
+# close 1015
+-- /raw?880203f7
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# close 1016
+-- /raw?880203f8
+open 1   false true false
+close 3 1016 "" true CloseEvent 0
+server saw 88:03f8 end
+# close 2000
+-- /raw?880207d0
+open 1   false true false
+close 3 2000 "" true CloseEvent 0
+server saw 88:07d0 end
+# close 2999
+-- /raw?88020bb7
+open 1   false true false
+close 3 2999 "" true CloseEvent 0
+server saw 88:0bb7 end
+# close 3000
+-- /raw?88020bb8
+open 1   false true false
+close 3 3000 "" true CloseEvent 0
+server saw 88:0bb8 end
+# close 5000
+-- /raw?88021388
+open 1   false true false
+close 3 5000 "" true CloseEvent 0
+server saw 88:1388 end
+# close 65535
+-- /raw?8802ffff
+open 1   false true false
+close 3 65535 "" true CloseEvent 0
+server saw 88:ffff end
+# close reason not utf-8
+-- /raw?880303e8ff
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# close with text after
+-- /raw?880203e8810161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw 88:03e8 end
+# length not minimal
+-- /raw?817e000161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# length 64 not minimal
+-- /raw?817f000000000000000161
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# length high bit
+-- /raw?817f8000000000000001
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+# ping length 126
+-- /raw?897e007e000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+open 1   false true false
+error 3 Event false
+close 3 1006 "" false CloseEvent 0
+server saw a complaint end
+-- /drop
+open 1   false true false
+message 1 "last words" ws://127.0.0.1:PORT ""  0 true
+close 3 1006 "" false CloseEvent 0
+-- /many
+3000 true
+3
+-- /big
+open 1   false true false
+message 1 5242880 chars ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+open
+-- /packed?
+open 1  permessage-deflate false true false
+message 1 "35" ws://127.0.0.1:PORT ""  0 true
+message 1 "hello hello hello hello hello hello" ws://127.0.0.1:PORT ""  0 true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "é" ws://127.0.0.1:PORT ""  0 true
+message 1 blob  0,0,0 ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+-- /packed?;%20client_no_context_takeover
+open 1  permessage-deflate; client_no_context_takeover false true false
+message 1 "35" ws://127.0.0.1:PORT ""  0 true
+message 1 "hello hello hello hello hello hello" ws://127.0.0.1:PORT ""  0 true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "é" ws://127.0.0.1:PORT ""  0 true
+message 1 blob  0,0,0 ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+-- /packed?;%20server_no_context_takeover;%20client_max_window_bits=9
+open 1  permessage-deflate; server_no_context_takeover; client_max_window_bits=9 false true false
+message 1 "35" ws://127.0.0.1:PORT ""  0 true
+message 1 "hello hello hello hello hello hello" ws://127.0.0.1:PORT ""  0 true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "é" ws://127.0.0.1:PORT ""  0 true
+message 1 blob  0,0,0 ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+-- /packed?;%20server_max_window_bits=10
+open 1  permessage-deflate; server_max_window_bits=10 false true false
+message 1 "35" ws://127.0.0.1:PORT ""  0 true
+message 1 "hello hello hello hello hello hello" ws://127.0.0.1:PORT ""  0 true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "é" ws://127.0.0.1:PORT ""  0 true
+message 1 blob  0,0,0 ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+-- /packed?;%20client_max_window_bits=%228%22
+open 1  permessage-deflate; client_max_window_bits="8" false true false
+message 1 "35" ws://127.0.0.1:PORT ""  0 true
+message 1 "hello hello hello hello hello hello" ws://127.0.0.1:PORT ""  0 true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "15539" ws://127.0.0.1:PORT ""  0 true
+message 1 14739 chars ws://127.0.0.1:PORT ""  0 true
+true
+message 1 "é" ws://127.0.0.1:PORT ""  0 true
+message 1 blob  0,0,0 ws://127.0.0.1:PORT ""  0 true
+close 3 1005 "" true CloseEvent 0
+-- worker
+from worker,b,ws://127.0.0.1:PORT
+1-2
+closed,3001,bye,true
+last é
+-- frame
+open
+server saw 88:03e9 end
+-- /events
+open 1
+message 1 "one" "" http://127.0.0.1:PORT true
+message 1 "two\n three" "" http://127.0.0.1:PORT true
+named 1 "" "" http://127.0.0.1:PORT true
+message 1 "café" "7" http://127.0.0.1:PORT true
+message 1 "x" "" http://127.0.0.1:PORT true
+message 1 "y" "" http://127.0.0.1:PORT true
+message 1 "z" "end" http://127.0.0.1:PORT true
+error 0 Event
+open 1
+message 1 "one" "end" http://127.0.0.1:PORT true
+closed 2
+-- /events/headers
+open 1
+message 1 "text/event-stream no-cache none\nplain=1; hidden=2; strict=3; shaken=4" "last é" http://127.0.0.1:PORT true
+error 0 Event
+open 1
+message 1 "text/event-stream no-cache last é\nplain=1; hidden=2; strict=3; shaken=4" "last é" http://127.0.0.1:PORT true
+closed 2
+-- /events/moved
+open 1
+message 1 "text/event-stream no-cache none\nplain=1; hidden=2; strict=3; shaken=4" "last é" http://127.0.0.1:PORT true
+closed 2
+-- http://localhost:PORT/events/shared
+open 1
+message 1 "shared" "" http://localhost:PORT true
+error 0 Event
+open 1
+message 1 "shared" "" http://localhost:PORT true
+closed 2
+-- http://localhost:PORT/events/shared
+error 2 Event
+-- /events/status
+error 2 Event
+-- /events/type
+error 2 Event
+-- /events/none
+error 2 Event
+-- http://localhost:PORT/events/foreign
+error 2 Event
+-- data:text/event-stream,data: in the URL%0A%0A
+open 1
+message 1 "in the URL" "" null true
+closed 2
+stream http://[ SyntaxError 12 Failed to construct 'EventSource': Cannot open an EventSource to 'http://['. The URL is invalid.
+stream TypeError  Failed to construct 'EventSource': 1 argument required, but only 0 present.
+http://127.0.0.1:PORT/events/endless#x true 0
+2 [object EventSource]
+done

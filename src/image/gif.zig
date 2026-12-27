@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Animation = @import("Animation.zig");
 const Bitmap = @import("png.zig").Bitmap;
 
 pub const Error = error{InvalidGif} || Allocator.Error;
@@ -51,50 +52,136 @@ const Codes = struct {
     }
 };
 
-pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
-    if (!std.mem.startsWith(u8, data, signature)) return error.InvalidGif;
-    var r: Reader = .{ .data = data };
-    const screen = try r.take(13);
-    const shared = try r.palette(screen[10]);
-    var transparent: ?u8 = null;
-    while (true) switch ((try r.take(1))[0]) {
-        0x21 => {
-            const label = (try r.take(1))[0];
-            while (r.block()) |body| {
-                if (label == 0xf9 and body.len >= 4) transparent = if (body[0] & 1 != 0) body[3] else null;
-            }
-        },
-        0x2c => break,
-        else => return error.InvalidGif,
-    };
+pub const Source = struct {
+    colors: []const u8,
+    transparent: ?u8,
+    interlaced: bool,
+    data: []const u8,
 
-    const frame = try r.take(9);
-    const left: usize = std.mem.readInt(u16, frame[0..2], .little);
-    const top: usize = std.mem.readInt(u16, frame[2..4], .little);
-    const width: usize = std.mem.readInt(u16, frame[4..6], .little);
-    const height: usize = std.mem.readInt(u16, frame[6..8], .little);
-    const full_width = @max(left + width, std.mem.readInt(u16, screen[6..8], .little));
-    const full_height = @max(top + height, std.mem.readInt(u16, screen[8..10], .little));
-    if (width == 0 or height == 0 or full_width * full_height > max_pixels) return error.InvalidGif;
+    pub fn decode(s: Source, gpa: Allocator, width: usize, height: usize) Error![]u32 {
+        if (width == 0 or height == 0 or width * height > max_pixels) return error.InvalidGif;
+        var palette: [256]u32 = @splat(0xFF000000);
+        for (palette[0 .. s.colors.len / 3], 0..) |*p, i| p.* |= std.mem.readInt(u24, s.colors[i * 3 ..][0..3], .big);
+        if (s.transparent) |i| palette[i] = 0;
 
-    const colors = try r.palette(frame[8]) orelse shared orelse &.{};
-    var palette: [256]u32 = @splat(0xFF000000);
-    for (palette[0 .. colors.len / 3], 0..) |*p, i| p.* |= std.mem.readInt(u24, colors[i * 3 ..][0..3], .big);
-    if (transparent) |i| palette[i] = 0;
-
-    const indices = try gpa.alloc(u8, width * height);
-    defer gpa.free(indices);
-    const len = try unpack(&r, indices);
-
-    const pixels = try gpa.alloc(u32, full_width * full_height);
-    @memset(pixels, 0);
-    var rows: Rows = .{ .height = height, .step = if (frame[8] & 0x40 != 0) 8 else 1, .interlaced = frame[8] & 0x40 != 0 };
-    var row = std.mem.window(u8, indices[0..len], width, width);
-    while (row.next()) |line| {
-        const start = (top + rows.next()) * full_width + left;
-        for (pixels[start..][0..line.len], line) |*p, i| p.* = palette[i];
+        const pixels = try gpa.alloc(u32, width * height);
+        errdefer gpa.free(pixels);
+        @memset(pixels, 0);
+        const indices = try gpa.alloc(u8, width * height);
+        defer gpa.free(indices);
+        var r: Reader = .{ .data = s.data };
+        const len = try unpack(&r, indices);
+        var rows: Rows = .{ .height = height, .step = if (s.interlaced) 8 else 1, .interlaced = s.interlaced };
+        var row = std.mem.window(u8, indices[0..len], width, width);
+        while (row.next()) |line| {
+            for (pixels[rows.next() * width ..][0..line.len], line) |*p, i| p.* = palette[i];
+        }
+        return pixels;
     }
-    return .{ .width = @intCast(full_width), .height = @intCast(full_height), .pixels = pixels };
+};
+
+const Movie = struct {
+    r: Reader,
+    width: u32,
+    height: u32,
+    shared: ?[]const u8,
+    plays: ?u32 = 1,
+
+    fn init(data: []const u8) error{InvalidGif}!Movie {
+        if (!std.mem.startsWith(u8, data, signature)) return error.InvalidGif;
+        var r: Reader = .{ .data = data };
+        const screen = try r.take(13);
+        return .{
+            .width = std.mem.readInt(u16, screen[6..8], .little),
+            .height = std.mem.readInt(u16, screen[8..10], .little),
+            .shared = try r.palette(screen[10]),
+            .r = r,
+        };
+    }
+
+    fn next(m: *Movie) error{InvalidGif}!struct { Animation.Frame, Source } {
+        const r = &m.r;
+        var control: [4]u8 = @splat(0);
+        while (true) switch ((try r.take(1))[0]) {
+            0x21 => {
+                const label = (try r.take(1))[0];
+                var has_loops = false;
+                while (r.block()) |body| {
+                    if (label == 0xf9 and body.len >= 4) control = body[0..4].*;
+                    if (label != 0xff) continue;
+                    if (has_loops and body.len >= 3 and body[0] == 1) m.repeat(std.mem.readInt(u16, body[1..3], .little));
+                    if (std.mem.eql(u8, body, "NETSCAPE2.0") or std.mem.eql(u8, body, "ANIMEXTS1.0")) has_loops = true;
+                }
+            },
+            0x2c => break,
+            else => return error.InvalidGif,
+        };
+        const place = try r.take(9);
+        const frame: Animation.Frame = .{
+            .left = std.mem.readInt(u16, place[0..2], .little),
+            .top = std.mem.readInt(u16, place[2..4], .little),
+            .width = std.mem.readInt(u16, place[4..6], .little),
+            .height = std.mem.readInt(u16, place[6..8], .little),
+            .delay = @as(u32, std.mem.readInt(u16, control[1..3], .little)) * 10,
+            .disposal = switch (control[0] >> 2 & 7) {
+                2 => .background,
+                3 => .previous,
+                else => .keep,
+            },
+            .blends = control[0] & 1 != 0,
+        };
+        const colors = try r.palette(place[8]) orelse m.shared orelse &.{};
+        const source: Source = .{
+            .colors = colors,
+            .transparent = if (control[0] & 1 != 0) control[3] else null,
+            .interlaced = place[8] & 0x40 != 0,
+            .data = r.data[r.at..],
+        };
+        return .{ frame, source };
+    }
+
+    fn repeat(m: *Movie, count: u16) void {
+        m.plays = if (count == 0) null else @as(u32, count) + 1;
+    }
+
+    fn skipImage(m: *Movie) error{InvalidGif}!void {
+        _ = try m.r.take(1);
+        while (m.r.block()) |_| {}
+    }
+
+    fn widen(m: *Movie, first: Animation.Frame) error{InvalidGif}!void {
+        m.width = @max(m.width, first.left + first.width);
+        m.height = @max(m.height, first.top + first.height);
+        if (first.width == 0 or first.height == 0 or @as(u64, m.width) * m.height > max_pixels) return error.InvalidGif;
+    }
+};
+
+pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
+    var m: Movie = try .init(data);
+    const frame, const source = try m.next();
+    try m.widen(frame);
+    const pixels = try source.decode(gpa, frame.width, frame.height);
+    if (frame.width == m.width and frame.height == m.height) return .{ .width = m.width, .height = m.height, .pixels = pixels };
+    defer gpa.free(pixels);
+    const all = try gpa.alloc(u32, @as(usize, m.width) * m.height);
+    @memset(all, 0);
+    const bitmap: Bitmap = .{ .width = m.width, .height = m.height, .pixels = all };
+    frame.place(bitmap, pixels);
+    return bitmap;
+}
+
+pub fn animation(arena: Allocator, data: []const u8) Allocator.Error!?Animation {
+    var m = Movie.init(data) catch return null;
+    var frames: std.ArrayList(Animation.Frame) = .empty;
+    var sources: std.ArrayList(Source) = .empty;
+    while (frames.items.len < Animation.max_frames) {
+        const frame, const source = m.next() catch break;
+        if (frames.items.len == 0) m.widen(frame) catch return null;
+        try frames.append(arena, frame);
+        try sources.append(arena, source);
+        m.skipImage() catch break;
+    }
+    return .init(m.width, m.height, frames.items, .{ .gif = sources.items }, m.plays);
 }
 
 const Rows = struct {

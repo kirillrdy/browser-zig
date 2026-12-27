@@ -54,7 +54,7 @@ fn tryNext(page: *Page, e: *Entry) Error!void {
         const source = e.sources[e.next_source];
         e.next_source += 1;
         switch (source) {
-            .local => |name| if (try page.engine.lib.matchFamily(name, .{ .families = "", .weight = e.weight[0], .italic = e.is_italic })) |face| {
+            .local => |name| if (try page.engine.lib.matchFamily(name, .{ .families = "", .weight = e.weight[0], .italic = e.is_italic, .allowed = .{} })) |face| {
                 e.local = face;
                 return finish(page, e);
             },

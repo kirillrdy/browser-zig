@@ -3,3 +3,6 @@ bold.woff, mono.woff: Overpass and Overpass Mono, Copyright 2016 Red Hat, Inc.
 
 These fonts are licensed under the SIL Open Font License, Version 1.1:
 https://openfontlicense.org
+
+outlines.otf was made for these tests, and may be used without restriction.
+shapes.ttf was made for these tests, and may be used without restriction.

@@ -950,6 +950,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
         try method(vm, page, i, "getSelection", getSelection, 0, 0);
     }
     try method(vm, page, .Document, "createRange", range.createRange, 0, 0);
+    try method(vm, page, .Document, "caretRangeFromPoint", @import("caret.zig").rangeFromPoint, 0, 0);
     try method(vm, page, .Element, "matches", matchesSelector, 1, 0);
     try method(vm, page, .Element, "webkitMatchesSelector", matchesSelector, 1, 0);
     try method(vm, page, .Element, "closest", closest, 1, 0);

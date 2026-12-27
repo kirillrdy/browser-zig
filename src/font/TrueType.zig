@@ -1,9 +1,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Outline = @import("Outline.zig");
-const Cff2 = @import("Cff2.zig");
+const Cff = @import("Cff.zig");
 const Gvar = @import("Gvar.zig");
-const Gpos = @import("Gpos.zig");
+const Variations = @import("Variations.zig");
 const EmbeddedBitmaps = @import("EmbeddedBitmaps.zig");
 
 const TrueType = @This();
@@ -12,14 +12,16 @@ data: []const u8,
 directory: Table,
 glyf: Table,
 loca: Table,
-cff2: ?Cff2,
+cff: ?Cff,
 gvar: ?Gvar,
 advances: []const u16 = &.{},
+hvar: Table,
+coordinates: [Variations.max_axes]f32,
 bitmaps: ?EmbeddedBitmaps,
 hmtx: Table,
 kern: Table,
-gpos: ?Gpos,
 cmap: Table,
+is_symbol: bool,
 long_loca: bool,
 glyph_count: u32,
 h_metric_count: u32,
@@ -74,9 +76,10 @@ pub fn init(data: []const u8, options: Options) Error!TrueType {
     const hhea = file.find("hhea") orelse return error.UnsupportedFont;
     const maxp = file.find("maxp") orelse return error.UnsupportedFont;
     const os2 = file.find("OS/2") orelse Table{};
-    const cff2: ?Cff2 = if (file.find("CFF2")) |t| .init(t, axisCoordinates(file, options.weight)) else null;
+    const coordinates = axisCoordinates(file, options.weight);
+    const cff: ?Cff = if (file.find("CFF2") orelse file.find("CFF ")) |t| .init(t, coordinates) else null;
     const locations = file.find("CBLC");
-    if (cff2 == null and locations == null and (file.find("glyf") == null or file.find("loca") == null)) return error.UnsupportedFont;
+    if (cff == null and locations == null and (file.find("glyf") == null or file.find("loca") == null)) return error.UnsupportedFont;
     const upem = head.u16At(18);
     if (upem < 16 or upem > 16384) return error.UnsupportedFont;
     return .{
@@ -84,13 +87,15 @@ pub fn init(data: []const u8, options: Options) Error!TrueType {
         .directory = directory,
         .glyf = file.find("glyf") orelse .{},
         .loca = file.find("loca") orelse .{},
-        .cff2 = cff2,
-        .gvar = if (file.find("gvar")) |t| .init(t, axisCoordinates(file, options.weight)) else null,
+        .cff = cff,
+        .gvar = if (file.find("gvar")) |t| .init(t, coordinates) else null,
+        .hvar = file.find("HVAR") orelse .{},
+        .coordinates = coordinates,
         .bitmaps = if (locations) |t| .{ .locations = t, .data = file.find("CBDT") orelse .{} } else null,
         .hmtx = file.find("hmtx") orelse return error.UnsupportedFont,
         .kern = file.find("kern") orelse .{},
-        .gpos = if (file.find("kern") == null) (if (file.find("GPOS")) |t| Gpos.init(t) else null) else null,
         .cmap = chooseCmap(file.find("cmap") orelse return error.UnsupportedFont) orelse return error.UnsupportedFont,
+        .is_symbol = hasSymbols(file),
         .long_loca = head.u16At(50) != 0,
         .glyph_count = maxp.u16At(4),
         .h_metric_count = @max(1, hhea.u16At(34)),
@@ -125,8 +130,8 @@ pub const Tables = struct {
     }
 };
 
-fn axisCoordinates(file: Tables, weight: f32) [Cff2.max_axes]f32 {
-    var out: [Cff2.max_axes]f32 = @splat(0);
+fn axisCoordinates(file: Tables, weight: f32) [Variations.max_axes]f32 {
+    var out: [Variations.max_axes]f32 = @splat(0);
     const fvar = file.find("fvar") orelse return out;
     var mapping = (file.find("avar") orelse Table{}).from(8);
     for (0..@min(fvar.u16At(8), out.len)) |i| {
@@ -167,10 +172,11 @@ fn chooseCmap(cmap: Table) ?Table {
         const platform = record.u16At(0);
         const encoding = record.u16At(2);
         const unicode = platform == 0 or (platform == 3 and (encoding == 1 or encoding == 10));
-        if (!unicode) continue;
+        const is_symbol = platform == 3 and encoding == 0;
+        if (!unicode and !(is_symbol and best == null)) continue;
         const sub = cmap.from(record.u32At(4));
         switch (sub.u16At(0)) {
-            12 => return sub,
+            12, 13 => return sub,
             4 => best = sub,
             else => {},
         }
@@ -178,9 +184,25 @@ fn chooseCmap(cmap: Table) ?Table {
     return best;
 }
 
+fn hasSymbols(file: Tables) bool {
+    const cmap = file.find("cmap") orelse return false;
+    var found = false;
+    for (0..cmap.u16At(2)) |i| switch (cmap.u32At(4 + i * 8)) {
+        0x3_0000 => found = true,
+        0x3_0001, 0x3_000A, 0...0xFFFF => return false,
+        else => {},
+    };
+    return found;
+}
+
 pub fn glyphIndex(f: *const TrueType, cp: u21) u16 {
+    const glyph = f.mapped(cp);
+    return if (glyph == 0 and f.is_symbol and cp <= 0xFF) f.mapped(0xF000 + cp) else glyph;
+}
+
+fn mapped(f: *const TrueType, cp: u21) u16 {
     const t = f.cmap;
-    if (t.u16At(0) == 12) {
+    if (t.u16At(0) >= 12) {
         var lo: usize = 0;
         var hi: usize = @min(t.u32At(12), t.bytes.len / 12);
         while (lo < hi) {
@@ -191,7 +213,8 @@ pub fn glyphIndex(f: *const TrueType, cp: u21) u16 {
             } else if (cp > group.u32At(4)) {
                 lo = mid + 1;
             } else {
-                return std.math.cast(u16, group.u32At(8) +% (cp - group.u32At(0))) orelse 0;
+                const offset = if (t.u16At(0) == 12) cp - group.u32At(0) else 0;
+                return std.math.cast(u16, group.u32At(8) +% offset) orelse 0;
             }
         }
         return 0;
@@ -216,6 +239,17 @@ pub fn glyphIndex(f: *const TrueType, cp: u21) u16 {
 }
 
 pub fn prepareAdvances(f: *TrueType, gpa: Allocator) Allocator.Error!void {
+    const widths: Variations = .{ .store = f.hvar.from(f.hvar.u32At(4)), .coordinates = f.coordinates };
+    if (f.hvar.bytes.len > 0 and widths.isMoved()) {
+        const map = if (f.hvar.u32At(8) == 0) Table{} else f.hvar.from(f.hvar.u32At(8));
+        const out = try gpa.alloc(u16, @min(f.glyph_count, 0xFFFF));
+        for (out, 0..) |*o, i| {
+            const place = Variations.mapped(map, i);
+            o.* = @round(std.math.clamp(f.advance(@intCast(i)) + widths.delta(place[0], place[1]), 0, 0xFFFF));
+        }
+        f.advances = out;
+        return;
+    }
     const g = if (f.gvar) |*g| g else return;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -260,24 +294,6 @@ pub fn advance(f: *const TrueType, glyph: u16) f32 {
 
 pub fn bitmap(f: *const TrueType, glyph: u16) ?EmbeddedBitmaps.Glyph {
     return if (f.bitmaps) |b| b.find(glyph) else null;
-}
-
-pub fn kerning(f: *const TrueType, left: u16, right: u16) f32 {
-    if (f.gpos) |*g| return g.kerning(left, right);
-    const t = f.kern;
-    if (t.bytes.len < 18 or t.u16At(0) != 0) return 0;
-    if (t.u16At(8) & 0xFF07 != 1) return 0;
-    const key = @as(u32, left) << 16 | right;
-    var lo: usize = 0;
-    var hi: usize = t.u16At(10);
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        const pair = t.from(18 + mid * 6);
-        const k = pair.u32At(0);
-        if (k == key) return @floatFromInt(pair.i16At(4));
-        if (k < key) lo = mid + 1 else hi = mid;
-    }
-    return 0;
 }
 
 const Transform = struct {

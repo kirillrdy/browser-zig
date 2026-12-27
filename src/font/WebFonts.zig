@@ -48,9 +48,12 @@ pub const Entry = struct {
         return false;
     }
 
-    fn face(e: *Entry, lib: *Library, weight: u16) Allocator.Error!?*Face {
-        if (e.local) |f| return f;
-        return if (e.font) |f| try lib.adoptedFace(f, std.math.clamp(weight, e.weight[0], e.weight[1])) else null;
+    fn face(e: *Entry, lib: *Library, request: Library.Request) Allocator.Error!?*Face {
+        const f = e.local orelse try lib.adoptedFace(e.font orelse return null, std.math.clamp(request.weight, e.weight[0], e.weight[1])) orelse return null;
+        return try lib.synthesize(f, .{
+            .weight = request.allowed.weight and request.weight >= 600 and e.weight[1] < 600,
+            .style = request.allowed.style and request.italic and !e.is_italic,
+        });
     }
 };
 
@@ -59,9 +62,10 @@ const Option = union(enum) { group: []const *Entry, system: *Face };
 pub const Selection = struct {
     fonts: *WebFonts,
     options: []const Option,
-    weight: u16,
+    request: Library.Request,
     base: *Face,
     is_plain: bool,
+    id: u64,
 
     pub fn faceFor(s: *const Selection, cp: u21, as_emoji: bool) Allocator.Error!*Face {
         for (s.options) |o| switch (o) {
@@ -73,7 +77,7 @@ pub const Selection = struct {
                     const e = entries[i];
                     if (!e.covers(cp)) continue;
                     if (e.state == .unloaded) try s.fonts.want(e);
-                    const f = try e.face(s.fonts.lib, s.weight) orelse continue;
+                    const f = try e.face(s.fonts.lib, s.request) orelse continue;
                     if (f.font().glyphIndex(cp) != 0) return f;
                 }
             },
@@ -117,7 +121,7 @@ fn build(w: *WebFonts, request: Library.Request) Allocator.Error!?*Selection {
             var i = group.len;
             while (primary == null and i > 0) {
                 i -= 1;
-                if (group[i].covers(' ')) primary = try group[i].face(w.lib, request.weight);
+                if (group[i].covers(' ')) primary = try group[i].face(w.lib, request);
             }
         } else if (try w.lib.matchFamily(family, request)) |f| {
             try options.append(w.arena, .{ .system = f });
@@ -126,9 +130,10 @@ fn build(w: *WebFonts, request: Library.Request) Allocator.Error!?*Selection {
     }
     if (!has_web) return null;
     const last = options.items[options.items.len - 1];
-    if (last != .system) try options.append(w.arena, .{ .system = try w.lib.select(.{ .families = "", .weight = request.weight, .italic = request.italic }) });
+    if (last != .system) try options.append(w.arena, .{ .system = try w.lib.select(.{ .families = "", .weight = request.weight, .italic = request.italic, .allowed = request.allowed }) });
     const s = try w.arena.create(Selection);
-    s.* = .{ .fonts = w, .options = options.items, .weight = request.weight, .base = primary orelse options.items[options.items.len - 1].system, .is_plain = true };
+    w.lib.selection_count += 1;
+    s.* = .{ .fonts = w, .options = options.items, .request = request, .base = primary orelse options.items[options.items.len - 1].system, .is_plain = true, .id = w.lib.selection_count };
     s.is_plain = for (0x20..0x7F) |c| {
         if (!try isPlainAt(s, @intCast(c))) break false;
     } else true;
@@ -145,7 +150,7 @@ fn isPlainAt(s: *const Selection, cp: u21) Allocator.Error!bool {
                 const e = entries[i];
                 if (!e.covers(cp)) continue;
                 if (e.state == .unloaded) return false;
-                const f = try e.face(s.fonts.lib, s.weight) orelse continue;
+                const f = try e.face(s.fonts.lib, s.request) orelse continue;
                 if (f.font().glyphIndex(cp) != 0) return f == s.base;
             }
         },

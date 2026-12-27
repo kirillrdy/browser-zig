@@ -242,7 +242,7 @@ fn bindImports(m: *Module, vm: *Vm) Error!void {
 
 fn linkLarge(m: *Module, vm: *Vm) Error!void {
     const c = try vm.heap.create(bytecode.Closure);
-    c.* = .{ .code = m.code.?, .realm = m.realm, .module = m, .external = m.cells };
+    c.* = .{ .code = m.code.?, .realm = m.realm, .module = m, .external = m.cells.ptr, .upvalue_count = @intCast(m.cells.len) };
     try m.hoist(vm, c);
 }
 

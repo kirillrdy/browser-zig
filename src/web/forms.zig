@@ -7,6 +7,8 @@ const b = @import("bind.zig");
 const events = @import("events.zig");
 const tree = @import("tree.zig");
 const url_parser = @import("url.zig");
+const validation = @import("validation.zig");
+const submission = @import("submission.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Error = b.Error;
@@ -32,16 +34,14 @@ pub fn isTextField(n: *const Node) bool {
 }
 
 pub fn isDisabled(n: *const Node) bool {
-    if (n.attr("disabled") != null) return true;
-    var it = n.parent;
-    while (it) |p| : (it = p.parent) if (p.isTag(.fieldset) and p.attr("disabled") != null) return true;
-    return false;
+    return n.isDisabled();
 }
 
 fn restyle(n: *Node, source: ?Cascade.StateSource) Error!void {
     const page = b.pageOfNode(n);
     if (!n.isConnected()) return;
     try page.cascade.stateChanged(n, source);
+    try validation.changed(n);
     Cascade.markLayout(n);
     page.needs_style = true;
     page.needs_layout = true;
@@ -56,6 +56,18 @@ pub fn setChecked(n: *Node, checked: bool) Error!void {
     };
     state.checked = checked;
     try restyle(n, .checked);
+    if (n.isTag(.input) and inputType(n) == .radio) try groupChanged(n);
+}
+
+fn groupChanged(n: *Node) Error!void {
+    if (!b.pageOfNode(n).cascade.uses_validity) return;
+    const name = n.attr("name") orelse return;
+    const top = n.topmost();
+    var it: ?*Node = top;
+    while (it) |x| : (it = x.following(top)) {
+        if (!x.isTag(.input) or inputType(x) != .radio) continue;
+        if (std.mem.eql(u8, x.attr("name") orelse continue, name)) try validation.changed(x);
+    }
 }
 
 pub fn checkedInGroup(n: *Node) ?*Node {
@@ -71,7 +83,10 @@ pub fn checkedInGroup(n: *Node) ?*Node {
 }
 
 pub fn formOf(n: *Node) ?*Node {
-    if (n.attr("form")) |id| if (findById(n.topmost(), id)) |f| return f;
+    if (n.attr("form")) |id| if (n.isConnected() and !n.isTag(.label)) {
+        const f = findById(n.topmost(), id) orelse return null;
+        return if (f.isTag(.form)) f else null;
+    };
     return n.closest(.form);
 }
 
@@ -85,12 +100,15 @@ pub fn isLabelable(n: *const Node) bool {
     return switch (n.tag() orelse return false) {
         .button, .meter, .output, .progress, .select, .textarea => true,
         .input => inputType(n) != .hidden,
-        else => false,
+        else => n.isCustomControl(),
     };
 }
 
 pub fn labelled(label: *Node) ?*Node {
-    if (label.attr("for")) |id| return findById(label.topmost(), id);
+    if (label.attr("for")) |id| {
+        const n = findById(label.topmost(), id) orelse return null;
+        return if (isLabelable(n)) n else null;
+    }
     var it: ?*Node = label.following(label);
     while (it) |n| : (it = n.following(label)) if (isLabelable(n)) return n;
     return null;
@@ -99,6 +117,9 @@ pub fn labelled(label: *Node) ?*Node {
 pub fn requestSubmit(form: *Node, submitter: ?*Node) Error!void {
     if (!form.isConnected()) return;
     const page = b.pageOfNode(form);
+    const skips_checks = form.attr("novalidate") != null or (if (submitter) |s| s.attr("formnovalidate") != null else false);
+    if (!skips_checks and !try validation.checkForm(form, true)) return;
+    if (!form.isConnected()) return;
     const go = try events.fire(page, try b.wrap(form), "SubmitEvent", "submit", .{ .bubbles = true, .cancelable = true, .fields = &.{.{ "submitter", try b.wrapOptional(submitter) }} });
     if (go) try submit(form, submitter);
 }
@@ -113,47 +134,20 @@ pub fn submit(form: *Node, submitter: ?*Node) Error!void {
     var random: [16]u8 = undefined;
     page.engine.io.random(&random);
     const boundary = try std.fmt.allocPrint(a, "----form{x}", .{&random});
-    var data: std.ArrayList(u8) = .empty;
-    var it: ?*Node = form.following(form);
-    while (it) |n| : (it = n.following(form)) {
-        const name = n.attr("name") orelse continue;
-        if (name.len == 0 or isDisabled(n)) continue;
-        switch (n.tag() orelse continue) {
-            .input => switch (inputType(n)) {
-                .checkbox, .radio => if (!n.isChecked()) continue,
-                .submit, .image, .button, .reset, .file => if (n != submitter) continue,
-                else => {},
-            },
-            .button => if (n != submitter) continue,
-            .select, .textarea => {},
-            else => continue,
-        }
-        const value = try withFullNewlines(a, try valueOf(a, n));
-        if (is_multipart) {
-            try data.print(a, "--{s}\r\nContent-Disposition: form-data; name=\"", .{boundary});
-            for (name) |c| switch (c) {
-                '"', '\r', '\n' => try data.print(a, "%{X:0>2}", .{c}),
-                else => try data.append(a, c),
-            };
-            try data.print(a, "\"\r\n\r\n{s}\r\n", .{value});
-            continue;
-        }
-        if (data.items.len > 0) try data.append(a, '&');
-        try encode(a, &data, name);
-        try data.append(a, '=');
-        try encode(a, &data, value);
-    }
-    if (is_multipart) try data.print(a, "--{s}--\r\n", .{boundary});
+    const vm = page.engine.vm;
+    const entries = (try page.engine.callback(try vm.getNamed(page.prelude, "formEntries"), .undefined, &.{ try b.wrap(form), try b.wrapOptional(submitter) })) orelse return;
+    if (page.detached) return;
+    const data = try submission.encode(vm, entries, if (is_multipart) .multipart else .url, boundary);
     const action = attributeOf(form, submitter, "action", "formaction") orelse "";
     const url = (try url_parser.parse(a, if (action.len == 0) page.url else action, page.base_url)) orelse return;
     const target = page.targetOf(form);
     if (is_post) return target.navigateFrom(page, try url.format(a), .{
-        .body = data.items,
+        .body = data,
         .content_type = if (is_multipart) try std.fmt.allocPrint(a, "multipart/form-data; boundary={s}", .{boundary}) else "application/x-www-form-urlencoded",
     }, false);
     var with_query = url;
     with_query.fragment = "";
-    with_query.query = try std.fmt.allocPrint(a, "?{s}", .{data.items});
+    with_query.query = try std.fmt.allocPrint(a, "?{s}", .{data});
     try target.navigateFrom(page, try with_query.format(a), null, false);
 }
 
@@ -162,34 +156,25 @@ fn attributeOf(form: *const Node, submitter: ?*const Node, name: []const u8, own
     return form.attr(name);
 }
 
-fn withFullNewlines(a: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    if (std.mem.findAny(u8, text, "\r\n") == null) return text;
-    var out: std.ArrayList(u8) = .empty;
-    for (text, 0..) |c, i| switch (c) {
-        '\r' => try out.appendSlice(a, "\r\n"),
-        '\n' => if (i == 0 or text[i - 1] != '\r') try out.appendSlice(a, "\r\n"),
-        else => try out.append(a, c),
-    };
-    return out.items;
-}
-
-fn encode(a: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) std.mem.Allocator.Error!void {
-    for (text) |c| switch (c) {
-        'a'...'z', 'A'...'Z', '0'...'9', '*', '-', '.', '_' => try out.append(a, c),
-        ' ' => try out.append(a, '+'),
-        else => try out.print(a, "%{X:0>2}", .{c}),
-    };
-}
-
 pub fn reset(form: *Node) Error!void {
     const page = b.pageOfNode(form);
     if (!try events.fire(page, try b.wrap(form), "Event", "reset", .{ .bubbles = true, .cancelable = true })) return;
-    var it: ?*Node = form;
-    while (it) |n| : (it = n.following(form)) if (n.state) |s| {
+    _ = tree.enter(form);
+    const top = form.topmost();
+    var it: ?*Node = top;
+    while (it) |n| : (it = n.following(top)) if (n.state) |s| {
+        const owner = if (n.isTag(.option)) n.closest(.select) orelse continue else n;
+        if (n.data != .element or formOf(owner) != form) continue;
+        if (n.isCustomControl()) {
+            try page.engine.reactions.append(page.engine.gpa, .{ .node = n, .kind = .form_reset });
+            continue;
+        }
         s.value = null;
         s.checked = null;
-        if (n.data == .element) try restyle(n, null);
+        s.was_edited = false;
+        try restyle(n, null);
     };
+    try tree.leave(page);
 }
 
 pub fn valueOf(a: std.mem.Allocator, n: *Node) std.mem.Allocator.Error![]const u8 {
@@ -267,6 +252,7 @@ pub fn setValue(n: *Node, value: []const u8) Error!void {
         break :blk copy[0..len];
     } else value;
     if (s.value) |old| if (std.mem.eql(u8, old, cleaned)) return;
+    s.was_edited = false;
     s.value = try page.keep(cleaned);
     const end: u32 = @intCast(utf16Length(cleaned));
     s.selection = .{ end, end };

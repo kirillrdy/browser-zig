@@ -8,6 +8,8 @@ const js = @import("../js/js.zig");
 const Heap = js.Heap;
 const b = @import("bind.zig");
 const events = @import("events.zig");
+const internals = @import("internals.zig");
+const validation = @import("validation.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Object = b.Object;
@@ -18,7 +20,9 @@ const helpers = js.helpers;
 
 pub const Reaction = struct {
     node: *Node,
-    kind: enum { connected, disconnected, attribute, upgrade },
+    kind: enum { connected, disconnected, attribute, upgrade, form_associated, form_disabled, form_reset },
+    form: ?*Node = null,
+    is_disabled: bool = false,
     name: []const u8 = "",
     old: ?[]const u8 = null,
     new: ?[]const u8 = null,
@@ -31,10 +35,17 @@ pub const Definition = struct {
     disconnected: Value,
     attribute_changed: Value,
     observed: []const []const u8,
+    form_associated: Value = .undefined,
+    form_disabled: Value = .undefined,
+    form_reset: Value = .undefined,
+    form_restore: Value = .undefined,
+    is_form_associated: bool = false,
+    disables_internals: bool = false,
+    disables_shadow: bool = false,
     constructing: std.ArrayList(*Node) = .empty,
 
     pub fn trace(d: *Definition, h: *Heap) void {
-        h.markAll(&.{ d.constructor, d.connected, d.disconnected, d.attribute_changed });
+        h.markAll(&.{ d.constructor, d.connected, d.disconnected, d.attribute_changed, d.form_associated, d.form_disabled, d.form_reset, d.form_restore });
     }
 
     fn observes(d: *const Definition, name: []const u8) bool {
@@ -82,13 +93,13 @@ pub const Observer = struct {
 
 const observer_class: js.object.HostClass = .{ .name = "MutationObserver", .trace = Observer.trace, .finalize = Observer.finalize };
 
-fn enter(node: *Node) *Page {
+pub fn enter(node: *Node) *Page {
     const page = b.pageOfNode(node);
     page.engine.tree_depth += 1;
     return page;
 }
 
-fn leave(page: *Page) Error!void {
+pub fn leave(page: *Page) Error!void {
     page.engine.tree_depth -= 1;
     if (page.engine.tree_depth == 0) try flush(page);
 }
@@ -123,6 +134,15 @@ fn run(page: *Page, r: Reaction) Error!void {
         .attribute => if (Vm.isCallable(d.attribute_changed)) {
             _ = try page.engine.callback(d.attribute_changed, this, &.{ try b.text(vm, r.name), try b.optionalText(vm, r.old), try b.optionalText(vm, r.new), .null });
         },
+        .form_associated => if (Vm.isCallable(d.form_associated)) {
+            _ = try page.engine.callback(d.form_associated, this, &.{try b.wrapOptional(r.form)});
+        },
+        .form_disabled => if (Vm.isCallable(d.form_disabled)) {
+            _ = try page.engine.callback(d.form_disabled, this, &.{.boolean(r.is_disabled)});
+        },
+        .form_reset => if (Vm.isCallable(d.form_reset)) {
+            _ = try page.engine.callback(d.form_reset, this, &.{});
+        },
     }
 }
 
@@ -133,6 +153,7 @@ fn upgrade(page: *Page, node: *Node) Error!void {
     const d = page.definitions.get(node.element().?.name) orelse return;
     state.custom = d;
     state.custom_state = .failed;
+    state.is_form_associated = d.is_form_associated;
     try d.constructing.append(page.arena.allocator(), node);
     const depth = d.constructing.items.len;
     const saved = vm.realm;
@@ -141,14 +162,21 @@ fn upgrade(page: *Page, node: *Node) Error!void {
     const result = vm.construct(d.constructor, &.{}, d.constructor);
     if (d.constructing.items.len >= depth) d.constructing.shrinkRetainingCapacity(depth - 1);
     _ = result catch |err| {
+        state.custom_state = .failed;
         if (err != error.JsException) return err;
         return page.engine.report(vm.exception);
     };
     state.custom_state = .upgraded;
     node.dirty.style = true;
     Cascade.markAncestors(node);
+    const joined = if (d.is_form_associated) try internals.join(page, node) else null;
     for (node.element().?.attributes.items) |a| if (d.observes(a.name)) try run(page, .{ .node = node, .kind = .attribute, .name = a.name, .new = a.value });
     if (node.isConnected()) try run(page, .{ .node = node, .kind = .connected });
+    const j = joined orelse return;
+    const own_first = node.attr("disabled") != null;
+    if (j.is_disabled and own_first) try run(page, .{ .node = node, .kind = .form_disabled, .is_disabled = true });
+    if (j.form) |f| try run(page, .{ .node = node, .kind = .form_associated, .form = f });
+    if (j.is_disabled and !own_first) try run(page, .{ .node = node, .kind = .form_disabled, .is_disabled = true });
 }
 
 pub fn createElement(page: *Page, doc: *dom.Document, name: []const u8) Error!*Node {
@@ -173,6 +201,7 @@ pub fn constructElement(vm: *Vm, c: *const Call) Error!Value {
     } else return vm.throwType("Illegal constructor", .{});
     const prototype = try vm.get(c.new_target, vm.name(.prototype));
     if (d.constructing.pop()) |node| {
+        node.state.?.custom_state = .constructing;
         const w = try b.wrap(node);
         if (prototype.isObject()) try w.asObject().setPrototypeRaw(&vm.heap, prototype.asObject());
         return w;
@@ -181,6 +210,8 @@ pub fn constructElement(vm: *Vm, c: *const Call) Error!Value {
     const state = try node.ensureState();
     state.custom = d;
     state.custom_state = .upgraded;
+    state.is_form_associated = d.is_form_associated;
+    if (d.is_form_associated) page.has_custom_controls = true;
     const w = try b.wrap(node);
     if (prototype.isObject()) try w.asObject().setPrototypeRaw(&vm.heap, prototype.asObject());
     return w;
@@ -200,11 +231,14 @@ pub fn define(vm: *Vm, c: *const Call) Error!Value {
     d.* = .{
         .name = name,
         .constructor = constructor,
-        .connected = try vm.getNamed(prototype, "connectedCallback"),
-        .disconnected = try vm.getNamed(prototype, "disconnectedCallback"),
-        .attribute_changed = try vm.getNamed(prototype, "attributeChangedCallback"),
+        .connected = try callbackNamed(vm, prototype, "connectedCallback"),
+        .disconnected = try callbackNamed(vm, prototype, "disconnectedCallback"),
+        .attribute_changed = undefined,
         .observed = &.{},
     };
+    _ = try callbackNamed(vm, prototype, "connectedMoveCallback");
+    _ = try callbackNamed(vm, prototype, "adoptedCallback");
+    d.attribute_changed = try callbackNamed(vm, prototype, "attributeChangedCallback");
     if (Vm.isCallable(d.attribute_changed)) {
         const list = try vm.getNamed(constructor, "observedAttributes");
         if (list.isObject()) {
@@ -213,6 +247,14 @@ pub fn define(vm: *Vm, c: *const Call) Error!Value {
         }
     }
     d.observed = observed.items;
+    try readDisabledFeatures(vm, d, constructor);
+    d.is_form_associated = (try vm.getNamed(constructor, "formAssociated")).truthy();
+    if (d.is_form_associated) {
+        d.form_associated = try callbackNamed(vm, prototype, "formAssociatedCallback");
+        d.form_reset = try callbackNamed(vm, prototype, "formResetCallback");
+        d.form_disabled = try callbackNamed(vm, prototype, "formDisabledCallback");
+        d.form_restore = try callbackNamed(vm, prototype, "formStateRestoreCallback");
+    }
     try page.definitions.put(a, name, d);
     var found: std.ArrayList(*Node) = .empty;
     try collectNamed(b.scratch(vm), page.document.root, name, &found);
@@ -222,6 +264,23 @@ pub fn define(vm: *Vm, c: *const Call) Error!Value {
         _ = page.definition_waiters.remove(name);
     }
     return .undefined;
+}
+
+fn callbackNamed(vm: *Vm, prototype: Value, name: []const u8) Error!Value {
+    const v = try vm.getNamed(prototype, name);
+    if (v == .undefined or Vm.isCallable(v)) return v;
+    return vm.throwType("Failed to execute 'define' on 'CustomElementRegistry': \"{s}\" is not a function", .{name});
+}
+
+fn readDisabledFeatures(vm: *Vm, d: *Definition, constructor: Value) Error!void {
+    const list = try vm.getNamed(constructor, "disabledFeatures");
+    if (!list.isObject()) return;
+    const n = try vm.lengthOf(list.asObject());
+    for (0..@min(n, 100)) |i| {
+        const name = try b.string(vm, try vm.get(list, .int(@intCast(i))));
+        if (std.mem.eql(u8, name, "internals")) d.disables_internals = true;
+        if (std.mem.eql(u8, name, "shadow")) d.disables_shadow = true;
+    }
 }
 
 fn collectNamed(a: Allocator, root: *Node, name: []const u8, out: *std.ArrayList(*Node)) Allocator.Error!void {
@@ -328,6 +387,9 @@ fn adopt(node: *Node, document: *dom.Document) Allocator.Error!void {
     while (it) |n| : (it = n.following(node)) {
         n.document = document;
         if (n.data == .element) if (n.attr("id")) |id| document.noteId(id);
+        if (from != to) if (n.state) |s| {
+            s.controls = null;
+        };
         if (from != to) if (n.wrapper) |w| {
             try to.wrappers.append(to.arena.allocator(), @ptrCast(@alignCast(w)));
             try to.retained.append(to.arena.allocator(), from);
@@ -353,8 +415,10 @@ pub fn changed(page: *Page, parent: *Node) Allocator.Error!void {
 fn connected(page: *Page, node: *Node) Error!void {
     node.dirty.style = true;
     node.dirty.subtree = true;
-    if (!node.isConnected() or !node.document.has_view) return;
+    if (!node.isConnected() or !node.document.has_view) return internals.refreshTree(page, node);
+    try internals.refreshLinked(page, node);
     try connectTree(page, node);
+    if (page.cascade.uses_validity) try page.cascade.stateChanged(node.parent.?, .validity);
 }
 
 fn connectTree(page: *Page, root: *Node) Error!void {
@@ -367,6 +431,7 @@ fn connectTree(page: *Page, root: *Node) Error!void {
             const status = if (n.state) |s| s.custom_state else .none;
             if (status == .upgraded) {
                 try page.engine.reactions.append(page.engine.gpa, .{ .node = n, .kind = .connected });
+                try internals.refresh(page, n);
             } else if (status == .none and page.definitions.contains(e.name)) {
                 try page.engine.reactions.append(page.engine.gpa, .{ .node = n, .kind = .upgrade });
             }
@@ -384,7 +449,10 @@ fn disconnectTree(page: *Page, root: *Node) Error!void {
     while (it) |n| : (it = n.following(root)) {
         const e = n.element() orelse continue;
         n.box = null;
-        if (n.state) |s| if (s.custom_state == .upgraded) try page.engine.reactions.append(page.engine.gpa, .{ .node = n, .kind = .disconnected });
+        if (n.state) |s| if (s.custom_state == .upgraded) {
+            try page.engine.reactions.append(page.engine.gpa, .{ .node = n, .kind = .disconnected });
+            try internals.refresh(page, n);
+        };
         switch (e.tag) {
             .style, .link, .iframe => try loading.elementDisconnected(page, n, root),
             else => {},
@@ -415,7 +483,10 @@ fn detach(node: *Node) Error!void {
     if (slotted) |s| s.dirty.subtree = true;
     try record(parent, .{ .removed = node, .previous = previous, .next = next });
     try changed(page, parent);
-    if (was_connected) try disconnectTree(page, node);
+    if (!was_connected) return internals.refreshTree(page, node);
+    try internals.refreshLinked(page, node);
+    try disconnectTree(page, node);
+    if (page.cascade.uses_validity) try page.cascade.stateChanged(parent, .validity);
 }
 
 pub fn remove(node: *Node) Error!void {
@@ -446,6 +517,7 @@ pub fn setAttribute(node: *Node, name: []const u8, value: ?[]const u8) Error!voi
     if (!same and node.document.has_view) {
         if (node.isConnected()) {
             try page.cascade.attributeChanged(node, name, old, stored);
+            try validation.changed(node);
             page.needs_style = true;
         }
         if (affectsLayout(node)) {
@@ -456,6 +528,7 @@ pub fn setAttribute(node: *Node, name: []const u8, value: ?[]const u8) Error!voi
     }
     if (std.mem.startsWith(u8, name, "on")) try events.attributeHandler(page.engine.vm, node, name, stored);
     if (definitionOf(node)) |d| if (d.observes(name)) try page.engine.reactions.append(page.engine.gpa, .{ .node = node, .kind = .attribute, .name = try b.scratch(page.engine.vm).dupe(u8, name), .old = old, .new = stored });
+    if (!same) try internals.attributeChanged(page, node, name);
     try leave(page);
 }
 
@@ -492,6 +565,7 @@ pub fn setData(node: *Node, data: []const u8) Error!void {
     if (node.parent) |p| if (node.data == .text) {
         if (p.isTag(.style) and p.isConnected()) try page.styleElementChanged(p);
         if (p.isTag(.title)) page.title_changed = true;
+        if (page.cascade.textChanged(p)) page.needs_style = true;
         Cascade.markLayout(p);
         page.needs_layout = true;
     };

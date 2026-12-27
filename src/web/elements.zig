@@ -12,6 +12,7 @@ const helpers = js.helpers;
 const b = @import("bind.zig");
 const url_parser = @import("url.zig");
 const activation = @import("activation.zig");
+const pointer = @import("pointer.zig");
 const events = @import("events.zig");
 const tree = @import("tree.zig");
 const forms = @import("forms.zig");
@@ -202,12 +203,14 @@ fn insertAdjacent(vm: *Vm, c: *const Call) Error!Value {
 
 fn attachShadow(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
+    if (b.pageOfNode(n).definitions.get(n.element().?.name)) |d| if (d.disables_shadow) return b.throwDom(vm, "NotSupportedError", "Failed to execute 'attachShadow' on 'Element': attachShadow() is disabled by disabledFeatures static field.", .{});
     if (n.shadow != null) return b.throwDom(vm, "NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree.", .{});
     const root = try n.document.createNode(.fragment);
     root.host = n;
     n.shadow = root;
     const mode = try b.string(vm, try b.member(vm, c.arg(0), "mode"));
     if (std.mem.eql(u8, mode, "closed")) (try root.ensureState()).closed = true;
+    if (try b.flag(vm, c.arg(0), "delegatesFocus")) (try root.ensureState()).delegates_focus = true;
     const page = b.pageOfNode(n);
     if (n.isConnected()) try tree.changed(page, n);
     n.dirty.subtree = true;
@@ -338,14 +341,14 @@ fn focus(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(n);
     if (c.native().magic == 1) {
         if (n.document.focused == n) try page.setFocus(null);
-    } else if (Page.isFocusable(n)) try page.setFocus(n);
+    } else if (Page.focusTarget(n)) |t| try page.setFocus(t);
     return .undefined;
 }
 
 fn click(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    if (forms.isLabelable(n) and forms.isDisabled(n)) return .undefined;
-    _ = try activation.click(n);
+    if (n.isDisabled()) return .undefined;
+    _ = try activation.click(n, false);
     return .undefined;
 }
 
@@ -436,36 +439,36 @@ fn setReflected(vm: *Vm, c: *const Call) Error!Value {
 }
 
 const reflections = [_]Reflection{
-    .{ "id", "id", .string },                     .{ "className", "class", .string },         .{ "slot", "slot", .string },
-    .{ "title", "title", .string },               .{ "lang", "lang", .string },               .{ "dir", "dir", .string },
-    .{ "hidden", "hidden", .boolean },            .{ "tabIndex", "tabindex", .integer },      .{ "accessKey", "accesskey", .string },
-    .{ "draggable", "draggable", .boolean },      .{ "spellcheck", "spellcheck", .enabled },  .{ "name", "name", .string },
-    .{ "type", "type", .string },                 .{ "src", "src", .url },                    .{ "alt", "alt", .string },
-    .{ "href", "href", .url },                    .{ "rel", "rel", .string },                 .{ "target", "target", .string },
-    .{ "media", "media", .string },               .{ "disabled", "disabled", .boolean },      .{ "required", "required", .boolean },
-    .{ "readOnly", "readonly", .boolean },        .{ "placeholder", "placeholder", .string }, .{ "autofocus", "autofocus", .boolean },
-    .{ "defaultChecked", "checked", .boolean },   .{ "defaultValue", "value", .string },      .{ "multiple", "multiple", .boolean },
-    .{ "htmlFor", "for", .string },               .{ "action", "action", .url },              .{ "method", "method", .string },
-    .{ "colSpan", "colspan", .integer },          .{ "rowSpan", "rowspan", .integer },        .{ "min", "min", .string },
-    .{ "max", "max", .string },                   .{ "step", "step", .string },               .{ "maxLength", "maxlength", .integer },
-    .{ "defer", "defer", .boolean },              .{ "noModule", "nomodule", .boolean },      .{ "crossOrigin", "crossorigin", .string },
-    .{ "integrity", "integrity", .string },       .{ "content", "content", .string },         .{ "open", "open", .boolean },
-    .{ "srcset", "srcset", .string },             .{ "sizes", "sizes", .string },             .{ "loading", "loading", .string },
-    .{ "autocomplete", "autocomplete", .string }, .{ "download", "download", .string },       .{ "label", "label", .string },
-    .{ "defaultSelected", "selected", .boolean }, .{ "size", "size", .integer },              .{ "cols", "cols", .integer },
-    .{ "rows", "rows", .integer },                .{ "start", "start", .integer },            .{ "nonce", "nonce", .string },
-    .{ "charset", "charset", .string },           .{ "enctype", "enctype", .string },         .{ "noValidate", "novalidate", .boolean },
-    .{ "ariaLabel", "aria-label", .string },      .{ "role", "role", .string },               .{ "pattern", "pattern", .string },
-    .{ "scrolling", "scrolling", .string },       .{ "frameBorder", "frameborder", .string }, .{ "httpEquiv", "http-equiv", .string },
-    .{ "align", "align", .string },               .{ "span", "span", .integer },              .{ "wrap", "wrap", .string },
-    .{ "language", "language", .string },         .{ "as", "as", .string },                   .{ "referrerPolicy", "referrerpolicy", .string },
-    .{ "accept", "accept", .string },             .{ "cite", "cite", .string },               .{ "minLength", "minlength", .integer },
+    .{ "id", "id", .string },                         .{ "className", "class", .string },         .{ "slot", "slot", .string },
+    .{ "title", "title", .string },                   .{ "lang", "lang", .string },               .{ "dir", "dir", .string },
+    .{ "hidden", "hidden", .boolean },                .{ "tabIndex", "tabindex", .integer },      .{ "accessKey", "accesskey", .string },
+    .{ "draggable", "draggable", .boolean },          .{ "spellcheck", "spellcheck", .enabled },  .{ "name", "name", .string },
+    .{ "type", "type", .string },                     .{ "src", "src", .url },                    .{ "alt", "alt", .string },
+    .{ "href", "href", .url },                        .{ "rel", "rel", .string },                 .{ "target", "target", .string },
+    .{ "media", "media", .string },                   .{ "disabled", "disabled", .boolean },      .{ "required", "required", .boolean },
+    .{ "readOnly", "readonly", .boolean },            .{ "placeholder", "placeholder", .string }, .{ "autofocus", "autofocus", .boolean },
+    .{ "defaultChecked", "checked", .boolean },       .{ "defaultValue", "value", .string },      .{ "multiple", "multiple", .boolean },
+    .{ "htmlFor", "for", .string },                   .{ "action", "action", .url },              .{ "method", "method", .string },
+    .{ "colSpan", "colspan", .integer },              .{ "rowSpan", "rowspan", .integer },        .{ "min", "min", .string },
+    .{ "max", "max", .string },                       .{ "step", "step", .string },               .{ "maxLength", "maxlength", .integer },
+    .{ "defer", "defer", .boolean },                  .{ "noModule", "nomodule", .boolean },      .{ "crossOrigin", "crossorigin", .string },
+    .{ "integrity", "integrity", .string },           .{ "content", "content", .string },         .{ "open", "open", .boolean },
+    .{ "srcset", "srcset", .string },                 .{ "sizes", "sizes", .string },             .{ "loading", "loading", .string },
+    .{ "autocomplete", "autocomplete", .string },     .{ "download", "download", .string },       .{ "label", "label", .string },
+    .{ "defaultSelected", "selected", .boolean },     .{ "size", "size", .integer },              .{ "cols", "cols", .integer },
+    .{ "rows", "rows", .integer },                    .{ "start", "start", .integer },            .{ "nonce", "nonce", .string },
+    .{ "charset", "charset", .string },               .{ "enctype", "enctype", .string },         .{ "noValidate", "novalidate", .boolean },
+    .{ "pattern", "pattern", .string },               .{ "scrolling", "scrolling", .string },     .{ "frameBorder", "frameborder", .string },
+    .{ "httpEquiv", "http-equiv", .string },          .{ "align", "align", .string },             .{ "span", "span", .integer },
+    .{ "wrap", "wrap", .string },                     .{ "language", "language", .string },       .{ "as", "as", .string },
+    .{ "referrerPolicy", "referrerpolicy", .string }, .{ "accept", "accept", .string },           .{ "cite", "cite", .string },
+    .{ "minLength", "minlength", .integer },
 };
 
 const Wanted = struct { Interface, []const []const u8 };
 
 const wanted = [_]Wanted{
-    .{ .Element, &.{ "id", "className", "slot", "ariaLabel", "role" } },
+    .{ .Element, &.{ "id", "className", "slot" } },
     .{ .HTMLElement, &.{ "title", "lang", "dir", "hidden", "tabIndex", "accessKey", "draggable", "spellcheck", "nonce", "autofocus" } },
     .{ .SVGElement, &.{"tabIndex"} },
     .{ .HTMLAnchorElement, &.{ "href", "rel", "target", "download", "type", "name" } },
@@ -583,9 +586,14 @@ const Listed = enum(u32) { labels, options, selected_options, controls, rows, ce
 
 fn listed(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
+    if (c.native().magic == @backingInt(Listed.controls)) return collections.controls(n);
     return collections.live(n, switch (@as(Listed, @fromBackingInt(c.native().magic))) {
         inline else => |t| @unionInit(collections.Filter, @tagName(t), {}),
     });
+}
+
+fn controlCount(vm: *Vm, c: *const Call) Error!Value {
+    return vm.getNamed(try collections.controls(try b.thisElement(vm, c)), "length");
 }
 
 const Selection = enum(u32) { start, end, direction };
@@ -633,16 +641,6 @@ fn setRangeText(vm: *Vm, c: *const Call) Error!Value {
     const end = if (c.args.len > 2) try vm.toUint32(c.arg(2)) else s.selection[1];
     try forms.setValue(n, try std.mem.concat(b.scratch(vm), u8, &.{ text[0..forms.byteOffset(text, start)], new, text[forms.byteOffset(text, end)..] }));
     return .undefined;
-}
-
-fn validity(vm: *Vm, c: *const Call) Error!Value {
-    const n = try b.thisElement(vm, c);
-    const missing = n.attr("required") != null and (try forms.valueOf(b.scratch(vm), n)).len == 0;
-    if (c.native().magic == 0) return .boolean(!missing);
-    const o = try vm.newObject();
-    try vm.putNamed(o, "valid", .boolean(!missing));
-    try vm.putNamed(o, "valueMissing", .boolean(missing));
-    return .object(o);
 }
 
 fn formAction(vm: *Vm, c: *const Call) Error!Value {
@@ -1027,9 +1025,9 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try method(vm, page, .Element, "scroll", scrollTo, 0, 0);
     try method(vm, page, .Element, "scrollBy", scrollTo, 0, 1);
     try method(vm, page, .Element, "scrollIntoView", scrollIntoView, 0, 0);
-    try method(vm, page, .Element, "setPointerCapture", helpers.returnUndefined, 1, 0);
-    try method(vm, page, .Element, "releasePointerCapture", helpers.returnUndefined, 1, 0);
-    try method(vm, page, .Element, "hasPointerCapture", helpers.returnFalse, 1, 0);
+    try method(vm, page, .Element, "setPointerCapture", pointer.set, 1, 0);
+    try method(vm, page, .Element, "releasePointerCapture", pointer.release, 1, 0);
+    try method(vm, page, .Element, "hasPointerCapture", pointer.has, 1, 0);
     try method(vm, page, .Element, "animate", animate, 1, 0);
     try method(vm, page, .Element, "getAnimations", getAnimations, 0, 0);
     for ([_]Interface{ .HTMLElement, .SVGElement }) |i| {
@@ -1057,13 +1055,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
         try accessor(vm, page, i, "form", getForm, null, 0);
         if (i != .HTMLFieldSetElement) try accessor(vm, page, i, "value", getValue, setValue, 0);
         try accessor(vm, page, i, "labels", listed, null, @backingInt(Listed.labels));
-        try method(vm, page, i, "checkValidity", validity, 0, 0);
-        try method(vm, page, i, "reportValidity", validity, 0, 0);
-        try accessor(vm, page, i, "validity", validity, null, 1);
-        try method(vm, page, i, "setCustomValidity", helpers.returnUndefined, 1, 0);
     }
-    try method(vm, page, .HTMLFormElement, "checkValidity", helpers.returnTrue, 0, 0);
-    try method(vm, page, .HTMLFormElement, "reportValidity", helpers.returnTrue, 0, 0);
     for ([_]Interface{ .HTMLOptionElement, .HTMLLIElement, .HTMLParamElement }) |i| try accessor(vm, page, i, "value", getValue, setValue, 0);
     try accessor(vm, page, .HTMLOptionElement, "form", getForm, null, 0);
     try accessor(vm, page, .HTMLLabelElement, "form", getForm, null, 0);
@@ -1081,7 +1073,9 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try method(vm, page, .HTMLFormElement, "submit", formAction, 0, 0);
     try method(vm, page, .HTMLFormElement, "reset", formAction, 0, 1);
     try method(vm, page, .HTMLFormElement, "requestSubmit", formAction, 0, 2);
-    try accessor(vm, page, .HTMLFormElement, "elements", listed, null, @backingInt(Listed.controls));
+    for ([_]Interface{ .HTMLFormElement, .HTMLFieldSetElement }) |i| try accessor(vm, page, i, "elements", listed, null, @backingInt(Listed.controls));
+    try accessor(vm, page, .HTMLFormElement, "length", controlCount, null, 0);
+    try vm.define(page.prototype(.HTMLFormElement), vm.wellKnown(.iterator), .object(vm.realm.get(.array_values)), .method);
     try accessor(vm, page, .HTMLSelectElement, "options", listed, null, @backingInt(Listed.options));
     try accessor(vm, page, .HTMLSelectElement, "selectedOptions", listed, null, @backingInt(Listed.selected_options));
     try accessor(vm, page, .HTMLSelectElement, "selectedIndex", selectedIndex, setSelectedIndex, 0);

@@ -424,15 +424,32 @@ pub fn caretRect(page: *Page, p: range.Point) Allocator.Error!?Rect {
     const found = try fragmentsOf(page, a, p.node);
     if (found.len == 0) return null;
     const bytes = forms.byteOffset(p.node.data.text.items, p.offset);
-    var best = found[0];
+    var best: ?Found = null;
     var at: usize = 0;
     for (found) |f| if (f.fragment.content == .text) {
         const offset = processedOffset(p.node, f.fragment.origin.style, bytes, true);
-        if (offset < f.fragment.offset) break;
+        if (!isNearer(f.fragment, if (best) |x| x.fragment else null, offset)) continue;
         best = f;
         at = offset;
     };
-    return inFragment(page, best, at);
+    return inFragment(page, best orelse found[0], at);
+}
+
+pub fn isRightToLeft(page: *Page, node: *Node) Allocator.Error!bool {
+    var it: ?*Node = node;
+    while (it) |n| : (it = n.flatParent()) if (n.data == .element) {
+        const computed = (try page.computedStyle(n)) orelse continue;
+        if (computed.style.display != .@"inline") return computed.style.is_rtl;
+    };
+    return false;
+}
+
+fn isNearer(f: *const Fragment, best: ?*const Fragment, offset: usize) bool {
+    if (offset < f.offset) return false;
+    const other = best orelse return true;
+    const later, const earlier = if (f.offset > other.offset) .{ f, other } else .{ other, f };
+    const is_edge = later.offset == offset and earlier.offset + earlier.content.text.len == offset and earlier.baseline == later.baseline;
+    return f == if (is_edge and earlier.level < later.level) earlier else later;
 }
 
 fn inFragment(page: *Page, f: Found, offset: usize) Allocator.Error!?Rect {
@@ -440,7 +457,7 @@ fn inFragment(page: *Page, f: Found, offset: usize) Allocator.Error!?Rect {
     const string = f.fragment.content.text;
     const inside = @min(string.len, offset -| f.fragment.offset);
     const lib = page.engine.lib;
-    const width = try lib.textWidth(try sizes.textStyle(lib, f.fragment.origin.style), string[0..inside]);
+    const width = try Library.Text.caret(lib, try f.fragment.textStyle(lib), string, inside);
     const s = f.box.scrollOf();
     const r: Rect = .{ .x = f.fragment.x + width - s[0], .y = f.fragment.top - s[1], .width = 0, .height = f.fragment.height };
     return r.through(placeIn(page, f.box, true)).moved(-page.scroll[0], -page.scroll[1]);
@@ -450,7 +467,7 @@ pub fn fieldCaret(page: *Page, node: *Node, offset: usize) Allocator.Error!?Rect
     const box = (try boxOf(page, node)) orelse return null;
     var best: ?Found = null;
     for (box.fragments) |*f| if (f.content == .text) {
-        if (best != null and offset < f.offset) break;
+        if (best) |x| if (!isNearer(f, x.fragment, offset)) continue;
         best = .{ .fragment = f, .box = box };
     };
     return inFragment(page, best orelse return null, offset);
@@ -532,19 +549,9 @@ pub fn pointAt(page: *Page, x: f32, y: f32) Allocator.Error!?range.Point {
 fn offsetIn(page: *Page, f: Found, x: f32) Allocator.Error!usize {
     const string = f.fragment.content.text;
     const lib = page.engine.lib;
-    const style = try sizes.textStyle(lib, f.fragment.origin.style);
+    const style = try f.fragment.textStyle(lib);
     const left = fragmentRect(page, f, true).x - page.scroll[0];
-    var pos: usize = 0;
-    var before: f32 = 0;
-    while (pos < string.len) {
-        var next = pos;
-        _ = Library.decode(string, &next);
-        const width = try lib.textWidth(style, string[0..next]);
-        if (x < left + (before + width) / 2) break;
-        before = width;
-        pos = next;
-    }
-    return f.fragment.offset + pos;
+    return f.fragment.offset + try Library.Text.offsetAt(lib, style, string, x - left);
 }
 
 pub fn fieldOffsetAt(page: *Page, node: *Node, x: f32, y: f32) Allocator.Error!usize {

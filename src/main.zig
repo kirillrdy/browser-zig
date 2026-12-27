@@ -9,8 +9,9 @@ const Engine = @import("web/Engine.zig");
 const css = @import("css/style.zig");
 const Player = @import("media/Player.zig");
 const Painter = @import("paint.zig").Painter;
+const Profile = @import("Profile.zig");
 
-const usage = "Usage: browser [--screenshot FILE] [url or file]\n";
+const usage = "Usage: browser [--profile FOLDER] [--screenshot FILE] [url or file]\n";
 
 const width = 1000;
 const height = 800;
@@ -21,11 +22,14 @@ pub fn main(init: std.process.Init) !void {
 
     var input: []const u8 = "about:home";
     var screenshot_path: ?[]const u8 = null;
+    var profile_path: ?[]const u8 = null;
     var args = init.minimal.args.iterate();
     _ = args.skip();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--screenshot")) {
             screenshot_path = args.next() orelse std.process.fatal("--screenshot needs a file\n{s}", .{usage});
+        } else if (std.mem.eql(u8, arg, "--profile")) {
+            profile_path = args.next() orelse std.process.fatal("--profile needs a folder\n{s}", .{usage});
         } else if (std.mem.startsWith(u8, arg, "--")) {
             std.process.fatal("unknown option {s}\n{s}", .{ arg, usage });
         } else {
@@ -46,7 +50,12 @@ pub fn main(init: std.process.Init) !void {
 
     const lib = try Library.init(gpa, io, init.environ_map);
     defer lib.deinit();
-    if (screenshot_path) |path| return screenshot(gpa, io, &client, lib, url, path);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const profile: Profile = if (profile_path) |p| try .at(arena.allocator(), p) else if (screenshot_path != null) .{} else try .ofUser(arena.allocator(), init.environ_map);
+    client.cache = profile.openCache(gpa, io);
+    defer if (client.cache) |c| c.close();
+    if (screenshot_path) |path| return screenshot(gpa, io, &client, lib, profile, url, path);
 
     const window = wayland.Window.open(gpa, io, init.environ_map, width, height) catch |err| switch (err) {
         error.NoWaylandDisplay => std.process.fatal("cannot connect to a Wayland compositor; use --screenshot to render without one", .{}),
@@ -55,20 +64,15 @@ pub fn main(init: std.process.Init) !void {
     defer window.close();
     var path_buffer: [Io.net.UnixAddress.max_len]u8 = undefined;
     const sound = Player.Sound.find(io, init.environ_map, &path_buffer);
-    const cookies_path = try cookiesPath(gpa, init.environ_map);
-    defer if (cookies_path) |p| gpa.free(p);
-    try Browser.run(gpa, io, &client, lib, window, if (sound) |*s| s else null, cookies_path, url);
+    try Browser.run(gpa, io, &client, lib, window, if (sound) |*s| s else null, profile, url);
 }
 
-fn cookiesPath(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) !?[]const u8 {
-    if (environ.get("XDG_DATA_HOME")) |data| if (std.fs.path.isAbsolute(data)) return try std.fs.path.join(gpa, &.{ data, "browser-zig", "cookies" });
-    return try std.fs.path.join(gpa, &.{ environ.get("HOME") orelse return null, ".local/share/browser-zig/cookies" });
-}
-
-fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, url: []const u8, path: []const u8) !void {
+fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, profile: Profile, url: []const u8, path: []const u8) !void {
     const viewport: css.Viewport = .{ .width = width, .height = height };
     const engine = try Engine.create(gpa, io, client, lib, null);
     defer engine.destroy();
+    profile.open(engine);
+    defer Profile.save(engine);
     const page = try engine.open(url, viewport);
     const start = engine.now();
     var settled: ?f64 = null;
@@ -79,7 +83,7 @@ fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, 
             settled = at;
             const waited = engine.now() - at;
             const idle = engine.timeout() == null or waited > 1000;
-            if (idle and engine.loads.items.len == 0 or waited > 10_000) break;
+            if (idle and engine.loads.items.len == 0 and engine.data.saves.items.len == 0 or waited > 10_000) break;
         }
         const wait = @min(5, @ceil(engine.timeout() orelse 5));
         if (wait > 0) try io.sleep(.fromMilliseconds(@intFromFloat(wait)), .awake);
@@ -90,7 +94,7 @@ fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, 
     const pixels = try gpa.alloc(u32, @as(usize, width) * full_height);
     defer gpa.free(pixels);
     var canvas: Canvas = .init(pixels, width, full_height);
-    var painter: Painter = .{ .canvas = &canvas, .lib = lib, .scale = 1 };
+    var painter: Painter = .{ .canvas = &canvas, .lib = lib, .scale = 1, .stage = engine.stage.begin(engine.now()) };
     try painter.document(page.tree);
 
     const file = try Io.Dir.cwd().createFile(io, path, .{});
@@ -105,7 +109,14 @@ test {
     _ = @import("base64.zig");
     _ = @import("brotli.zig");
     _ = @import("font/WebFonts.zig");
+    _ = @import("net/Connection.zig");
+    _ = @import("net/EventStream.zig");
+    _ = @import("net/WebSocket.zig");
+    _ = @import("net/deflate.zig");
     _ = @import("net/Http2.zig");
+    _ = @import("net/Cache.zig");
+    _ = @import("storage/journal.zig");
+    _ = @import("storage/test.zig");
     _ = @import("net/Tls.zig");
     _ = @import("net/hpack.zig");
     _ = @import("gl/Compiler.zig");
@@ -121,6 +132,7 @@ test {
     _ = @import("css/media.zig");
     _ = @import("css/style.zig");
     _ = @import("css/cascade.zig");
+    _ = @import("image/avif.zig");
     _ = @import("image/gif.zig");
     _ = @import("image/jpeg.zig");
     _ = @import("media/Player.zig");
@@ -129,6 +141,7 @@ test {
     _ = @import("media/Mp4.zig");
     _ = @import("media/stretch.zig");
     _ = @import("media/controls.zig");
+    _ = @import("media/av1/Decoder.zig");
     _ = @import("media/aac/Decoder.zig");
     _ = @import("media/aac/Transform.zig");
     _ = @import("media/aac/Resampler.zig");
@@ -141,16 +154,30 @@ test {
     _ = @import("js/js.zig");
     _ = @import("web/url.zig");
     _ = @import("web/test.zig");
+    _ = @import("web/text_test.zig");
     _ = @import("Rasterizer.zig");
     _ = @import("EdgeClipper.zig");
     _ = @import("Stroker.zig");
     _ = @import("image/svg.zig");
     _ = @import("font/TrueType.zig");
     _ = @import("font/AutoHinter.zig");
-    _ = @import("font/Cff2.zig");
+    _ = @import("font/Cff.zig");
+    _ = @import("font/Variations.zig");
+    _ = @import("font/Text.zig");
+    _ = @import("font/shape/Shaper.zig");
+    _ = @import("font/shape/Tables.zig");
+    _ = @import("font/shape/unicode.zig");
+    _ = @import("font/graphemes.zig");
+    _ = @import("css/font_features.zig");
+    _ = @import("layout/bidi.zig");
     _ = @import("font/emoji.zig");
     _ = @import("Path.zig");
     _ = @import("image/png.zig");
+    _ = @import("image/Animation.zig");
+    _ = @import("Image.zig");
+    _ = @import("image/webp.zig");
+    _ = @import("image/webp/filters.zig");
+    _ = @import("image/webp/vp8l.zig");
     _ = @import("font/Library.zig");
     _ = @import("Canvas.zig");
     _ = @import("layout.zig");

@@ -6,7 +6,10 @@ const parser = @import("parser.zig");
 const selector = @import("selector.zig");
 const color_mod = @import("color.zig");
 const values = @import("values.zig");
+const directions = @import("directions.zig");
+const font_features = @import("font_features.zig");
 const media = @import("media.zig");
+const Image = @import("../Image.zig");
 
 pub const Color = color_mod.Color;
 pub const Length = values.Length;
@@ -187,22 +190,45 @@ pub const Property = enum {
     container,
     container_type,
     container_name,
+    font_synthesis,
+    font_synthesis_weight,
+    font_synthesis_style,
+    font_variant,
+    font_variant_ligatures,
+    font_variant_caps,
+    font_variant_numeric,
+    font_variant_east_asian,
+    font_variant_position,
+    font_kerning,
+    font_feature_settings,
+    text_rendering,
+    language,
+    unicode_bidi,
+    inset_inline_start,
+    inset_inline_end,
+    border_start_start_radius,
+    border_start_end_radius,
+    border_end_end_radius,
+    border_end_start_radius,
+    border_inline_start,
+    border_inline_end,
+    border_inline_start_width,
+    border_inline_end_width,
+    border_inline_start_style,
+    border_inline_end_style,
+    border_inline_start_color,
+    border_inline_end_color,
 
     const aliases: std.StaticStringMap(Property) = .initComptime(.{
-        .{ "inline_size", .width },                                .{ "block_size", .height },
-        .{ "min_inline_size", .min_width },                        .{ "min_block_size", .min_height },
-        .{ "max_inline_size", .max_width },                        .{ "max_block_size", .max_height },
-        .{ "inset_inline_start", .left },                          .{ "inset_inline_end", .right },
-        .{ "inset_block_start", .top },                            .{ "inset_block_end", .bottom },
-        .{ "border_start_start_radius", .border_top_left_radius }, .{ "border_start_end_radius", .border_top_right_radius },
-        .{ "border_end_end_radius", .border_bottom_right_radius }, .{ "border_end_start_radius", .border_bottom_left_radius },
-        .{ "border_block_start", .border_top },                    .{ "border_block_end", .border_bottom },
-        .{ "border_inline_start", .border_left },                  .{ "border_inline_end", .border_right },
-        .{ "border_block_start_width", .border_top_width },        .{ "border_block_end_width", .border_bottom_width },
-        .{ "border_inline_start_width", .border_left_width },      .{ "border_inline_end_width", .border_right_width },
-        .{ "border_block_start_color", .border_top_color },        .{ "border_block_end_color", .border_bottom_color },
-        .{ "border_inline_start_color", .border_left_color },      .{ "border_inline_end_color", .border_right_color },
-        .{ "word_wrap", .overflow_wrap },                          .{ "grid_column_gap", .column_gap },
+        .{ "inline_size", .width },                         .{ "block_size", .height },
+        .{ "min_inline_size", .min_width },                 .{ "min_block_size", .min_height },
+        .{ "max_inline_size", .max_width },                 .{ "max_block_size", .max_height },
+        .{ "inset_block_start", .top },                     .{ "inset_block_end", .bottom },
+        .{ "border_block_start", .border_top },             .{ "border_block_end", .border_bottom },
+        .{ "border_block_start_width", .border_top_width }, .{ "border_block_end_width", .border_bottom_width },
+        .{ "border_block_start_style", .border_top_style }, .{ "border_block_end_style", .border_bottom_style },
+        .{ "border_block_start_color", .border_top_color }, .{ "border_block_end_color", .border_bottom_color },
+        .{ "word_wrap", .overflow_wrap },                   .{ "grid_column_gap", .column_gap },
         .{ "grid_row_gap", .row_gap },
     });
 
@@ -217,19 +243,58 @@ pub const Property = enum {
         }
         const key = buf[0..plain.len];
         const p = std.meta.stringToEnum(Property, key) orelse return aliases.get(key);
-        return if (p == .custom) null else p;
+        return if (p == .custom or p == .language) null else p;
+    }
+
+    pub fn physical(p: Property, is_rtl: bool) Property {
+        return switch (p) {
+            .margin_inline_start => if (is_rtl) .margin_right else .margin_left,
+            .margin_inline_end => if (is_rtl) .margin_left else .margin_right,
+            .padding_inline_start => if (is_rtl) .padding_right else .padding_left,
+            .padding_inline_end => if (is_rtl) .padding_left else .padding_right,
+            .inset_inline_start => if (is_rtl) .right else .left,
+            .inset_inline_end => if (is_rtl) .left else .right,
+            .border_start_start_radius => if (is_rtl) .border_top_right_radius else .border_top_left_radius,
+            .border_start_end_radius => if (is_rtl) .border_top_left_radius else .border_top_right_radius,
+            .border_end_end_radius => if (is_rtl) .border_bottom_left_radius else .border_bottom_right_radius,
+            .border_end_start_radius => if (is_rtl) .border_bottom_right_radius else .border_bottom_left_radius,
+            .border_inline_start => if (is_rtl) .border_right else .border_left,
+            .border_inline_end => if (is_rtl) .border_left else .border_right,
+            .border_inline_start_width => if (is_rtl) .border_right_width else .border_left_width,
+            .border_inline_end_width => if (is_rtl) .border_left_width else .border_right_width,
+            .border_inline_start_style => if (is_rtl) .border_right_style else .border_left_style,
+            .border_inline_end_style => if (is_rtl) .border_left_style else .border_right_style,
+            .border_inline_start_color => if (is_rtl) .border_right_color else .border_left_color,
+            .border_inline_end_color => if (is_rtl) .border_left_color else .border_right_color,
+            else => p,
+        };
     }
 
     pub fn inherited(p: Property) bool {
         return switch (p) {
-            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_transform, .text_indent, .white_space, .text_underline_offset, .text_decoration_skip_ink, .letter_spacing, .visibility, .list_style_type, .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .cursor, .pointer_events, .border_collapse, .border_spacing, .overflow_wrap, .word_break, .text_anchor, .dominant_baseline, .stroke_dasharray, .direction, .user_select => true,
+            .color, .font_size, .font_weight, .font_style, .font_family, .line_height, .text_align, .text_transform, .text_indent, .white_space, .text_underline_offset, .text_decoration_skip_ink, .letter_spacing, .visibility, .list_style_type, .fill, .fill_opacity, .fill_rule, .stroke, .stroke_opacity, .stroke_width, .shape_rendering, .cursor, .pointer_events, .border_collapse, .border_spacing, .overflow_wrap, .word_break, .text_anchor, .dominant_baseline, .stroke_dasharray, .direction, .user_select, .font_synthesis, .font_synthesis_weight, .font_synthesis_style, .font_variant, .font_variant_ligatures, .font_variant_caps, .font_variant_numeric, .font_variant_east_asian, .font_variant_position, .font_kerning, .font_feature_settings, .text_rendering, .language => true,
             else => false,
         };
     }
 };
 
 pub const Display = enum { none, block, @"inline", inline_block, list_item, flex, inline_flex, grid, inline_grid, contents, flow_root, table, inline_table, table_row, table_cell, table_row_group, table_header_group, table_footer_group, table_caption, table_column, table_column_group };
-pub const TextAlign = enum { left, right, center };
+pub const TextAlign = enum {
+    start,
+    end,
+    left,
+    right,
+    center,
+
+    pub fn resolve(a: TextAlign, is_rtl: bool) TextAlign {
+        return switch (a) {
+            .start => if (is_rtl) .right else .left,
+            .end => if (is_rtl) .left else .right,
+            else => a,
+        };
+    }
+};
+pub const UnicodeBidi = enum { normal, embed, isolate, bidi_override, isolate_override, plaintext };
 pub const TextTransform = enum { none, uppercase, lowercase, capitalize };
 pub const VerticalAlign = enum { baseline, sub, super, top, middle, bottom, text_top, text_bottom };
 pub const BorderStyle = enum { none, solid, dashed, dotted, double, outset };
@@ -322,9 +387,15 @@ pub const Style = struct {
     font_size: f32 = 16,
     font_weight: u16 = 400,
     italic: bool = false,
+    synthesis: @import("../font/Library.zig").Synthesis = .{ .weight = true, .style = true },
     font_family: []const u8 = "serif",
+    variant: font_features.Variant = .{},
+    feature_settings: []const u8 = "",
+    language: []const u8 = "",
     line_height: LineHeight = .normal,
-    text_align: TextAlign = .left,
+    text_align: TextAlign = .start,
+    is_rtl: bool = false,
+    unicode_bidi: UnicodeBidi = .normal,
     underline: bool = false,
     overline: bool = false,
     line_color: ?Color = null,
@@ -429,9 +500,14 @@ pub const Style = struct {
             .font_size = parent.font_size,
             .font_weight = parent.font_weight,
             .italic = parent.italic,
+            .synthesis = parent.synthesis,
             .font_family = parent.font_family,
+            .variant = parent.variant,
+            .feature_settings = parent.feature_settings,
+            .language = parent.language,
             .line_height = parent.line_height,
             .text_align = parent.text_align,
+            .is_rtl = parent.is_rtl,
             .underline = parent.underline,
             .overline = parent.overline,
             .line_color = parent.line_color orelse if (parent.underline or parent.line_through or parent.overline) parent.color else null,
@@ -547,7 +623,8 @@ pub const Applier = struct {
     units: values.Units,
     font_pass: bool = false,
 
-    pub fn apply(a: *Applier, property: Property, value: []const u8) Allocator.Error!void {
+    pub fn apply(a: *Applier, wanted: Property, value: []const u8) Allocator.Error!void {
+        const property = wanted.physical(a.style.is_rtl);
         const eql = std.ascii.eqlIgnoreCase;
         switch (property) {
             .custom => {},
@@ -557,17 +634,13 @@ pub const Applier = struct {
             .border_style => try a.sides(.{ .border_top_style, .border_right_style, .border_bottom_style, .border_left_style }, value),
             .border_color => try a.sides(.{ .border_top_color, .border_right_color, .border_bottom_color, .border_left_color }, value),
             .margin_block => try a.pair(.margin_top, .margin_bottom, value),
-            .margin_inline => try a.pair(.margin_left, .margin_right, value),
+            .margin_inline => try a.pair(.margin_inline_start, .margin_inline_end, value),
             .padding_block => try a.pair(.padding_top, .padding_bottom, value),
-            .padding_inline => try a.pair(.padding_left, .padding_right, value),
+            .padding_inline => try a.pair(.padding_inline_start, .padding_inline_end, value),
             .margin_block_start => try a.apply(.margin_top, value),
             .margin_block_end => try a.apply(.margin_bottom, value),
-            .margin_inline_start => try a.apply(.margin_left, value),
-            .margin_inline_end => try a.apply(.margin_right, value),
             .padding_block_start => try a.apply(.padding_top, value),
             .padding_block_end => try a.apply(.padding_bottom, value),
-            .padding_inline_start => try a.apply(.padding_left, value),
-            .padding_inline_end => try a.apply(.padding_right, value),
             .border => for ([_]Side{ .top, .right, .bottom, .left }) |side| a.border(side, value),
             .border_top => a.border(.top, value),
             .border_right => a.border(.right, value),
@@ -628,7 +701,7 @@ pub const Applier = struct {
             .place_self => try a.pair(.align_self, .justify_self, value),
             .place_content => try a.pair(.align_content, .justify_content, value),
             .inset_block => try a.pair(.top, .bottom, value),
-            .inset_inline => try a.pair(.left, .right, value),
+            .inset_inline => try a.pair(.inset_inline_start, .inset_inline_end, value),
             .grid_row => {
                 const slash = std.mem.findScalar(u8, value, '/');
                 try a.apply(.grid_row_start, parser.trim(value[0 .. slash orelse value.len]));
@@ -789,18 +862,20 @@ pub const Applier = struct {
 
     fn font(a: *Applier, value: []const u8) Allocator.Error!void {
         if (values.isWideKeyword(value)) {
-            for ([_]Property{ .font_size, .font_weight, .font_style, .font_family, .line_height }) |p| try a.apply(p, value);
+            for ([_]Property{ .font_size, .font_weight, .font_style, .font_family, .line_height, .font_variant, .font_kerning, .font_feature_settings }) |p| try a.apply(p, value);
             return;
         }
         var it: parser.ValueIterator = .{ .text = value };
         var weight: []const u8 = "normal";
         var slant: []const u8 = "normal";
+        var caps: []const u8 = "normal";
         while (it.next()) |part| {
             const slash = std.mem.findScalar(u8, part, '/') orelse part.len;
             const size = parseFontSize(part[0..slash], a.units, a.parent.font_size);
             const is_number = if (std.fmt.parseFloat(f32, part)) |_| true else |_| false;
             if (size == null or is_number) {
                 if (std.ascii.eqlIgnoreCase(part, "italic") or std.ascii.eqlIgnoreCase(part, "oblique")) slant = part;
+                if (std.ascii.eqlIgnoreCase(part, "small-caps")) caps = part;
                 if (is_number or std.ascii.startsWithIgnoreCase(part, "bold") or std.ascii.eqlIgnoreCase(part, "lighter")) weight = part;
                 continue;
             }
@@ -823,6 +898,9 @@ pub const Applier = struct {
             try a.apply(.font_weight, weight);
             try a.apply(.font_style, slant);
             a.style.font_family = family;
+            a.style.variant.reset();
+            _ = a.style.variant.setCaps(caps);
+            a.style.feature_settings = "";
             return;
         }
     }
@@ -837,7 +915,7 @@ pub const Applier = struct {
                 if (a.font_pass) s.font_size = parseFontSize(value, a.units, a.parent.font_size) orelse return;
             },
             .font_weight => s.font_weight = parseFontWeight(value, a.parent.font_weight) orelse return,
-            .font_style => s.italic = std.ascii.startsWithIgnoreCase(value, "italic") or std.ascii.startsWithIgnoreCase(value, "oblique"),
+            .font_style => s.italic = isSlanted(value),
             .font_family => s.font_family = value,
             .line_height => s.line_height = parseLineHeight(value, a.units) orelse return,
             .text_align => s.text_align = parseTextAlign(value) orelse return,
@@ -950,11 +1028,16 @@ pub const Applier = struct {
                 const Keyword = enum { none, left, right, inline_start, inline_end };
                 s.float = switch (keyword(Keyword, value) orelse return) {
                     .none => .none,
-                    .left, .inline_start => .left,
-                    .right, .inline_end => .right,
+                    .left => .left,
+                    .right => .right,
+                    .inline_start => if (s.is_rtl) .right else .left,
+                    .inline_end => if (s.is_rtl) .left else .right,
                 };
             },
-            .clear => s.clear = keyword(Clear, value) orelse return,
+            .clear => {
+                const Keyword = enum { inline_start, inline_end };
+                s.clear = if (keyword(Keyword, value)) |k| (if ((k == .inline_start) == s.is_rtl) .right else .left) else keyword(Clear, value) orelse return;
+            },
             .position => s.position = keyword(Position, value) orelse return,
             .top, .right, .bottom, .left => {
                 const i = @backingInt(property) - @backingInt(Property.top);
@@ -1058,7 +1141,31 @@ pub const Applier = struct {
                 s.stroke_dasharray = list.items;
             },
             .appearance => s.appearance_none = std.ascii.eqlIgnoreCase(value, "none"),
-            .direction => {},
+            .direction => s.is_rtl = (keyword(enum { ltr, rtl }, value) orelse return) == .rtl,
+            .unicode_bidi => s.unicode_bidi = keyword(UnicodeBidi, value) orelse return,
+            .font_synthesis => {
+                var allowed: @TypeOf(s.synthesis) = .{};
+                var it: parser.ValueIterator = .{ .text = value };
+                while (it.next()) |part| {
+                    if (std.ascii.eqlIgnoreCase(part, "weight")) allowed.weight = true;
+                    if (std.ascii.eqlIgnoreCase(part, "style")) allowed.style = true;
+                }
+                s.synthesis = allowed;
+            },
+            .font_synthesis_weight => s.synthesis.weight = !std.ascii.eqlIgnoreCase(value, "none"),
+            .font_synthesis_style => s.synthesis.style = !std.ascii.eqlIgnoreCase(value, "none"),
+            .font_variant => if (!s.variant.setAll(value)) return,
+            .font_variant_ligatures => if (!s.variant.setLigatures(value)) return,
+            .font_variant_caps => if (!s.variant.setCaps(value)) return,
+            .font_variant_numeric => if (!s.variant.setNumeric(value)) return,
+            .font_variant_east_asian => if (!s.variant.setEastAsian(value)) return,
+            .font_variant_position => if (!s.variant.setPosition(value)) return,
+            .font_kerning => s.variant.kerning = keyword(font_features.Kerning, value) orelse return,
+            .font_feature_settings => if (font_features.isValidSettings(value)) {
+                s.feature_settings = if (std.ascii.eqlIgnoreCase(value, "normal")) "" else value;
+            },
+            .text_rendering => s.variant.fast = std.ascii.eqlIgnoreCase(value, "optimizespeed"),
+            .language => s.language = value,
             else => unreachable,
         }
     }
@@ -1075,6 +1182,8 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .font_family => dst.font_family = src.font_family,
         .line_height => dst.line_height = src.line_height,
         .text_align => dst.text_align = src.text_align,
+        .direction => dst.is_rtl = src.is_rtl,
+        .unicode_bidi => dst.unicode_bidi = src.unicode_bidi,
         .text_decoration_line => {
             dst.underline = src.underline;
             dst.overline = src.overline;
@@ -1161,9 +1270,30 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .table_layout => dst.table_fixed = src.table_fixed,
         .container_type => dst.is_container = src.is_container,
         .container_name => dst.container_name = src.container_name,
+        .font_synthesis => dst.synthesis = src.synthesis,
+        .font_synthesis_weight => dst.synthesis.weight = src.synthesis.weight,
+        .font_synthesis_style => dst.synthesis.style = src.synthesis.style,
+        .font_variant, .font_variant_ligatures, .font_variant_caps, .font_variant_numeric, .font_variant_east_asian, .font_variant_position => {
+            const kept = dst.variant;
+            dst.variant = src.variant;
+            dst.variant.kerning = kept.kerning;
+            dst.variant.fast = kept.fast;
+        },
+        .font_kerning => dst.variant.kerning = src.variant.kerning,
+        .font_feature_settings => dst.feature_settings = src.feature_settings,
+        .text_rendering => dst.variant.fast = src.variant.fast,
+        .language => dst.language = src.language,
         inline .opacity, .z_index, .transform, .transform_origin, .cursor, .pointer_events, .order, .outline_offset, .grid_auto_flow, .grid_auto_rows, .border_collapse, .border_spacing, .aspect_ratio, .text_anchor, .dominant_baseline, .stroke_dasharray => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
         else => {},
     }
+}
+
+fn isSlanted(value: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(value, "italic")) return true;
+    if (!std.ascii.startsWithIgnoreCase(value, "oblique")) return false;
+    const angle = parser.trim(value["oblique".len..]);
+    if (!std.ascii.endsWithIgnoreCase(angle, "deg")) return true;
+    return (std.fmt.parseFloat(f32, angle[0 .. angle.len - 3]) catch return true) >= 20;
 }
 
 pub fn blockify(style: *Style, parent: *const Style) void {
@@ -1186,19 +1316,34 @@ pub fn blockify(style: *Style, parent: *const Style) void {
     };
 }
 
+fn typeOf(word: []const u8) ?[]const u8 {
+    if (!std.ascii.startsWithIgnoreCase(word, "type(") or word[word.len - 1] != ')') return null;
+    return std.mem.trim(u8, word[5 .. word.len - 1], " \t\r\n\"'");
+}
+
 fn parseUrl(whole: []const u8) ?[]const u8 {
     var value = whole;
     if (std.ascii.startsWithIgnoreCase(value, "image-set(") or std.ascii.startsWithIgnoreCase(value, "-webkit-image-set(")) {
         const open = std.mem.findScalar(u8, value, '(').?;
         var best: ?[]const u8 = null;
+        var has_plain = false;
         var pos = open + 1;
         while (pos < value.len) {
             const end = parser.scanTo(value, pos, ",)");
             var it: parser.ValueIterator = .{ .text = value[pos..end] };
             const candidate = it.next() orelse break;
-            const density = it.next() orelse "1x";
-            if (best == null or std.mem.eql(u8, density, "1x")) best = candidate;
             pos = end + 1;
+            var density: []const u8 = "1x";
+            var is_usable = true;
+            while (it.next()) |word| if (typeOf(word)) |kind| {
+                is_usable = Image.isSupported(kind);
+            } else {
+                density = word;
+            };
+            const is_plain = std.mem.eql(u8, density, "1x");
+            if (!is_usable or (best != null and (has_plain or !is_plain))) continue;
+            best = candidate;
+            has_plain = is_plain;
         }
         value = best orelse return null;
         if (value.len > 2 and (value[0] == '"' or value[0] == '\'')) return value[1 .. value.len - 1];
@@ -1480,8 +1625,10 @@ fn parseListStyle(value: []const u8) ?ListStyle {
 fn parseTextAlign(value: []const u8) ?TextAlign {
     const Keyword = enum { left, right, center, start, end, justify, _webkit_center };
     return switch (keyword(Keyword, value) orelse return null) {
-        .left, .start, .justify => .left,
-        .right, .end => .right,
+        .left => .left,
+        .right => .right,
+        .start, .justify => .start,
+        .end => .end,
         .center, ._webkit_center => .center,
     };
 }
@@ -1570,9 +1717,14 @@ fn parseFontWeight(value: []const u8, parent: u16) ?u16 {
 pub fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error![]const parser.Declaration {
     var out: std.ArrayList(parser.Declaration) = .empty;
     const e = node.element().?;
+    if (directions.of(node)) |is_rtl| try out.append(arena, .{ .property = .direction, .value = if (is_rtl) "rtl" else "ltr" });
     for (e.attributes.items) |a| {
         if (svgProperty(e, a.name)) |property| {
             try out.append(arena, .{ .property = property, .value = parser.trim(a.value) });
+            continue;
+        }
+        if (std.mem.eql(u8, a.name, "lang") or std.mem.eql(u8, a.name, "xml:lang")) {
+            try out.append(arena, .{ .property = .language, .value = parser.trim(a.value) });
             continue;
         }
         const Name = enum { bgcolor, color, text, align_, width, height, size, face, hspace, nowrap };

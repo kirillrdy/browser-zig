@@ -3,8 +3,10 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Header = std.http.Header;
 const HostName = Io.net.HostName;
+const Connection = @import("Connection.zig");
 const Http2 = @import("Http2.zig");
 const Tls = @import("Tls.zig");
+const Cache = @import("Cache.zig");
 
 const Pool = @This();
 
@@ -16,6 +18,7 @@ pub const Request = struct {
     headers: []const Header,
     user_agent: []const u8,
     body: ?[]const u8,
+    stream: ?*?*Connection = null,
 
     fn isSafe(r: *const Request) bool {
         return r.method == .GET or r.method == .HEAD;
@@ -32,6 +35,7 @@ const max_attempts = 3;
 gpa: Allocator,
 io: Io,
 http: std.http.Client,
+cache: ?*Cache = null,
 mutex: Io.Mutex = .init,
 changed: Io.Condition = .init,
 hosts: std.StringHashMapUnmanaged(*Host) = .empty,
@@ -84,6 +88,7 @@ pub fn deinit(p: *Pool) void {
 }
 
 pub fn send(p: *Pool, arena: Allocator, request: Request) !Reply {
+    if (request.stream) |out| return Connection.request(p, arena, request, out);
     if (!std.ascii.eqlIgnoreCase(request.uri.scheme, "https") or p.http.https_proxy != null) return p.sendWithStd(arena, request);
     const host = try p.find(request.uri);
     var attempt: usize = 1;
@@ -97,7 +102,7 @@ pub fn send(p: *Pool, arena: Allocator, request: Request) !Reply {
                     error.ConnectionLost => |e| if (may_retry and request.isSafe()) continue else return e,
                     else => |e| return e,
                 };
-                return .{ .status = reply.status, .headers = reply.headers, .body = try decompress(arena, reply) };
+                return .{ .status = reply.status, .headers = reply.headers, .body = try decompress(arena, reply), .is_complete = hasWholeBody(reply) };
             },
             .own => |own| {
                 var state: Exchange = .unanswered;
@@ -216,7 +221,7 @@ fn keep(p: *Pool, host: *Host, link: *Link) void {
     link.close();
 }
 
-fn loadCertificates(p: *Pool) !void {
+pub fn loadCertificates(p: *Pool) !void {
     const http = &p.http;
     {
         try http.ca_bundle_lock.lockShared(p.io);
@@ -331,10 +336,16 @@ const Link = struct {
             body = from.allocRemaining(arena, .limited(max_body)) catch |err| return if (err == error.ReadFailed) reader.body_err orelse err else err;
             if (is_framed and reader.state != .ready) _ = reader.interface.discardRemaining() catch {};
         }
-        if (is_framed and head.keep_alive and (is_empty or reader.state == .ready)) state.* = .reusable;
-        return .{ .status = status, .headers = headers, .body = body };
+        const has_stray_body = status == 204 and (head.content_length orelse 0) > 0;
+        if (is_framed and head.keep_alive and !has_stray_body and (is_empty or reader.state == .ready)) state.* = .reusable;
+        return .{ .status = status, .headers = headers, .body = body, .is_complete = is_empty or (is_framed and reader.state == .ready) };
     }
 };
+
+fn hasWholeBody(reply: Reply) bool {
+    const text = Cache.valueOf(reply.headers, "content-length") orelse return true;
+    return reply.body.len == std.fmt.parseInt(usize, text, 10) catch return false;
+}
 
 fn copyHeaders(arena: Allocator, head: std.http.Client.Response.Head) Allocator.Error![]const Header {
     var out: std.ArrayList(Header) = .empty;
@@ -343,7 +354,7 @@ fn copyHeaders(arena: Allocator, head: std.http.Client.Response.Head) Allocator.
     return out.items;
 }
 
-fn authorization(arena: Allocator, uri: std.Uri) Allocator.Error!?[]const u8 {
+pub fn authorization(arena: Allocator, uri: std.Uri) Allocator.Error!?[]const u8 {
     if (uri.user == null and uri.password == null) return null;
     const basic = std.http.Client.basic_authorization;
     return basic.value(uri, try arena.alloc(u8, basic.valueLengthFromUri(uri)));
@@ -404,9 +415,14 @@ fn sendWithStd(p: *Pool, arena: Allocator, options: Request) !Reply {
     const status: u16 = @backingInt(response.head.status);
     const headers = try copyHeaders(arena, response.head);
     const framed = response.head.content_length != null or response.head.transfer_encoding == .chunked;
+    if (options.method == .HEAD or status == 204 or status == 304) {
+        request.reader.state = .ready;
+        if (status == 204 and (response.head.content_length orelse 0) > 0) request.connection.?.closing = true;
+        return .{ .status = status, .headers = headers, .body = "", .is_complete = true };
+    }
     if (status / 100 == 3 and response.head.location != null) {
         if (framed) _ = response.reader(&.{}).discardRemaining() catch {};
-        return .{ .status = status, .headers = headers, .body = "" };
+        return .{ .status = status, .headers = headers, .body = "", .is_complete = framed };
     }
     const window = try arena.alloc(u8, std.compress.flate.max_window_len);
     var transfer_buffer: [4096]u8 = undefined;
@@ -417,5 +433,5 @@ fn sendWithStd(p: *Pool, arena: Allocator, options: Request) !Reply {
         else => |e| return e,
     };
     if (framed and request.reader.state != .ready) _ = request.reader.interface.discardRemaining() catch {};
-    return .{ .status = status, .headers = headers, .body = body };
+    return .{ .status = status, .headers = headers, .body = body, .is_complete = framed and request.reader.state == .ready };
 }

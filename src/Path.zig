@@ -153,6 +153,60 @@ pub fn cubicTo(p: *Path, c1: Point, c2: Point, to: Point) Allocator.Error!void {
     try p.emit(.cubic, &.{ c1, c2, to });
 }
 
+pub fn signedArea(p: *const Path) f32 {
+    var total: f32 = 0;
+    var it = p.iterator();
+    while (it.next()) |segment| switch (segment) {
+        inline else => |points| for (points[0 .. points.len - 1], points[1..]) |a, b| {
+            total += a[0] * b[1] - a[1] * b[0];
+        },
+    };
+    return total;
+}
+
+pub fn reverse(p: *Path) Allocator.Error!void {
+    var out: Path = .{ .gpa = p.gpa, .transform = p.transform, .known_convex = p.known_convex };
+    errdefer out.deinit();
+    var verb: usize = 0;
+    var point: usize = 0;
+    while (verb < p.verbs.items.len) {
+        const first = verb;
+        const start = point;
+        verb += 1;
+        while (verb < p.verbs.items.len and p.verbs.items[verb] != .move) verb += 1;
+        for (p.verbs.items[first..verb]) |v| point += v.count();
+        const points = p.points.items[start..point];
+        if (points.len == 0) continue;
+        try out.moveTo(points[points.len - 1]);
+        var at = points.len - 1;
+        var i = verb;
+        while (i > first + 1) {
+            i -= 1;
+            const v = p.verbs.items[i];
+            const n = v.count();
+            if (v == .close or n > at) continue;
+            const from = points[at - n .. at];
+            switch (v) {
+                .line => try out.lineTo(from[0]),
+                .quad => try out.quadTo(from[1], from[0]),
+                .cubic => try out.cubicTo(from[2], from[1], from[0]),
+                .move, .close => {},
+            }
+            at -= n;
+        }
+        if (p.verbs.items[verb - 1] == .close) try out.close();
+    }
+    p.deinit();
+    p.* = out;
+}
+
+pub fn addPath(p: *Path, other: *const Path) Allocator.Error!void {
+    try p.verbs.appendSlice(p.gpa, other.verbs.items);
+    try p.points.appendSlice(p.gpa, other.points.items);
+    p.start = other.start;
+    p.pen = other.pen;
+}
+
 pub fn close(p: *Path) Allocator.Error!void {
     if (p.verbs.items.len == 0) return;
     try p.emit(.close, &.{});
@@ -555,4 +609,20 @@ pub fn shade(p: *const Path, canvas: *Canvas, rule: FillRule, gradient: anytype,
         const pixel = gradient.at(@floatFromInt(x), @floatFromInt(y));
         canvas.put(x, y, pixel, @intFromFloat(@round(@as(f32, @floatFromInt(coverage)) * alpha)));
     };
+}
+
+test "reversing keeps the shape" {
+    const gpa = std.testing.allocator;
+    var p: Path = .{ .gpa = gpa };
+    defer p.deinit();
+    try p.moveTo(.{ 0, 0 });
+    try p.lineTo(.{ 10, 0 });
+    try p.quadTo(.{ 12, 5 }, .{ 10, 10 });
+    try p.cubicTo(.{ 8, 12 }, .{ 2, 12 }, .{ 0, 10 });
+    try p.close();
+    const area = p.signedArea();
+    try std.testing.expect(area > 0);
+    try p.reverse();
+    try std.testing.expectEqual(-area, p.signedArea());
+    try std.testing.expectEqualSlices(Point, &.{ .{ 0, 10 }, .{ 2, 12 }, .{ 8, 12 }, .{ 10, 10 }, .{ 12, 5 }, .{ 10, 0 }, .{ 0, 0 } }, p.points.items);
 }

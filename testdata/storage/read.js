@@ -1,0 +1,28 @@
+var log = [];
+(async () => {
+  const wait = (r) => new Promise((y, n) => { r.onsuccess = () => y(r.result); r.onerror = () => n(r.error); });
+  const say = (...a) => log.push(a.join(" "));
+  say(navigator.serviceWorker.controller?.scriptURL.split("/").pop(), navigator.serviceWorker.controller?.state);
+  say(localStorage.length, localStorage.plain, escape(localStorage["caf\u00e9 \u{1f600}"]), sessionStorage.length);
+  say(JSON.stringify((await indexedDB.databases()).map((d) => [d.name, d.version])));
+  const db = await wait(indexedDB.open("main"));
+  say([...db.objectStoreNames]);
+  const t = db.transaction(["things", "auto", "keys"]), things = t.objectStore("things");
+  const o = await wait(things.get(1));
+  say(o.date.getTime(), o.re, o.map.get(1).deep.length, 1 in o.map.get(1).deep, o.set.has("s"), o.big, o.bytes, o.bytes.buffer.byteLength, o.nan, Object.is(o.zero, -0), "undef" in o, o.err instanceof RangeError, o.err.message, typeof o.box, o.box + 1, o.file.name, o.file.lastModified, await o.file.text(), escape(o.wide), o.self === o);
+  say(o.key instanceof CryptoKey, o.key.extractable, (await crypto.subtle.sign("HMAC", o.key, new Uint8Array(1))).byteLength);
+  say((await wait(db.transaction("things").objectStore("things").index("byTag").getAllKeys("b"))));
+  const show = (k) => k instanceof Date ? "D" + k.getTime() : k instanceof ArrayBuffer ? "B" + new Uint8Array(k) : typeof k === "string" ? "S" + escape(k) : Array.isArray(k) ? "[" + k.map(show) + "]" : String(k);
+  say((await wait(db.transaction("keys").objectStore("keys").getAllKeys())).map(show).join(" "));
+  const w = db.transaction("auto", "readwrite").objectStore("auto"); w.add("next");
+  say(await wait(w.getAllKeys()), await wait(w.getAll()));
+  say(await caches.keys());
+  const c = await caches.open("pages"), a = await c.match("/a");
+  say((await c.keys()).map((r) => new URL(r.url).pathname), a.status, a.headers.get("x-own"), await a.text(), (await (await c.match("/b")).arrayBuffer()).byteLength);
+  say((await navigator.serviceWorker.getRegistrations()).map((r) => new URL(r.scope).pathname + " " + r.updateViaCache + " " + r.active?.state));
+  say(await (await fetch("answer")).text(), await (await fetch("saved.txt")).text());
+  const f = document.createElement("iframe"); f.src = "/storage/module/"; await new Promise((y) => { f.onload = y; document.body.append(f); });
+  say(await (await f.contentWindow.fetch("/storage/module/word")).text());
+  const e = await navigator.storage.estimate();
+  say(e.quota, e.usage > 300000, Object.keys(e.usageDetails), await navigator.storage.persisted());
+})().catch((e) => log.push(e.stack)).then(() => log.push("done"));
