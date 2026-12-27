@@ -1022,11 +1022,23 @@ fn answerSignIn(http: *std.http.Server) !void {
         for ([_][]const u8{ "cookie", "content-type" }) |name| if (std.ascii.eqlIgnoreCase(h.name, name)) try seen.print("|{s}", .{h.value});
         if (std.ascii.eqlIgnoreCase(h.name, "origin")) try seen.writeAll("|from page");
     }
+    var sec_buffer: [500]u8 = undefined;
+    var sec: std.Io.Writer = .fixed(&sec_buffer);
+    for ([_][]const u8{ "site", "mode", "dest", "user" }) |part| {
+        headers = request.iterateHeaders();
+        while (headers.next()) |h| if (std.ascii.startsWithIgnoreCase(h.name, "sec-fetch-") and std.ascii.eqlIgnoreCase(h.name["sec-fetch-".len..], part)) try sec.print("{s} ", .{h.value});
+    }
     if (request.head.method == .POST) {
         var buffer: [100]u8 = undefined;
         const body = try request.readerExpectNone(&buffer).allocRemaining(gpa, .limited(1000));
         defer gpa.free(body);
         try seen.print("|{s}", .{body});
+    }
+    if (std.mem.startsWith(u8, target, "/sec")) {
+        const is_script = std.mem.endsWith(u8, target, ".js");
+        const text = try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ if (is_script) "log.push('" else "", std.mem.trim(u8, sec.buffered(), " "), if (is_script) "')" else "" });
+        defer gpa.free(text);
+        return request.respond(text, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = if (is_script) "text/javascript" else "text/html" }} });
     }
     if (std.mem.eql(u8, target, "/")) return request.respond(
         \\<form method=post action=/check><input name=user value="a b&c"><textarea name=t>é</textarea><button id=go name=how value=1>Go</button></form>
@@ -1102,4 +1114,155 @@ test "joining numbers" {
     defer h.deinit();
     _ = try h.open("<p>x", 100, 100);
     try h.expect("[0,-0,9,10,-10,2147483647,-2147483648,4294967296,1.5,null,'é',[7,[8]]].join('-')", "0-0-9-10--10-2147483647--2147483648-4294967296-1.5--é-7,8");
+}
+
+test "requests say what they are for" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    var serving = try io.concurrent(serveSignIn, .{&server});
+    defer {
+        serving.cancel(io);
+        server.deinit(io);
+    }
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/sec", .{server.socket.address.getPort()});
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    try h.expect("document.body.textContent", "none navigate document ?1");
+    _ = try h.eval(
+        \\var log = [], add = (tag, set) => new Promise((done) => { const e = document.createElement(tag); e.onload = () => done(e); Object.assign(e, set); document.body.append(e); });
+        \\(async () => {
+        \\  log.push(await (await fetch("/sec")).text(), await (await fetch("/sec", { mode: "no-cors" })).text());
+        \\  await add("script", { src: "/sec1.js" }); await add("script", { src: "/sec2.js", type: "module" });
+        \\  log.push((await add("iframe", { src: "/sec" })).contentDocument.body.textContent, "done"); })()
+    );
+    for (0..500) |_| {
+        try h.settle();
+        if (std.mem.eql(u8, try h.eval("log.at(-1)"), "done")) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try h.expect("log.join()", "same-origin cors empty,same-origin no-cors empty,same-origin no-cors script,same-origin cors script,same-origin navigate iframe,done");
+    for ([_][]const u8{ "same-origin navigate document", "same-origin navigate document ?1" }, 0..) |wanted, i| {
+        if (i == 1) h.engine.activated_at = h.engine.now();
+        _ = try h.eval("location.href = '/sec?again" ++ "' + Math.random()");
+        const to = h.engine.navigation.?.push;
+        h.engine.navigation = null;
+        try h.load(to);
+        try h.expect("document.body.textContent", wanted);
+    }
+}
+
+test "Web Crypto and interfaces that pages cannot construct" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const code = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/crypto.js", gpa, .limited(1 << 20));
+    defer gpa.free(code);
+    _ = try h.open("<p>x", 100, 100);
+    _ = try h.eval(code);
+    try h.engine.checkpoint();
+    try h.expect("log.join()", "a9993e364706816a,ba7816bf8f01cfea,cb00753f45a35e8b,ddaf35a193617aba,5bdcc146bf60754e,false,0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf,00000000000000000000000000000000,altered OperationError,64,true,false,export InvalidAccessError,wrong use InvalidAccessError,key TypeError,true,64,true,navigator TypeError,getter TypeError,screen TypeError,permission TypeError,[object Screen],0,geolocation,done");
+}
+
+test "IndexedDB" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const code = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/indexeddb.js", gpa, .limited(1 << 20));
+    defer gpa.free(code);
+    try h.load(.{ .url = "file:///dev/null" });
+    _ = try h.eval(code);
+    try h.engine.checkpoint();
+    for (0..2000) |_| {
+        try h.settle();
+        if (std.mem.eql(u8, try h.eval("String(log.at(-1))"), "done")) break;
+    }
+    try h.expect("log.join()", "upgrade 0 2,2,people+plain,1,2,10,11,duplicate ConstraintError,unique ConstraintError,no key DataError,function DataCloneError,-1|7|date or bytes|a|b|date or bytes|date or bytes|1,a,complete,5,4,2,1+2,,readonly ReadOnlyError,Al:2 Bo:1 Bo:10 Cy:11,Al:2 Bo:1 Cy:11,Cy:11 Bo:10 Bo:1 Al:2,Cy:11 Bo:1 Al:2,1:1 10:10,2:2 10:10,finished TransactionInactiveError,abort,4,abort,ConstraintError,1Bo!+10Bo!+11Cy!,wrote+read 2,old version VersionError,asked 2 3,aborted upgrade AbortError,2,true,1,1,done");
+}
+
+fn serveCors(server: *std.Io.net.Server) void {
+    while (true) {
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var in_buffer: [4096]u8 = undefined;
+        var out_buffer: [4096]u8 = undefined;
+        var in = stream.reader(io, &in_buffer);
+        var out = stream.writer(io, &out_buffer);
+        var http: std.http.Server = .init(&in.interface, &out.interface);
+        answerCors(&http) catch {};
+    }
+}
+
+fn answerCors(http: *std.http.Server) !void {
+    var request = try http.receiveHead();
+    var target_buffer: [100]u8 = undefined;
+    const target = try std.fmt.bufPrint(&target_buffer, "{s}", .{request.head.target});
+    const method = request.head.method;
+    var asked: [100]u8 = undefined;
+    var asked_len: usize = 0;
+    var origin: [100]u8 = undefined;
+    var origin_len: usize = 0;
+    var headers = request.iterateHeaders();
+    while (headers.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "access-control-request-headers")) {
+            @memcpy(asked[0..h.value.len], h.value);
+            asked_len = h.value.len;
+        }
+        if (std.ascii.eqlIgnoreCase(h.name, "origin")) {
+            @memcpy(origin[0..h.value.len], h.value);
+            origin_len = h.value.len;
+        }
+    }
+    if (method == .PUT) {
+        var buffer: [100]u8 = undefined;
+        _ = try request.readerExpectNone(&buffer).discardRemaining();
+    }
+    const is_named = std.mem.eql(u8, target, "/named");
+    const everyone = if (is_named) origin[0..origin_len] else "*";
+    if (method == .OPTIONS) {
+        if (std.mem.eql(u8, target, "/silent")) return request.respond("", .{ .keep_alive = false });
+        const wanted = if (std.mem.eql(u8, target, "/sorted") and !std.mem.eql(u8, asked[0..asked_len], "x-a,x-b")) "none" else "X-B, x-a";
+        return request.respond("", .{ .status = .no_content, .keep_alive = false, .extra_headers = &.{
+            .{ .name = "access-control-allow-origin", .value = everyone },
+            .{ .name = "access-control-allow-methods", .value = "PUT" },
+            .{ .name = "access-control-allow-headers", .value = wanted },
+            .{ .name = "access-control-allow-credentials", .value = if (is_named) "true" else "false" },
+        } });
+    }
+    try request.respond(@tagName(method), .{ .keep_alive = false, .extra_headers = &.{
+        .{ .name = "access-control-allow-origin", .value = everyone },
+        .{ .name = "access-control-allow-credentials", .value = if (is_named) "true" else "false" },
+    } });
+}
+
+test "requests to other origins ask first" {
+    const h = try Harness.init();
+    defer h.deinit();
+    var servers: [2]std.Io.net.Server = undefined;
+    var serving: [2]std.Io.Future(void) = undefined;
+    for (&servers, &serving) |*server, *future| {
+        server.* = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+        future.* = try io.concurrent(serveCors, .{server});
+    }
+    defer for (&servers, &serving) |*server, *future| {
+        future.cancel(io);
+        server.deinit(io);
+    };
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/", .{servers[0].socket.address.getPort()});
+    defer gpa.free(url);
+    try h.load(.{ .url = url });
+    const code = try std.fmt.allocPrint(gpa,
+        \\var log = []; (async () => {{
+        \\  const ask = async (path, init) => {{ try {{ log.push(await (await fetch("http://127.0.0.1:{d}" + path, init)).text()); }} catch (e) {{ log.push(e.name); }} }};
+        \\  await ask("/silent", {{}}); await ask("/silent", {{ method: "PUT", body: "x" }}); await ask("/", {{ method: "PUT", body: "x" }}); await ask("/", {{ method: "DELETE" }});
+        \\  await ask("/sorted", {{ headers: {{ "X-B": "1", "x-a": "2" }} }}); await ask("/", {{ headers: {{ "x-c": "1" }} }}); await ask("/", {{ headers: {{ "content-type": "application/json" }} }});
+        \\  await ask("/", {{ method: "PUT", credentials: "include" }}); await ask("/named", {{ method: "PUT", credentials: "include" }}); await ask("/", {{ mode: "same-origin" }});
+        \\  log.push("done"); }})()
+    , .{servers[1].socket.address.getPort()});
+    defer gpa.free(code);
+    _ = try h.eval(code);
+    for (0..1000) |_| {
+        try h.settle();
+        if (std.mem.eql(u8, try h.eval("log.at(-1)"), "done")) break;
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try h.expect("log.join()", "GET,TypeError,PUT,TypeError,GET,TypeError,TypeError,TypeError,PUT,TypeError,done");
 }

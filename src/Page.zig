@@ -296,6 +296,8 @@ pub fn open(page: *Page, to: Engine.Destination) Error!void {
     var headers: [1]std.http.Header = undefined;
     var request = to.request(&headers);
     request.is_navigation = true;
+    request.destination = .document;
+    request.mode = .navigate;
     _ = try page.engine.fetch(request, .{ .page = page, .context = page, .notify = documentLoaded }, false);
 }
 
@@ -766,12 +768,13 @@ pub fn navigateFrom(page: *Page, from: *const Page, reference: []const u8, post:
         return;
     }
     if (!net.mayAccess(page.url, url)) return;
-    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = url, .post = post, .initiator = from.ownUrl() });
+    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = url, .post = post, .initiator = from.ownUrl(), .by_user = page.engine.isActivated() });
     const kept = page.engine.permanent.allocator();
     const to: Engine.Destination = .{
         .url = try kept.dupe(u8, url),
         .post = if (post) |p| .{ .body = try kept.dupe(u8, p.body), .content_type = try kept.dupe(u8, p.content_type) } else null,
         .initiator = try kept.dupe(u8, from.ownUrl()),
+        .by_user = page.engine.isActivated(),
     };
     page.engine.navigation = if (replace) .{ .replace = to } else .{ .push = to };
 }

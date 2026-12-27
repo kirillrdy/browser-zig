@@ -23,9 +23,15 @@ pub const Request = struct {
     initiator: ?[]const u8 = null,
     is_third_party: bool = false,
     is_navigation: bool = false,
-    is_script: bool = false,
+    destination: Destination = .empty,
+    mode: Mode = .no_cors,
+    by_user: bool = false,
     credentials: Credentials = .include,
 };
+
+pub const Destination = enum { empty, document, iframe, script, style, image, audio, video };
+
+pub const Mode = enum { navigate, cors, no_cors, same_origin };
 
 pub const Credentials = enum { include, same_origin, omit };
 
@@ -71,6 +77,7 @@ pub fn send(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
     for (0..max_redirects + 1) |_| {
         const url = try url_parser.parse(arena, hop.url, null) orelse return error.InvalidUrl;
         if (!std.mem.eql(u8, url.scheme, "http:") and !std.mem.eql(u8, url.scheme, "https:")) return error.UnsupportedScheme;
+        if (hop.mode == .cors and !isSimple(hop)) if (own) |*o| if (!std.mem.eql(u8, try o.origin(arena), try url.origin(arena))) try preflight(arena, client, hop, url, o);
         const answer = try exchange(arena, client, cookies, hop, url, if (own) |*o| o else null);
         const location = switch (answer) {
             .response => |response| return response,
@@ -95,6 +102,67 @@ pub fn send(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
     return error.TooManyHttpRedirects;
 }
 
+pub fn isSimple(options: Request) bool {
+    for ([_][]const u8{ "GET", "HEAD", "POST" }) |m| {
+        if (std.mem.eql(u8, m, options.method)) break;
+    } else return false;
+    for (options.headers) |h| if (!isSafe(h)) return false;
+    return true;
+}
+
+fn isSafe(h: std.http.Header) bool {
+    if (h.value.len > 128) return false;
+    for ([_][]const u8{ "accept", "accept-language", "content-language" }) |n| if (std.ascii.eqlIgnoreCase(n, h.name)) return true;
+    if (!std.ascii.eqlIgnoreCase(h.name, "content-type")) return false;
+    const kind = std.mem.trim(u8, h.value[0 .. std.mem.findScalar(u8, h.value, ';') orelse h.value.len], " \t");
+    for ([_][]const u8{ "text/plain", "application/x-www-form-urlencoded", "multipart/form-data" }) |t| if (std.ascii.eqlIgnoreCase(kind, t)) return true;
+    return false;
+}
+
+fn headerOf(response: Response, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, response.headers, "\r\n");
+    while (lines.next()) |line| {
+        const key, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(key, name)) return std.mem.trim(u8, value, " \t");
+    }
+    return null;
+}
+
+fn listAllows(list: ?[]const u8, name: []const u8, wildcard: bool) bool {
+    var it = std.mem.splitScalar(u8, list orelse return false, ',');
+    while (it.next()) |x| {
+        const item = std.mem.trim(u8, x, " \t");
+        if (std.ascii.eqlIgnoreCase(item, name) or (wildcard and std.mem.eql(u8, item, "*"))) return true;
+    }
+    return false;
+}
+
+fn preflight(arena: Allocator, client: *Pool, hop: Request, url: Url, own: *const Url) !void {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (hop.headers) |h| if (!isSafe(h)) try names.append(arena, try std.ascii.allocLowerString(arena, h.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn before(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.before);
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    try headers.append(arena, .{ .name = "access-control-request-method", .value = hop.method });
+    if (names.items.len > 0) try headers.append(arena, .{ .name = "access-control-request-headers", .value = try std.mem.join(arena, ",", names.items) });
+    const answer = try exchange(arena, client, null, .{ .url = hop.url, .method = "OPTIONS", .headers = headers.items, .is_third_party = hop.is_third_party, .mode = .cors, .credentials = .omit }, url, own);
+    if (answer != .response or answer.response.status < 200 or answer.response.status > 299) return error.CorsRefused;
+    const response = answer.response;
+    const everyone = hop.credentials != .include;
+    const origin = headerOf(response, "access-control-allow-origin") orelse return error.CorsRefused;
+    if (!std.mem.eql(u8, origin, try own.origin(arena)) and !(everyone and std.mem.eql(u8, origin, "*"))) return error.CorsRefused;
+    if (!everyone and !std.mem.eql(u8, headerOf(response, "access-control-allow-credentials") orelse "", "true")) return error.CorsRefused;
+    const is_plain = for ([_][]const u8{ "GET", "HEAD", "POST" }) |m| {
+        if (std.mem.eql(u8, m, hop.method)) break true;
+    } else false;
+    if (!is_plain and !listAllows(headerOf(response, "access-control-allow-methods"), hop.method, everyone)) return error.CorsRefused;
+    const allowed = headerOf(response, "access-control-allow-headers");
+    for (names.items) |name| if (!listAllows(allowed, name, everyone and !std.mem.eql(u8, name, "authorization"))) return error.CorsRefused;
+}
+
 const Answer = union(enum) { response: Response, redirect: struct { status: u16, to: []const u8 } };
 
 fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Request, url: Url, own: ?*const Url) !Answer {
@@ -111,12 +179,17 @@ fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
         has_accept = true;
         break;
     };
-    if (!has_accept) try headers.append(arena, .{ .name = "accept", .value = if (options.is_navigation) "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" else "*/*" });
+    if (!has_accept) try headers.append(arena, .{ .name = "accept", .value = switch (options.destination) {
+        .document, .iframe => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        .image => "image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+        .style => "text/css,*/*;q=0.1",
+        else => "*/*",
+    } });
     try headers.append(arena, .{ .name = "accept-language", .value = "en-US,en;q=0.9" });
     try headers.appendSlice(arena, options.headers);
     const own_origin = if (own) |o| try o.origin(arena) else null;
     const is_foreign = if (own_origin) |o| !std.mem.eql(u8, o, try url.origin(arena)) else false;
-    if (own_origin) |o| if (!is_safe or (options.is_script and is_foreign)) try headers.append(arena, .{ .name = "origin", .value = o });
+    if (own_origin) |o| if (!is_safe or (options.mode == .cors and is_foreign)) try headers.append(arena, .{ .name = "origin", .value = o });
     if (own) |o| {
         if (std.mem.eql(u8, o.scheme, "http:") or std.mem.eql(u8, o.scheme, "https:")) {
             var ref_url = o.*;
@@ -130,12 +203,17 @@ fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
     }
     const is_same_site = !options.is_third_party and (if (own) |o| Cookies.isSameSite(o, &url) else true);
     const fetch_site: []const u8 = if (own == null) "none" else if (!is_foreign) "same-origin" else if (is_same_site) "same-site" else "cross-site";
-    const fetch_mode: []const u8 = if (options.is_navigation) "navigate" else if (options.is_script) "no-cors" else if (is_foreign) "cors" else "same-origin";
-    const fetch_dest: []const u8 = if (options.is_navigation) "document" else if (options.is_script) "script" else "empty";
+    const fetch_mode: []const u8 = switch (options.mode) {
+        .navigate => "navigate",
+        .cors => "cors",
+        .no_cors => "no-cors",
+        .same_origin => "same-origin",
+    };
     try headers.append(arena, .{ .name = "sec-fetch-site", .value = fetch_site });
     try headers.append(arena, .{ .name = "sec-fetch-mode", .value = fetch_mode });
-    try headers.append(arena, .{ .name = "sec-fetch-dest", .value = fetch_dest });
-    if (options.is_navigation) try headers.append(arena, .{ .name = "upgrade-insecure-requests", .value = "1" });
+    try headers.append(arena, .{ .name = "sec-fetch-dest", .value = @tagName(options.destination) });
+    if (options.mode == .navigate and (options.by_user or own == null)) try headers.append(arena, .{ .name = "sec-fetch-user", .value = "?1" });
+    if (options.mode == .navigate) try headers.append(arena, .{ .name = "upgrade-insecure-requests", .value = "1" });
 
     const jar = switch (options.credentials) {
         .include => cookies,

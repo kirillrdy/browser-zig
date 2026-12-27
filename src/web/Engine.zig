@@ -66,6 +66,7 @@ address_changed: bool = false,
 quiet: bool = false,
 graph_mark: u32 = 0,
 last_error: f64 = 0,
+activated_at: ?f64 = null,
 quit: bool = false,
 full_layout: bool = false,
 sound: ?*const Player.Sound = null,
@@ -77,12 +78,13 @@ pub const Destination = struct {
     url: []const u8,
     post: ?net.Post = null,
     initiator: ?[]const u8 = null,
+    by_user: bool = false,
 
     pub fn request(d: *const Destination, headers: *[1]std.http.Header) net.Request {
         const clean, _ = net.splitFragment(d.url);
-        const post = d.post orelse return .{ .url = clean, .initiator = d.initiator };
+        const post = d.post orelse return .{ .url = clean, .initiator = d.initiator, .by_user = d.by_user };
         headers[0] = .{ .name = "content-type", .value = post.content_type };
-        return .{ .url = clean, .method = "POST", .body = post.body, .headers = headers, .initiator = d.initiator };
+        return .{ .url = clean, .method = "POST", .body = post.body, .headers = headers, .initiator = d.initiator, .by_user = d.by_user };
     }
 };
 
@@ -313,6 +315,10 @@ pub fn destroy(e: *Engine) void {
 
 pub fn now(e: *const Engine) f64 {
     return @as(f64, @floatFromInt(Io.Clock.awake.now(e.io).nanoseconds)) / 1e6;
+}
+
+pub fn isActivated(e: *const Engine) bool {
+    return e.now() - (e.activated_at orelse return false) < 5000;
 }
 
 fn wallClock(context: *anyopaque) f64 {
@@ -602,24 +608,8 @@ pub fn request(e: *Engine, page: *Page, options: net.Request, f: Value) Error!vo
     s.* = .{ .engine = e, .page = page, .callback = f, .credentials = options.credentials, .origin = try e.gpa.dupe(u8, own_origin) };
     try e.requests.append(e.gpa, s);
     var actual = options;
-    if (!net.mayAccess(page.url, options.url) or (cross and !isSimple(options))) actual.url = "blob:refused";
-    actual.is_script = true;
+    if (!net.mayAccess(page.url, options.url) or (cross and (options.mode == .same_origin or (options.mode == .no_cors and !net.isSimple(options))))) actual.url = "blob:refused";
     _ = try e.fetch(actual, .{ .page = page, .context = s, .notify = answerRequest }, false);
-}
-
-fn isSimple(options: net.Request) bool {
-    for ([_][]const u8{ "GET", "HEAD", "POST" }) |m| {
-        if (std.mem.eql(u8, m, options.method)) break;
-    } else return false;
-    outer: for (options.headers) |h| {
-        for ([_][]const u8{ "accept", "accept-language", "content-language" }) |n| if (std.ascii.eqlIgnoreCase(n, h.name)) continue :outer;
-        if (!std.ascii.eqlIgnoreCase(h.name, "content-type")) return false;
-        for ([_][]const u8{ "text/plain", "application/x-www-form-urlencoded", "multipart/form-data" }) |t| {
-            if (std.ascii.startsWithIgnoreCase(h.value, t)) continue :outer;
-        }
-        return false;
-    }
-    return true;
 }
 
 fn mayRead(s: *const ScriptRequest, response: net.Response) Allocator.Error!bool {

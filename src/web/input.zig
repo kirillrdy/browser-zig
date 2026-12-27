@@ -256,6 +256,7 @@ pub fn press(i: *Input, button: Button) Error!void {
         .middle => 4,
     });
     const now = i.engine.now();
+    i.engine.activated_at = now;
     const close = @abs(p[0] - i.last_click.x) < 4 and @abs(p[1] - i.last_click.y) < 4;
     i.clicks = if (now - i.last_click.at < 400 and close) i.clicks + 1 else 1;
     i.last_click = .{ .at = now, .x = p[0], .y = p[1] };
@@ -542,6 +543,7 @@ pub fn focusedPage(i: *Input) ?*Page {
 pub fn key(i: *Input, code: u32, pressed: bool, repeat: bool) Error!bool {
     _ = i.begin() orelse return false;
     const page = i.focusedPage() orelse return false;
+    if (pressed) i.engine.activated_at = i.engine.now();
     if (pressed) if (i.menu) |n| {
         if (try i.menuKey(n, code)) return true;
     };

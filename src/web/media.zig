@@ -323,7 +323,7 @@ fn load(vm: *Vm, c: *const Call) Error!Value {
         try m.page.engine.queueCallback(m.page, m.loaded, .false);
         return .undefined;
     }
-    _ = try m.page.engine.fetch(.{ .url = url }, .{ .page = m.page, .context = m, .notify = received }, false);
+    _ = try m.page.engine.fetch(.{ .url = url, .destination = if (m.node.isTag(.audio)) .audio else .video }, .{ .page = m.page, .context = m, .notify = received }, false);
     return .undefined;
 }
 

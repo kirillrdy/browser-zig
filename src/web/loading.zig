@@ -175,13 +175,22 @@ fn preload(page: *Page, html: []const u8) Error!void {
         } else continue;
         const url = net.resolve(a, base, std.mem.trim(u8, reference, " \t\r\n")) catch continue;
         if (!std.ascii.startsWithIgnoreCase(url, "http") or !net.mayAccess(page.url, url)) continue;
-        _ = try page.engine.fetch(.{ .url = url }, .{ .page = page, .context = page, .notify = ignoreLoad }, true);
+        const is_module = std.ascii.eqlIgnoreCase(attributeOf(t, if (is_script) "type" else "rel") orelse "", if (is_script) "module" else "modulepreload");
+        _ = try page.engine.fetch(.{
+            .url = url,
+            .destination = if (is_script or is_module) .script else .style,
+            .mode = if (is_module or attributeOf(t, "crossorigin") != null) .cors else .no_cors,
+        }, .{ .page = page, .context = page, .notify = ignoreLoad }, true);
     }
 }
 
 fn attributeOf(t: Tokenizer.Token.StartTag, name: []const u8) ?[]const u8 {
     for (t.attributes.items) |x| if (std.mem.eql(u8, x.name, name)) return x.value;
     return null;
+}
+
+fn modeOf(node: *const Node) net.Mode {
+    return if (node.attr("crossorigin") != null) .cors else .no_cors;
 }
 
 fn ignoreLoad(_: *anyopaque, _: *Resource) Error!void {}
@@ -337,7 +346,7 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
         } else {
             s.url = url;
             if (is_module) s.entry = try moduleEntry(page, url) else {
-                s.resource = try page.engine.fetch(.{ .url = url }, .{ .page = page, .context = s, .notify = scriptLoaded }, true);
+                s.resource = try page.engine.fetch(.{ .url = url, .destination = .script, .mode = modeOf(s.node) }, .{ .page = page, .context = s, .notify = scriptLoaded }, true);
                 try hold(page, s.resource.?);
             }
         }
@@ -445,7 +454,7 @@ fn moduleEntry(page: *Page, url: []const u8) Error!*Entry {
     const e = try a.create(Entry);
     e.* = .{ .page = page, .url = try a.dupe(u8, url) };
     try l.modules.put(a, e.url, e);
-    const r = try page.engine.fetch(.{ .url = url }, .{ .page = page, .context = e, .notify = moduleLoaded }, true);
+    const r = try page.engine.fetch(.{ .url = url, .destination = .script, .mode = .cors }, .{ .page = page, .context = e, .notify = moduleLoaded }, true);
     try hold(page, r);
     return e;
 }
@@ -670,7 +679,7 @@ fn startSheet(page: *Page, node: *Node, from_parser: bool) Error!void {
     load.* = .{ .page = page, .node = node, .sheet = sheet, .blocks = from_parser };
     state.load = load;
     if (load.blocks) page.loader.pending_sheets += 1 else page.loader.blockers += 1;
-    try hold(page, try page.engine.fetch(.{ .url = url }, .{ .page = page, .context = load, .notify = sheetLoaded }, true));
+    try hold(page, try page.engine.fetch(.{ .url = url, .destination = .style }, .{ .page = page, .context = load, .notify = sheetLoaded }, true));
 }
 
 fn sheetLoaded(context: *anyopaque, r: *Resource) Error!void {
@@ -710,7 +719,7 @@ pub fn loadImports(sheet: *Sheet, parsed: *const css_parser.Stylesheet) Allocato
         const load = try a.create(SheetLoad);
         load.* = .{ .page = page, .node = null, .sheet = s, .blocks = true };
         page.loader.pending_sheets += 1;
-        try hold(page, try page.engine.fetch(.{ .url = url }, .{ .page = page, .context = load, .notify = sheetLoaded }, true));
+        try hold(page, try page.engine.fetch(.{ .url = url, .destination = .style }, .{ .page = page, .context = load, .notify = sheetLoaded }, true));
     }
 }
 
@@ -793,7 +802,7 @@ fn pictureFor(page: *Page, url: []const u8) Allocator.Error!*Picture {
         p.blocks_load = true;
         l.blockers += 1;
     }
-    const r = try page.engine.fetch(.{ .url = p.url }, .{ .page = page, .context = p, .notify = pictureLoaded }, true);
+    const r = try page.engine.fetch(.{ .url = p.url, .destination = .image }, .{ .page = page, .context = p, .notify = pictureLoaded }, true);
     try hold(page, r);
     if (r.finished) try page.images.map.put(a, p.url, try r.decodedImage());
     return p;
@@ -857,7 +866,10 @@ pub fn navigateFrame(page: *Page, node: *Node, to: Engine.Destination) Error!voi
     const clean, _ = net.splitFragment(load.url);
     if (std.mem.startsWith(u8, clean, "about:")) return page.engine.queue(page, openBlankFrames);
     var headers: [1]std.http.Header = undefined;
-    try hold(page, try page.engine.fetch(to.request(&headers), .{ .page = page, .context = load, .notify = frameLoaded }, false));
+    var request = to.request(&headers);
+    request.destination = .iframe;
+    request.mode = .navigate;
+    try hold(page, try page.engine.fetch(request, .{ .page = page, .context = load, .notify = frameLoaded }, false));
 }
 
 fn openBlankFrames(page: *Page) Error!void {

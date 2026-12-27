@@ -302,7 +302,9 @@ fn request(vm: *Vm, c: *const Call) Error!Value {
     const body: ?[]const u8 = if (c.arg(3).isNullish()) null else js.typed_array.bytesOf(c.arg(3)) orelse try b.string(vm, c.arg(3));
     const mode = try b.string(vm, c.arg(5));
     const credentials = std.meta.stringToEnum(net.Credentials, mode) orelse .same_origin;
-    try page.engine.request(page, .{ .url = try target.format(a), .method = try b.string(vm, c.arg(0)), .headers = headers.items, .body = body, .credentials = credentials }, c.arg(4));
+    const wanted_mode = try b.string(vm, c.arg(6));
+    const fetch_mode: net.Mode = if (std.mem.eql(u8, wanted_mode, "no-cors")) .no_cors else if (std.mem.eql(u8, wanted_mode, "same-origin")) .same_origin else .cors;
+    try page.engine.request(page, .{ .url = try target.format(a), .method = try b.string(vm, c.arg(0)), .headers = headers.items, .body = body, .credentials = credentials, .mode = fetch_mode }, c.arg(4));
     return .undefined;
 }
 
@@ -341,13 +343,112 @@ fn randomBytes(vm: *Vm, c: *const Call) Error!Value {
     return c.arg(0);
 }
 
-fn sha256Digest(vm: *Vm, c: *const Call) Error!Value {
-    const bytes = js.typed_array.bytesOf(c.arg(0)) orelse "";
-    var out: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
-    const array = try js.typed_array.newArray(vm, .uint8, 32);
-    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..32], &out);
+fn newBytes(vm: *Vm, bytes: []const u8) Error!Value {
+    const array = try js.typed_array.newArray(vm, .uint8, @intCast(bytes.len));
+    if (bytes.len > 0) @memcpy(js.typed_array.bytesOf(.object(array)).?[0..bytes.len], bytes);
     return .object(array);
+}
+
+const hashes = .{
+    .{ "SHA-1", std.crypto.hash.Sha1 },
+    .{ "SHA-256", std.crypto.hash.sha2.Sha256 },
+    .{ "SHA-384", std.crypto.hash.sha2.Sha384 },
+    .{ "SHA-512", std.crypto.hash.sha2.Sha512 },
+};
+
+fn digest(vm: *Vm, c: *const Call) Error!Value {
+    const name = try b.string(vm, c.arg(0));
+    const data = js.typed_array.bytesOf(c.arg(1)) orelse "";
+    inline for (hashes) |h| if (std.mem.eql(u8, name, h[0])) {
+        var out: [h[1].digest_length]u8 = undefined;
+        h[1].hash(data, &out, .{});
+        return newBytes(vm, &out);
+    };
+    return .null;
+}
+
+fn hmac(vm: *Vm, c: *const Call) Error!Value {
+    const name = try b.string(vm, c.arg(0));
+    const key = js.typed_array.bytesOf(c.arg(1)) orelse "";
+    const data = js.typed_array.bytesOf(c.arg(2)) orelse "";
+    inline for (hashes) |h| if (std.mem.eql(u8, name, h[0])) {
+        const Hmac = std.crypto.auth.hmac.Hmac(h[1]);
+        var out: [Hmac.mac_length]u8 = undefined;
+        Hmac.create(&out, data, key);
+        return newBytes(vm, &out);
+    };
+    return .null;
+}
+
+fn aesGcm(vm: *Vm, c: *const Call) Error!Value {
+    const encrypts = c.arg(0).truthy();
+    const key = js.typed_array.bytesOf(c.arg(1)) orelse return .null;
+    const iv = js.typed_array.bytesOf(c.arg(2)) orelse return .null;
+    const extra = js.typed_array.bytesOf(c.arg(3)) orelse "";
+    const data = js.typed_array.bytesOf(c.arg(4)) orelse "";
+    if (iv.len != 12) return .null;
+    inline for (.{ std.crypto.aead.aes_gcm.Aes128Gcm, std.crypto.aead.aes_gcm.Aes256Gcm }) |Gcm| if (key.len == Gcm.key_length) {
+        const tag_length = Gcm.tag_length;
+        if (encrypts) {
+            const out = try b.scratch(vm).alloc(u8, data.len + tag_length);
+            Gcm.encrypt(out[0..data.len], out[data.len..][0..tag_length], data, extra, iv[0..12].*, key[0..Gcm.key_length].*);
+            return newBytes(vm, out);
+        }
+        if (data.len < tag_length) return .null;
+        const length = data.len - tag_length;
+        const out = try b.scratch(vm).alloc(u8, length);
+        Gcm.decrypt(out, data[0..length], data[length..][0..tag_length].*, extra, iv[0..12].*, key[0..Gcm.key_length].*) catch return .null;
+        return newBytes(vm, out);
+    };
+    return .null;
+}
+
+const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+
+fn ecSign(vm: *Vm, c: *const Call) Error!Value {
+    const key = js.typed_array.bytesOf(c.arg(0)) orelse return .null;
+    const data = js.typed_array.bytesOf(c.arg(1)) orelse "";
+    if (key.len != 32) return .null;
+    const secret = Ecdsa.SecretKey.fromBytes(key[0..32].*) catch return .null;
+    const pair = Ecdsa.KeyPair.fromSecretKey(secret) catch return .null;
+    var noise: [Ecdsa.noise_length]u8 = undefined;
+    b.engineOf(vm).io.random(&noise);
+    const signature = pair.sign(data, noise) catch return .null;
+    return newBytes(vm, &signature.toBytes());
+}
+
+fn ecVerify(_: *Vm, c: *const Call) Error!Value {
+    const key = js.typed_array.bytesOf(c.arg(0)) orelse return .false;
+    const signature = js.typed_array.bytesOf(c.arg(1)) orelse return .false;
+    const data = js.typed_array.bytesOf(c.arg(2)) orelse "";
+    if (signature.len != 64) return .false;
+    const public = Ecdsa.PublicKey.fromSec1(key) catch return .false;
+    Ecdsa.Signature.fromBytes(signature[0..64].*).verify(data, public) catch return .false;
+    return .boolean(true);
+}
+
+fn ecPublic(vm: *Vm, c: *const Call) Error!Value {
+    const key = js.typed_array.bytesOf(c.arg(0)) orelse return .null;
+    if (key.len == 32) {
+        const secret = Ecdsa.SecretKey.fromBytes(key[0..32].*) catch return .null;
+        const pair = Ecdsa.KeyPair.fromSecretKey(secret) catch return .null;
+        return newBytes(vm, &pair.public_key.toUncompressedSec1());
+    }
+    const public = Ecdsa.PublicKey.fromSec1(key) catch return .null;
+    return newBytes(vm, &public.toUncompressedSec1());
+}
+
+fn ecShared(vm: *Vm, c: *const Call) Error!Value {
+    const key = js.typed_array.bytesOf(c.arg(0)) orelse return .null;
+    const other = js.typed_array.bytesOf(c.arg(1)) orelse return .null;
+    if (key.len != 32) return .null;
+    const public = Ecdsa.PublicKey.fromSec1(other) catch return .null;
+    const point = public.p.mul(key[0..32].*, .big) catch return .null;
+    return newBytes(vm, &point.affineCoordinates().x.toBytes(.big));
+}
+
+fn processors(_: *Vm, _: *const Call) Error!Value {
+    return .int(@intCast(std.Thread.getCpuCount() catch 1));
 }
 
 fn ecGenerateP256(vm: *Vm, _: *const Call) Error!Value {
@@ -387,9 +488,18 @@ fn postTarget(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
+fn isLive(_: *Vm, c: *const Call) Error!Value {
+    const page: *Page = @ptrCast(@alignCast(b.hostPointer(c.arg(0), &b.window_class) orelse return .false));
+    return .boolean(!page.detached);
+}
+
 fn getStorage(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOf(vm);
-    const key = try std.fmt.allocPrint(b.scratch(vm), "{s}{s}", .{ if (c.native().magic == 0) "local:" else "session:", if (try url_parser.parse(b.scratch(vm), page.url, null)) |u| (if (std.mem.eql(u8, u.scheme, "file:")) "file:" else try u.origin(b.scratch(vm))) else "null" });
+    const key = try std.fmt.allocPrint(b.scratch(vm), "{s}{s}", .{ switch (c.native().magic) {
+        0 => "local:",
+        1 => "session:",
+        else => "databases:",
+    }, if (try url_parser.parse(b.scratch(vm), page.url, null)) |u| (if (std.mem.eql(u8, u.scheme, "file:")) "file:" else try u.origin(b.scratch(vm))) else "null" });
     return page.engine.storage(vm, key);
 }
 
@@ -492,7 +602,14 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "encode", .{}, encodeUtf8 },
         .{ "decode", .{}, decodeUtf8 },
         .{ "random", .{}, randomBytes },
-        .{ "sha256", .{}, sha256Digest },
+        .{ "digest", .{}, digest },
+        .{ "hmac", .{}, hmac },
+        .{ "aesGcm", .{}, aesGcm },
+        .{ "ecSign", .{}, ecSign },
+        .{ "ecVerify", .{}, ecVerify },
+        .{ "ecPublic", .{}, ecPublic },
+        .{ "ecShared", .{}, ecShared },
+        .{ "processors", .{}, processors },
         .{ "ecGenerateP256", .{}, ecGenerateP256 },
         .{ "parseDocument", .{}, nodes.parseDocument },
         .{ "serialize", .{}, serialize },
@@ -500,6 +617,8 @@ pub fn hostObject(vm: *Vm) Error!*Object {
         .{ "needGeometry", .{}, setNeedsFrame },
         .{ "localStorage", .{ .magic = 0 }, getStorage },
         .{ "sessionStorage", .{ .magic = 1 }, getStorage },
+        .{ "databases", .{ .magic = 2 }, getStorage },
+        .{ "isLive", .{}, isLive },
         .{ "submitForm", .{}, formEntries },
         .{ "media", .{}, @import("media.zig").create },
     });
