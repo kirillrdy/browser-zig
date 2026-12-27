@@ -106,6 +106,15 @@ test "a second browser reads a site's data but leaves it alone" {
     try expect(s, "other", "local", "k", "mine");
 }
 
+fn age(f: *Fixture, origin: []const u8) !void {
+    const path = try fileOf(f, origin, "lock");
+    defer gpa.free(path);
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    defer file.close(io);
+    const past: std.Io.Timestamp = .{ .nanoseconds = (try file.stat(io)).mtime.nanoseconds - std.time.ns_per_hour };
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = past } });
+}
+
 test "quotas are kept and old sites make room" {
     var f: Fixture = try .init();
     defer f.deinit();
@@ -118,6 +127,7 @@ test "quotas are kept and old sites make room" {
         try std.testing.expectError(error.QuotaExceeded, put(s, "old", "local", "4", page));
         try put(s, "old", "local", "3", page);
     }
+    try age(&f, "old");
     {
         const s = try f.open();
         defer close(s);
@@ -128,6 +138,7 @@ test "quotas are kept and old sites make room" {
         defer close(s);
         s.limits = .{ .site = 400_000, .total = 400_000 };
         for ([_][]const u8{ "1", "2", "3" }) |k| try put(s, "newest", "local", k, page);
+        s.drain();
     }
     const s = try f.open();
     defer close(s);
