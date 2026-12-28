@@ -26,6 +26,15 @@ const cases = [_]Case{
     .{ .source = "function C(v) { this.v = v; if (v % 2) return { v: 'o' } } class D extends C { constructor(v) { super(v); this.w = new.target === D } } let r; for (let i = 0; i < 61; i++) r = new D(i); const q = new D(1); [r.v, r.w, r instanceof D, q.v, q instanceof D].join()", .expected = "60,true,true,o,false" },
     .{ .source = "function t(x) { let s = ''; for (const v of x) s += v === v ? typeof v + (v == null) + !v + (v < 1) + ' ' : 'nan '; return s } for (let i = 0; i < 40; i++) t([i]); t([0, NaN, '', null, undefined, 0.5, 1n])", .expected = "numberfalsetruetrue nan stringfalsetruetrue objecttruetruetrue undefinedtruetruefalse numberfalsefalsetrue bigintfalsefalsefalse " },
     .{ .source = "var g = 1; function f() { return g } let r = ''; for (let i = 0; i < 60; i++) { if (i == 20) g = 'b'; if (i == 40) { delete globalThis.g; globalThis.g = 'c' } const v = String(f()); if (!r.endsWith(v)) r += v } r", .expected = "1bc" },
+    .{ .source = "class A { #v = 1; get v() { return this.#v++ } get w() { return this.v + this.v } get deep() { return this.n-- > 0 ? this.deep + 1 : 0 } } const a = new A; function f(o) { return o.w * 2 + o.v } let s = 0; for (let i = 0; i < 60; i++) { s += f(a); a.n = 5; s += a.deep } s", .expected = "27390" },
+    .{ .source = "let n = 0; const o = { get v() { if (++n > 40) throw new Error('at ' + n); return n } }; function f() { try { return o.v } catch (e) { return e.message } finally { n += 0 } } let r; for (let i = 0; i < 50; i++) r = f(); r + n", .expected = "at 5050" },
+    .{ .source = "const o = { get v() { const x = this; return () => x.k }, k: 7, get list() { return [3, 1, 2].sort((a, b) => a - b) } }; function f(p) { let a = p.v, b = p.list; return a() + b[0] + b[2] } let s = 0; for (let i = 0; i < 40; i++) s += f(o); s", .expected = "440" },
+    .{ .source = "const m = new Map([[1, 2]]); const p = { __proto__: { get k() { return this.j } }, j: 1 }; function f(x) { return x.k + m.size } let s = 0; for (let i = 0; i < 40; i++) { if (i == 20) Object.defineProperty(p, 'k', { value: 10 }); s += f(p) } s", .expected = "260" },
+    .{ .source = "function copy(x) { const r = {}; for (const k in x) if (Object.prototype.hasOwnProperty.call(x, k)) r[k] = x[k]; return r } let r = ''; for (let i = 0; i < 60; i++) { if (i == 40) Object.defineProperty(Object.prototype, 'b', { set(v) { r += v }, configurable: true }); r += Object.keys(copy({ a: 1, b: 2 })).length } delete Object.prototype.b; r", .expected = "222222222222222222222222222222222222222211111111111111111111" },
+    .{ .source = "const p = {}; function put(k, frozen) { const o = Object.create(p); if (frozen) Object.preventExtensions(o); o[k] = 1; return o.hasOwnProperty(k) ? 1 : 0 } let s = 0; for (let i = 0; i < 60; i++) s += put('z' + i % 3, i > 50); const o = Object.create(p); const before = o.hasOwnProperty('q'); p.q = 1; const mid = o.hasOwnProperty('q') + ',' + o.q; o.q = 2; const own = o.hasOwnProperty('q'); delete o.q; [s, before, mid, own, o.hasOwnProperty('q'), o.q].join()", .expected = "51,false,false,1,true,false,1" },
+    .{ .source = "class P { m() { return 1 } get g() { return this.x } } class Q extends P { m() { return 2 + super.m() } } const all = [{ x: 1 }, { y: 0, x: 2 }, { a: 1, b: 2, c: 3, d: 4, e: 5, x: 3 }, Object.create({ x: 4 }), {}, new P, new Q, [], () => 1]; function f(o) { return (o.x ?? 'n') + ',' + (o.m ? o.m() : '') } function set(o, v) { o.x = v } let r; for (let i = 0; i < 90; i++) { r = []; for (const o of all) { r.push(f(o)); if (i > 60) set(o, i) } if (i == 30) P.prototype.x = 'p'; if (i == 45) delete P.prototype.x; if (i == 50) P.prototype.m = () => 9 } r.join()", .expected = "88,,88,,88,,88,,88,,88,9,88,11,88,,88," },
+    .{ .source = "function f(o) { o.v = o.v + 1; return o.v } let s = ''; const mk = () => ({ v: 1 }); for (let i = 0; i < 50; i++) f(mk()); const z = Object.freeze(mk()), w = Object.defineProperty(mk(), 'v', { writable: false }), g = { get v() { return 5 }, set v(x) { s += x } }; for (let i = 0; i < 3; i++) s += [f(z), f(w), f(g), f(mk())].join(); s", .expected = "1,1,5,21,1,5,21,1,5,2" },
+    .{ .source = "function f(a, b, c) { return this.k + a + (b ?? 'x') + (c ?? 'y') + arguments.length } const g = f.bind({ k: 1 }, 'a'), h = g.bind(null, 'b'), z = f.bind({ k: 2 }), e = function () { throw new Error(this) }.bind('t'), as = (async (v) => v).bind(null, 1), gen = function* (v) { yield v }.bind(null, 4); let s = ''; for (let i = 0; i < 30; i++) { let x; try { e() } catch (r) { x = r.message } s = [g('q'), h('r', 's'), z(), g(), x, as() instanceof Promise, [...gen()][0], Math.max.bind(null, 3)(2), h.call(9, 'w'), h.apply(9, ['v', 'u'])].join() } s", .expected = "1aqy2,1abr4,NaNxy0,1axy1,t,true,4,3,1abw3,1abv4" },
     .{ .source = "let log = ''; const o = { valueOf() { log += 'v'; return 2 }, toString() { log += 's'; return 'x' } }; function f(a, b) { return a - b + a[b] } for (let i = 0; i < 40; i++) f([1, 2], 1); String(f(o, 1)) + log", .expected = "NaNv" },
 };
 
@@ -136,4 +145,33 @@ test "code memory is never writable while it can run, and is reused when functio
     try testing.expect(vm.jit.memory.?.used < used * 2);
     const p = try protections(vm.jit.memory.?);
     try testing.expect(p.executable and !p.both);
+}
+
+test "remembered lookups follow deletions and prototypes" {
+    for ([_]Case{
+        .{ .source = "const o = { a: 1, b: 2, c: 3 }; delete o.a; let r = ''; for (let i = 0; i < 30; i++) { o['k'] = i; const x = o.hasOwnProperty('k'); delete o['k']; r += (x ? 1 : 0) + '' + (o.hasOwnProperty('k') ? 1 : 0) + ('k' in o ? 1 : 0) } r === '100'.repeat(30) ? 'ok' : r", .expected = "ok" },
+        .{ .source = "const o = { a: 1, b: 2, c: 3 }; delete o.a; let r = 0; for (let i = 0; i < 30; i++) { o['k'] = i; delete o['k']; o['k'] = 5; r += o['k'] + Object.keys(o).length } r", .expected = "240" },
+        .{ .source = "const o = { a: 1, b: 2, c: 3 }; delete o.a; let r = 0; for (let i = 0; i < 30; i++) { o.k = i; delete o.k; o.k = 5; r += o.k + Object.keys(o).length } r", .expected = "240" },
+        .{ .source = "const p = { k: 7 }, o = Object.create(p); o.a = 1; o.b = 2; delete o.a; let r = 0; for (let i = 0; i < 30; i++) { o.k = 1; const f = (x) => x.k; r += f(o); delete o.k; r += f(o) * 10 + (o.k === 7) } r", .expected = "2160" },
+        .{ .source = "const p = { k: 7, m() { return 'p' } }; const mk = () => { const o = Object.create(p); o.a = 1; return o }; const one = mk(); one.k = 1; const two = mk(); two['m'] = () => 'own'; const o = mk(); let r = ''; for (let i = 0; i < 3; i++) r += [o.k, o['k'], o.m(), 'k' in o, o.hasOwnProperty('k'), o.hasOwnProperty('m'), one.k, two.m()].join(); r", .expected = "7,7,p,true,false,false,1,own7,7,p,true,false,false,1,own7,7,p,true,false,false,1,own" },
+    }) |c| for ([_]u32{ never, 1, 100 }) |threshold| try expectSame(c, threshold, false);
+}
+
+test "JSON objects that look like the one before are read the same way" {
+    for ([_]Case{
+        .{ .source = "const t = [{ a: 1, b: [{ a: 2 }, { a: 3, c: { a: 4 } }] }, { a: 5, b: 6 }, { a: 7, c: 8 }, { b: 9, a: 1 }, { a: 1 }, {}, { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 }, { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 'é漢' }]; const s = JSON.stringify(t); const o = JSON.parse(s); o[0].z = 1; [JSON.stringify(JSON.parse(s)) === s, JSON.stringify(JSON.parse(s.replace('漢', 'e'))) === s.replace('漢', 'e'), Object.keys(JSON.parse(s)[1]).join('')].join()", .expected = "true,true,ab" },
+        .{ .source = "JSON.stringify(JSON.parse('[{\"a\":1,\"b\":2},{\"a\":1,\"a\":3,\"b\":2},{\"a\":1,\"\\\\u0062\":4,\"c\":1},{\"a\":1,\"b\\\\t\":1},{\"a\":1,\"7\":2,\"b\":3},{\"a\":1,\"7\":2,\"b\":3},{\"__proto__\":1,\"a\":2},{\"__proto__\":3,\"a\":4},{\"a\\\\\\\\b\":1},{\"a\\\\b\":1}]'))", .expected = "[{\"a\":1,\"b\":2},{\"a\":3,\"b\":2},{\"a\":1,\"b\":4,\"c\":1},{\"a\":1,\"b\\t\":1},{\"7\":2,\"a\":1,\"b\":3},{\"7\":2,\"a\":1,\"b\":3},{\"__proto__\":1,\"a\":2},{\"__proto__\":3,\"a\":4},{\"a\\\\b\":1},{\"a\\b\":1}]" },
+        .{ .source = "['{\"a\":1,}', '[{\"a\":1},{\"a\" 1}]', '[{\"a\":1},{\"a', '[{\"a\":1},{a:1}]', '{\"a\":1', '[1 2]', '\"a'].map((x) => { try { JSON.parse(x); return 'none' } catch (e) { return e.name } }).join()", .expected = "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError" },
+    }) |c| {
+        try expectSame(c, never, false);
+        try expectSame(c, never, true);
+    }
+}
+
+test "regular expressions find every place where they can start" {
+    for ([_]Case{
+        .{ .source = "const pad = 'x'.repeat(37); const f = (re, t) => { const m = re.exec(t); return m ? m.index + ':' + m[0] : '-' }; [f(/<script|<style|<link/i, pad + '<a><STYLE'), f(/<script|<style|<link/i, pad + '<'), f(/ab|c/, pad + 'c'), f(/ab|c/, 'a'), f(/a?b/, pad + 'ab'), f(/a+b/, pad + 'aab'), f(/a{2}b/, 'aaab'), f(/(?:a|b)(?:c|d)/, pad + 'acbd'), f(/a(?=b)/, 'aab'), f(/a$/, 'aa'), f(/a\\b/, 'aba'), f(/a(b|)/, pad + 'a')].join()", .expected = "40:<STYLE,-,37:c,-,37:ab,37:aab,1:aab,37:ac,1:a,1:a,2:a,37:a" },
+        .{ .source = "const f = (re, t) => { const m = re.exec(t); return m ? m.index + ':' + m[0].length : '-' }; const w = '漢'.repeat(21); [f(/kx/i, w + '\\u212ax'), f(/kx/iu, w + '\\u212ax'), f(/s[^]/iu, w + '\\u017f\\u{1f600}'), f(/[é漢]b/, w + 'b'), f(/\\u{1f600}b/u, w + '\\u{1f600}b'), f(/.b/u, '\\u{1f600}b'), f(/.b/, '\\u{1f600}b'), f(/é\\u00ff/, 'é\\u0100é\\u00ff')].join()", .expected = "-,21:2,21:3,20:2,21:3,0:3,1:2,2:2" },
+        .{ .source = "'<b>&amp;<i>'.replace(/<b|&a|<i/g, (m, i) => i) + ' ' + 'a1b2c3'.split(/[a-c]\\d/).length + ' ' + [...'xaxbxa'.matchAll(/x[ab]/g)].map((m) => m.index)", .expected = "0>3mp;8> 4 0,2,4" },
+    }) |c| try expectSame(c, never, false);
 }

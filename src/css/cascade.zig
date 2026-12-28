@@ -118,6 +118,7 @@ pub const RuleSet = struct {
     positions: std.ArrayList(PositionRule) = .empty,
     parents: std.ArrayList(PositionRule) = .empty,
     states: std.ArrayList(StateRule) = .empty,
+    states_above: std.ArrayList(StateRule) = .empty,
 };
 
 const StateRule = struct {
@@ -247,9 +248,10 @@ fn addSheet(c: *Cascade, rules: *RuleSet, sheet: *const parser.Stylesheet, origi
                 else => {},
             }
             try recordFeatures(a, rules, s);
-            for (rules.states.items[known_states..]) |x| if (x.source == .validity) {
-                c.uses_validity = true;
-            };
+            for (rules.states.items[known_states..]) |x| {
+                if (x.source == .validity) c.uses_validity = true;
+                if (x.reaches_ancestors) try rules.states_above.append(a, x);
+            }
             known_states = rules.states.items.len;
             if (readsAttribute(rule.declarations)) for (rule.declarations) |d| {
                 if (d.property != .content) continue;
@@ -363,8 +365,7 @@ fn positionEffect(rules: []const PositionRule, node: *const Node) Invalidation {
 
 fn stateEffect(rules: *const RuleSet, node: *const Node, source: ?StateSource, is_ancestor: bool) Invalidation {
     var effect: Invalidation = .{};
-    for (rules.states.items) |*rule| {
-        if (is_ancestor and !rule.reaches_ancestors) continue;
+    for (if (is_ancestor) rules.states_above.items else rules.states.items) |*rule| {
         if (source) |s| if (rule.source != s and (rule.source != .validity or s == .other)) continue;
         if (rule.compound) |compound| if (!selector.mayMatch(compound, node)) continue;
         effect.merge(rule.effect);

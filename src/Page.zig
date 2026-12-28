@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("Arena.zig");
 const dom = @import("dom.zig");
 const Node = dom.Node;
 const net = @import("net.zig");
@@ -43,11 +44,11 @@ pub const OpenerPolicy = enum { none, allows_popups, same_origin };
 
 gpa: Allocator,
 engine: *Engine,
-arena: std.heap.ArenaAllocator,
-rules_arena: std.heap.ArenaAllocator,
-style_arena: std.heap.ArenaAllocator,
-layout_arena: std.heap.ArenaAllocator,
-scratch: std.heap.ArenaAllocator,
+arena: Arena,
+rules_arena: Arena,
+style_arena: Arena,
+layout_arena: Arena,
+scratch: Arena,
 realm: *js.Realm,
 id: u32,
 is_worker: bool = false,
@@ -185,6 +186,8 @@ fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewpo
     page.cascade.viewport = viewport;
     page.cascade.provider = .{ .context = page, .sheets = loading.shadowSheets };
     page.images.source = .{ .context = page, .request = loading.requestImage };
+    page.images.recent = try page.arena.allocator().create(Image.Store.Recent);
+    page.images.recent.?.* = .{ .arena = page.arena.allocator() };
     const saved: ?*js.Realm = if (vm.has_realm) vm.realm else null;
     defer if (saved) |s| {
         vm.realm = s;

@@ -264,7 +264,7 @@ fn pushHtml(b: *TreeBuilder, attributes: ?[]const dom.Attribute) Allocator.Error
 fn mergeAttributes(b: *TreeBuilder, node: *Node, attributes: []const dom.Attribute) Allocator.Error!void {
     for (attributes) |a| {
         if (std.mem.eql(u8, a.name, "id")) node.document.noteId(a.value);
-        if (node.attr(a.name) == null) try node.data.element.attributes.append(b.arena, a);
+        if (node.attr(a.name) == null) try node.setAttribute(b.arena, a.name, a.value);
     }
 }
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("../Arena.zig");
 const Budget = @import("Budget.zig");
 const Heap = @import("Heap.zig");
 const Value = @import("value.zig").Value;
@@ -16,7 +17,7 @@ const Code = bytecode.Code;
 const Closure = bytecode.Closure;
 const Upvalue = bytecode.Upvalue;
 const Cache = bytecode.Cache;
-const Realm = @import("Realm.zig");
+pub const Realm = @import("Realm.zig");
 const BigInt = @import("bigint.zig").BigInt;
 const number = @import("number.zig");
 const function = @import("function.zig");
@@ -292,9 +293,6 @@ pub noinline fn collect(vm: *Vm) void {
     defer h.collecting = false;
     h.markAll(&vm.names);
     h.markOptional(vm.absent);
-    vm.lookups = @splat(.{});
-    vm.function_shapes = @splat(.{});
-    vm.result_shape = .{};
     for (vm.symbols) |s| h.markCell(s);
     for (vm.single_characters) |s| h.markCell(s);
     var registry = vm.symbol_registry.iterator();
@@ -333,8 +331,21 @@ pub noinline fn collect(vm: *Vm) void {
     if (vm.host.trace) |f| f(vm.host.context.?, h);
     markNativeStack(h, vm.native_base);
     h.drain();
+    vm.forgetDead();
     vm.atoms.dropDead();
     h.sweep();
+}
+
+fn forgetDead(vm: *Vm) void {
+    for (&vm.lookups) |*l| {
+        const shape = l.shape orelse continue;
+        const holder_lives = if (l.holder) |o| Heap.isMarked(o) else true;
+        if (!Heap.isMarked(shape) or !holder_lives or !Heap.valueIsLive(l.key)) l.* = .{};
+    }
+    for ([_]*Growth{ &vm.function_shapes[0], &vm.function_shapes[1], &vm.result_shape }) |g| {
+        const from = g.from orelse continue;
+        if (!Heap.isMarked(from) or !Heap.isMarked(g.to)) g.* = .{};
+    }
 }
 
 noinline fn markNativeStack(h: *Heap, base: usize) void {
@@ -440,19 +451,19 @@ pub fn errorTitle(vm: *Vm, o: *Object) Error!Value {
 
 pub fn concat(vm: *Vm, a: *String, b: *String) Error!*String {
     if (@as(usize, a.len) + b.len > String.max_length) return vm.throwRange("Invalid string length", .{});
-    return .concat(&vm.heap, a, b);
+    return try .concat(&vm.heap, a, b);
 }
 
 pub fn newObject(vm: *Vm) Allocator.Error!*Object {
-    return vm.newObjectFrom(.object_prototype, .object);
+    return try vm.newObjectFrom(.object_prototype, .object);
 }
 
 pub fn newObjectFrom(vm: *Vm, prototype: Realm.Intrinsic, class: object.Class) Allocator.Error!*Object {
-    return vm.newObjectWith(vm.realm.get(prototype), class);
+    return try vm.newObjectWith(vm.realm.get(prototype), class);
 }
 
 pub fn newObjectWith(vm: *Vm, prototype: ?*Object, class: object.Class) Allocator.Error!*Object {
-    return .init(&vm.heap, try Object.shapeFor(&vm.heap, prototype), class);
+    return try .init(&vm.heap, try Object.shapeFor(&vm.heap, prototype), class);
 }
 
 pub fn newCellObject(vm: *Vm, prototype: *Object, class: object.Class, cell: *anyopaque) Allocator.Error!*Object {
@@ -507,7 +518,7 @@ pub fn newClosure(vm: *Vm, code: *Code, frame: *Frame) Allocator.Error!*Object {
         c.upvalue_count += 1;
     }
     if (code.kind == .arrow) c.home = frame.closure.home;
-    return vm.functionObject(c);
+    return try vm.functionObject(c);
 }
 
 pub fn functionObject(vm: *Vm, c: *Closure) Allocator.Error!*Object {
@@ -567,11 +578,11 @@ pub fn closeUpvalues(frame: *Frame, from: u32) void {
 
 pub fn toKey(vm: *Vm, v: Value) Error!Value {
     if (v.isInt() and v.asInt() >= 0) return v;
-    if (v.isString()) return vm.stringKey(v.asString());
+    if (v.isString()) return try vm.stringKey(v.asString());
     if (v.isSymbol()) return v;
     const p = try vm.toPrimitive(v, .string);
     if (p.isSymbol()) return p;
-    return vm.stringKey(try vm.toString(p));
+    return try vm.stringKey(try vm.toString(p));
 }
 
 pub fn stringKey(vm: *Vm, s: *String) Error!Value {
@@ -697,22 +708,22 @@ pub fn preventExtensions(vm: *Vm, o: *Object) Error!bool {
 }
 
 pub fn get(vm: *Vm, base: Value, key: Value) Error!Value {
-    if (base.isObject()) return vm.getFrom(base.asObject(), key, base);
+    if (base.isObject()) return try vm.getFrom(base.asObject(), key, base);
     if (base.isString()) {
         const s = base.asString();
         if (key == vm.name(.length)) return .from(s.len);
-        if (key.isInt() and key.asInt() < s.len) return vm.characterAt(s, @intCast(key.asInt()));
+        if (key.isInt() and key.asInt() < s.len) return try vm.characterAt(s, @intCast(key.asInt()));
     }
     const p = vm.prototypeOfPrimitive(base) orelse {
         const text = try vm.describeKey(key);
         defer vm.gpa.free(text);
         return vm.throwType("Cannot read properties of {s} (reading '{s}')", .{ if (base == .null) "null" else "undefined", text });
     };
-    return vm.getFrom(p, key, base);
+    return try vm.getFrom(p, key, base);
 }
 
 pub fn getNamed(vm: *Vm, base: Value, text: []const u8) Error!Value {
-    return vm.get(base, try vm.keyFrom(text));
+    return try vm.get(base, try vm.keyFrom(text));
 }
 
 pub fn prototypeOfPrimitive(vm: *Vm, v: Value) ?*Object {
@@ -732,6 +743,36 @@ pub fn characterAt(vm: *Vm, s: *String, i: usize) Error!Value {
     return .string(try .fromUtf16(&vm.heap, &.{c}));
 }
 
+pub fn stringMember(vm: *Vm, key: Value) ?Value {
+    const p = vm.realm.get(.string_prototype);
+    const seen = vm.lookup(p.shape, key);
+    if (seen.shape != p.shape or seen.key != key or seen.holder != null or seen.place.accessor or key == vm.name(.length)) return null;
+    const v = p.slot(seen.place.slot).*;
+    return if (v == .empty) null else v;
+}
+
+pub fn knownMember(vm: *Vm, o: *Object, s: *String) ?Value {
+    if (!s.atom) return null;
+    switch (o.class) {
+        .object, .function, .array => {},
+        else => return null,
+    }
+    const key: Value = .string(s);
+    const seen = vm.lookup(o.shape, key);
+    if (seen.shape != o.shape or seen.key != key or seen.place.accessor) return null;
+    if (seen.holder != null and seen.epoch != vm.heap.prototype_epoch) return null;
+    const v = (seen.holder orelse o).slot(seen.place.slot).*;
+    return if (v == .empty) null else v;
+}
+
+pub fn knownSlot(vm: *Vm, o: *Object, s: *String) ?*Value {
+    if (!s.atom or (o.class != .object and o.class != .function)) return null;
+    const key: Value = .string(s);
+    const seen = vm.lookup(o.shape, key);
+    if (seen.shape != o.shape or seen.key != key or seen.holder != null or seen.place.accessor or !seen.place.writable) return null;
+    return o.slot(seen.place.slot);
+}
+
 pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value {
     var it: ?*Object = start;
     var cachable = !key.isInt();
@@ -740,8 +781,8 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
         else => {
             const seen = vm.lookup(start.shape, key);
             if (seen.shape == start.shape and seen.key == key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
-                const v = (seen.holder orelse start).slot(seen.slot).*;
-                if (seen.accessor) return vm.call(.object(v.asCell(Accessor).getter orelse return .undefined), receiver, &.{});
+                const v = (seen.holder orelse start).slot(seen.place.slot).*;
+                if (seen.place.accessor) return try vm.call(.object(v.asCell(Accessor).getter orelse return .undefined), receiver, &.{});
                 if (v != .empty) return v;
             }
         },
@@ -750,13 +791,13 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
         switch (o.class) {
             .array => if (key == vm.name(.length)) return .from(o.length),
             .string => if (key.isInt() or key == vm.name(.length)) {
-                if (try vm.getOwn(o, key)) |p| return vm.propertyValue(p, receiver);
+                if (try vm.getOwn(o, key)) |p| return try vm.propertyValue(p, receiver);
                 it = o.shape.prototype;
                 continue;
             },
             .module_namespace, .host => {
                 cachable = false;
-                if (try vm.getOwn(o, key)) |p| return vm.propertyValue(p, receiver);
+                if (try vm.getOwn(o, key)) |p| return try vm.propertyValue(p, receiver);
                 it = o.shape.prototype;
                 continue;
             },
@@ -781,14 +822,12 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
                 .shape = start.shape,
                 .key = key,
                 .holder = if (o == start) null else o,
-                .slot = e.slot,
                 .epoch = vm.heap.prototype_epoch,
-                .accessor = e.flags.accessor,
-                .writable = e.flags.writable,
+                .place = .{ .slot = @intCast(e.slot), .writable = e.flags.writable, .accessor = e.flags.accessor },
             };
             if (e.flags.accessor) {
                 const getter = slot.asCell(Accessor).getter orelse return .undefined;
-                return vm.call(.object(getter), receiver, &.{});
+                return try vm.call(.object(getter), receiver, &.{});
             }
             if (slot.* == .empty and o.class == .function) try vm.materializePrototype(o, slot);
             return slot.*;
@@ -806,40 +845,49 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
 
 fn propertyValue(vm: *Vm, p: Property, receiver: Value) Error!Value {
     if (!p.flags.accessor) return p.value;
-    return vm.call(.object(p.getter orelse return .undefined), receiver, &.{});
+    return try vm.call(.object(p.getter orelse return .undefined), receiver, &.{});
+}
+
+/// The getter that reading `key` calls, when an earlier read found one.
+pub fn knownGetter(vm: *Vm, o: *Object, key: Value) ?*Object {
+    switch (o.class) {
+        .object, .array, .function, .platform => {},
+        else => return null,
+    }
+    const seen = vm.lookup(o.shape, key);
+    if (seen.shape != o.shape or seen.key != key or !seen.place.accessor) return null;
+    if (seen.holder != null and seen.epoch != vm.heap.prototype_epoch) return null;
+    return (seen.holder orelse o).slot(seen.place.slot).asCell(Accessor).getter;
 }
 
 pub fn getCached(vm: *Vm, base: Value, cache: *Cache) Error!Value {
     if (!base.isObject()) {
         if (base.isString() and cache.key == vm.name(.length)) return .from(base.asString().len);
-        return vm.get(base, cache.key);
+        return try vm.get(base, cache.key);
     }
     const o = base.asObject();
     switch (o.class) {
-        .string, .module_namespace, .host, .typed_array, .proxy => return vm.getFrom(o, cache.key, base),
+        .string, .module_namespace, .host, .typed_array, .proxy => return try vm.getFrom(o, cache.key, base),
         .array => if (cache.key == vm.name(.length)) return .from(o.length),
         else => {},
     }
-    if (cache.key.isInt()) return vm.getFrom(o, cache.key, base);
+    if (cache.key.isInt()) return try vm.getFrom(o, cache.key, base);
     const seen = vm.lookup(o.shape, cache.key);
     if (seen.shape == o.shape and seen.key == cache.key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
-        const v = (seen.holder orelse o).slot(seen.slot).*;
-        if (seen.accessor) {
+        const v = (seen.holder orelse o).slot(seen.place.slot).*;
+        if (seen.place.accessor) {
             const getter = v.asCell(Accessor).getter orelse return .undefined;
-            return vm.call(.object(getter), base, &.{});
+            return try vm.call(.object(getter), base, &.{});
         }
         if (v != .empty) {
-            cache.shape = o.shape;
-            cache.holder = seen.holder;
-            cache.slot = seen.slot;
-            cache.epoch = seen.epoch;
+            cache.fill(o.shape, seen.holder, seen.place.slot, seen.epoch);
             return v;
         }
     }
     var it: ?*Object = o;
     while (it) |holder| : (it = holder.shape.prototype) {
         switch (holder.class) {
-            .string, .module_namespace, .host, .typed_array, .proxy => return vm.getFrom(holder, cache.key, base),
+            .string, .module_namespace, .host, .typed_array, .proxy => return try vm.getFrom(holder, cache.key, base),
             .array => if (cache.key == vm.name(.length)) return .from(holder.length),
             else => {},
         }
@@ -849,37 +897,29 @@ pub fn getCached(vm: *Vm, base: Value, cache: *Cache) Error!Value {
             .shape = o.shape,
             .key = cache.key,
             .holder = if (holder == o) null else holder,
-            .slot = e.slot,
             .epoch = vm.heap.prototype_epoch,
-            .accessor = e.flags.accessor,
-            .writable = e.flags.writable,
+            .place = .{ .slot = @intCast(e.slot), .writable = e.flags.writable, .accessor = e.flags.accessor },
         };
         if (e.flags.accessor) {
             const getter = slot.asCell(Accessor).getter orelse return .undefined;
-            return vm.call(.object(getter), base, &.{});
+            return try vm.call(.object(getter), base, &.{});
         }
         if (slot.* == .empty and holder.class == .function) try vm.materializePrototype(holder, slot);
-        if (holder == o) {
-            cache.shape = o.shape;
-            cache.holder = null;
-            cache.slot = e.slot;
-        } else if (!o.shape.dictionary) {
-            cache.shape = o.shape;
-            cache.holder = holder;
-            cache.slot = e.slot;
-            cache.epoch = vm.heap.prototype_epoch;
-        }
+        if (holder == o or !o.shape.dictionary) cache.fill(o.shape, if (holder == o) null else holder, e.slot, vm.heap.prototype_epoch);
         return slot.*;
     }
     if (!o.shape.dictionary) {
         const holder = try vm.absentHolder();
         seen.* = .{ .shape = o.shape, .key = cache.key, .holder = holder, .epoch = vm.heap.prototype_epoch };
-        cache.shape = o.shape;
-        cache.holder = holder;
-        cache.slot = 0;
-        cache.epoch = vm.heap.prototype_epoch;
+        cache.fill(o.shape, holder, 0, vm.heap.prototype_epoch);
     }
     return .undefined;
+}
+
+/// Whether an earlier search found that neither `o` nor its prototypes have `key`.
+pub fn knownAbsent(vm: *Vm, o: *Object, key: Value) bool {
+    const seen = vm.lookup(o.shape, key);
+    return seen.shape == o.shape and seen.key == key and seen.holder != null and seen.holder == vm.absent and seen.epoch == vm.heap.prototype_epoch;
 }
 
 fn absentHolder(vm: *Vm) Error!*Object {
@@ -890,19 +930,21 @@ fn absentHolder(vm: *Vm) Error!*Object {
     return o;
 }
 
-const Lookup = struct {
+pub const Lookup = struct {
     shape: ?*object.Shape = null,
     key: Value = .undefined,
     holder: ?*Object = null,
-    slot: u32 = 0,
+    place: Place = .{ .slot = 0 },
     epoch: u32 = 0,
-    accessor: bool = false,
-    writable: bool = false,
+
+    pub const Place = packed struct(u32) { slot: u30, writable: bool = false, accessor: bool = false };
+    pub const factor = 0x9E37_79B9_7F4A_7C15;
+    pub const shift = 53;
 };
 
 fn lookup(vm: *Vm, shape: *const object.Shape, key: Value) *Lookup {
-    const mixed = ((@intFromPtr(shape) >> 4) ^ (@backingInt(key) >> 3)) *% 0x9E37_79B9_7F4A_7C15;
-    return &vm.lookups[mixed >> 53];
+    const mixed = ((@intFromPtr(shape) >> 4) ^ (@backingInt(key) >> 3)) *% Lookup.factor;
+    return &vm.lookups[mixed >> Lookup.shift];
 }
 
 pub fn setCached(vm: *Vm, base: Value, cache: *Cache, value: Value, strict: bool) Error!void {
@@ -915,19 +957,17 @@ pub fn setCached(vm: *Vm, base: Value, cache: *Cache, value: Value, strict: bool
         } and !cache.key.isInt();
         if (plain) {
             const seen = vm.lookup(o.shape, cache.key);
-            if (seen.shape == o.shape and seen.key == cache.key and seen.holder == null and seen.writable and !seen.accessor) {
-                cache.shape = o.shape;
+            if (seen.shape == o.shape and seen.key == cache.key and seen.holder == null and seen.place.writable and !seen.place.accessor) {
                 cache.next_shape = null;
-                cache.slot = seen.slot;
-                o.slot(seen.slot).* = value;
+                cache.fill(o.shape, null, seen.place.slot, 0);
+                o.slot(seen.place.slot).* = value;
                 return;
             }
             if (o.shape.find(cache.key)) |e| {
                 if (e.flags.writable and !e.flags.accessor) {
-                    seen.* = .{ .shape = o.shape, .key = cache.key, .slot = e.slot, .writable = true };
-                    cache.shape = o.shape;
+                    seen.* = .{ .shape = o.shape, .key = cache.key, .place = .{ .slot = @intCast(e.slot), .writable = true } };
                     cache.next_shape = null;
-                    cache.slot = e.slot;
+                    cache.fill(o.shape, null, e.slot, 0);
                     o.slot(e.slot).* = value;
                     return;
                 }
@@ -947,7 +987,7 @@ pub fn setCached(vm: *Vm, base: Value, cache: *Cache, value: Value, strict: bool
             }
         }
     }
-    return vm.setProperty(base, cache.key, value, strict);
+    return try vm.setProperty(base, cache.key, value, strict);
 }
 
 pub fn setProperty(vm: *Vm, base: Value, key: Value, value: Value, strict: bool) Error!void {
@@ -963,7 +1003,7 @@ pub fn setProperty(vm: *Vm, base: Value, key: Value, value: Value, strict: bool)
 }
 
 pub fn put(vm: *Vm, o: *Object, key: Value, value: Value) Error!void {
-    return vm.setProperty(.object(o), key, value, true);
+    return try vm.setProperty(.object(o), key, value, true);
 }
 
 pub fn putNamed(vm: *Vm, o: *Object, text: []const u8, value: Value) Error!void {
@@ -972,6 +1012,7 @@ pub fn putNamed(vm: *Vm, o: *Object, text: []const u8, value: Value) Error!void 
 
 pub fn setOn(vm: *Vm, start: *Object, key: Value, value: Value, receiver: Value) Error!bool {
     var it: ?*Object = start;
+    var is_plain = !key.isInt() and !start.shape.dictionary;
     while (it) |o| : (it = o.shape.prototype) {
         const own = receiver.isObject() and receiver.asObject() == o;
         switch (o.class) {
@@ -986,6 +1027,10 @@ pub fn setOn(vm: *Vm, start: *Object, key: Value, value: Value, receiver: Value)
             .host => if (own) if (o.data.host.class.set) |f| if (try f(vm, o, key, value)) return true,
             .array => if (key == vm.name(.length) and own) return vm.setArrayLength(o, value),
             else => {},
+        }
+        switch (o.class) {
+            .object, .function, .platform => {},
+            else => is_plain = false,
         }
         if (key.isInt() and own) {
             const i: u32 = @intCast(key.asInt());
@@ -1012,6 +1057,7 @@ pub fn setOn(vm: *Vm, start: *Object, key: Value, value: Value, receiver: Value)
             o.slot(e.slot).* = value;
             return true;
         }
+        is_plain = false;
         break;
     }
     if (!receiver.isObject()) return false;
@@ -1025,6 +1071,7 @@ pub fn setOn(vm: *Vm, start: *Object, key: Value, value: Value, receiver: Value)
     }
     if (!o.extensible) return false;
     if (o.class == .module_namespace) return false;
+    if (is_plain) vm.lookup(o.shape, key).* = .{ .shape = o.shape, .key = key, .holder = try vm.absentHolder(), .epoch = vm.heap.prototype_epoch };
     try vm.addNew(o, key, value, .data) orelse return false;
     return true;
 }
@@ -1204,6 +1251,20 @@ pub fn deleteOwn(vm: *Vm, o: *Object, key: Value) Error!bool {
 }
 
 pub fn hasOwn(vm: *Vm, o: *Object, key: Value) Error!bool {
+    switch (o.class) {
+        .object, .function, .array => if (!key.isInt()) {
+            if (o.class == .array and key == vm.name(.length)) return true;
+            const seen = vm.lookup(o.shape, key);
+            if (seen.shape == o.shape and seen.key == key) {
+                if (seen.holder == null) return true;
+                if (seen.epoch == vm.heap.prototype_epoch) return false;
+            }
+            const e = o.shape.find(key) orelse return false;
+            seen.* = .{ .shape = o.shape, .key = key, .place = .{ .slot = @intCast(e.slot), .writable = e.flags.writable, .accessor = e.flags.accessor } };
+            return true;
+        },
+        else => {},
+    }
     return try vm.getOwn(o, key) != null;
 }
 
@@ -1211,7 +1272,7 @@ pub fn hasProperty(vm: *Vm, start: *Object, key: Value) Error!bool {
     var it: ?*Object = start;
     while (it) |o| : (it = o.shape.prototype) {
         if (o.class == .proxy) return proxy.has(vm, o, key);
-        if (try vm.getOwn(o, key) != null) return true;
+        if (try vm.hasOwn(o, key)) return true;
         if (o.class == .typed_array and typed_array.isIndexKey(vm, key)) return false;
     }
     return false;
@@ -1227,7 +1288,8 @@ pub fn ownKeys(vm: *Vm, o: *Object, list: *std.ArrayList(Value)) Error!void {
         .host => if (o.data.host.class.keys) |f| try f(vm, o, list),
         else => {},
     }
-    for (o.items(), 0..) |v, i| if (v != .empty) try list.append(gpa, .int(@intCast(i)));
+    try list.ensureUnusedCapacity(gpa, @as(usize, o.element_count) + o.shape.count + 1);
+    for (o.items(), 0..) |v, i| if (v != .empty) list.appendAssumeCapacity(.int(@intCast(i)));
     if (o.shape.dictionary) {
         const start = list.items.len;
         for (o.shape.entries()) |e| if (e.key.isInt()) try list.append(gpa, e.key);
@@ -1286,8 +1348,9 @@ pub fn toPrimitive(vm: *Vm, v: Value, hint: Hint) Error!Value {
 }
 
 pub fn toNumber(vm: *Vm, v: Value) Error!f64 {
+    if (v.isNumber()) return v.asNumber();
     return switch (v.typeOf()) {
-        .number => v.asNumber(),
+        .number => unreachable,
         .undefined => std.math.nan(f64),
         .null => 0,
         .boolean => if (v == .true) 1 else 0,
@@ -1339,8 +1402,9 @@ pub fn relativeIndex(vm: *Vm, v: Value, len: u53, default: u53) Error!u53 {
 }
 
 pub fn toString(vm: *Vm, v: Value) Error!*String {
+    if (v.isString()) return v.asString();
     return switch (v.typeOf()) {
-        .string => v.asString(),
+        .string => unreachable,
         .undefined => vm.name(.undefined).asString(),
         .null => vm.name(.null).asString(),
         .boolean => vm.name(if (v == .true) .true else .false).asString(),
@@ -1349,7 +1413,7 @@ pub fn toString(vm: *Vm, v: Value) Error!*String {
             var digits: [number.max_int_digits]u8 = undefined;
             var buffer: [128]u8 = undefined;
             const text = if (v.isInt()) number.formatInt(&digits, v.asInt()) else number.format(&buffer, v.asDouble());
-            return .fromLatin1(&vm.heap, text);
+            return try .fromLatin1(&vm.heap, text);
         },
         .symbol => vm.throwType("Cannot convert a Symbol value to a string", .{}),
         .bigint => {
@@ -1482,7 +1546,7 @@ pub fn getMethod(vm: *Vm, v: Value, key: Value) Error!?Value {
 pub fn invoke(vm: *Vm, v: Value, key: Value, args: []const Value) Error!Value {
     const f = try vm.get(v, key);
     if (!isCallable(f)) return vm.throwKey("{s} is not a function", key);
-    return vm.call(f, v, args);
+    return try vm.call(f, v, args);
 }
 
 pub fn checkNative(vm: *Vm) Error!void {
@@ -1499,21 +1563,21 @@ pub fn call(vm: *Vm, f: Value, this: Value, args: []const Value) Error!Value {
             if (code.is_generator or code.is_async) return generator.start(vm, o, this, args);
             if (code.is_class_constructor) return vm.throwClassCall(code);
             try vm.pushFrame(o, this, .undefined, args, true);
-            return interpreter.run(vm, null);
+            return try interpreter.run(vm, null);
         },
         .native_function => {
             const n = o.cell(function.Native);
             const saved = vm.realm;
             vm.realm = n.realm;
             defer vm.realm = saved;
-            return n.function(vm, &.{ .this = this, .args = args, .callee = o });
+            return try n.function(vm, &.{ .this = this, .args = args, .callee = o });
         },
         .bound_function => {
             const b = o.cell(function.Bound);
-            if (b.args.len == 0) return vm.call(.object(b.target), b.this, args);
+            if (b.args.len == 0) return try vm.call(.object(b.target), b.this, args);
             const all = try std.mem.concat(vm.gpa, Value, &.{ b.args, args });
             defer vm.gpa.free(all);
-            return vm.call(.object(b.target), b.this, all);
+            return try vm.call(.object(b.target), b.this, all);
         },
         .proxy => return proxy.call(vm, o, this, args),
         else => return vm.throwType("object is not a function", .{}),
@@ -1536,20 +1600,20 @@ pub fn construct(vm: *Vm, f: Value, args: []const Value, new_target: Value) Erro
             const this: Value = if (c.code.is_derived) .empty else .object(try vm.newObjectWith(try vm.prototypeFor(new_target, .object_prototype), .object));
             try vm.pushFrame(o, this, new_target, args, true);
             vm.frames[vm.depth - 1].is_construct = true;
-            return interpreter.run(vm, null);
+            return try interpreter.run(vm, null);
         },
         .native_function => {
             const n = o.cell(function.Native);
             const saved = vm.realm;
             vm.realm = n.realm;
             defer vm.realm = saved;
-            return n.function(vm, &.{ .this = .undefined, .args = args, .new_target = new_target, .callee = o });
+            return try n.function(vm, &.{ .this = .undefined, .args = args, .new_target = new_target, .callee = o });
         },
         .bound_function => {
             const b = o.cell(function.Bound);
             const all = try std.mem.concat(vm.gpa, Value, &.{ b.args, args });
             defer vm.gpa.free(all);
-            return vm.construct(.object(b.target), all, if (new_target == f) .object(b.target) else new_target);
+            return try vm.construct(.object(b.target), all, if (new_target == f) .object(b.target) else new_target);
         },
         .proxy => return proxy.construct(vm, o, args, new_target),
         else => unreachable,
@@ -1648,7 +1712,7 @@ pub fn handleException(vm: *Vm) bool {
 pub const CompileOptions = struct { url: []const u8 = "", strict: bool = false };
 
 pub fn compileScript(vm: *Vm, source: []const u8, options: CompileOptions) Error!*Code {
-    var arena: std.heap.ArenaAllocator = .init(vm.gpa);
+    var arena: Arena = .init(vm.gpa);
     defer arena.deinit();
     const owned = try vm.newSource(source, options.url);
     var parser: @import("Parser.zig") = .init(arena.allocator(), owned.text);
@@ -1677,7 +1741,7 @@ pub fn runCode(vm: *Vm, code: *Code, this: Value) Error!Value {
     const f = try vm.functionObject(c);
     try vm.checkNative();
     try vm.pushFrame(f, this, .undefined, &.{}, true);
-    return interpreter.run(vm, null);
+    return try interpreter.run(vm, null);
 }
 
 pub fn directEval(vm: *Vm, frame: *Frame, env_id: u16, arg: Value) Error!Value {
@@ -1685,7 +1749,7 @@ pub fn directEval(vm: *Vm, frame: *Frame, env_id: u16, arg: Value) Error!Value {
     const text = try vm.utf8(vm.gpa, arg);
     defer vm.gpa.free(text);
     const env = frame.code.eval_envs[env_id];
-    var arena: std.heap.ArenaAllocator = .init(vm.gpa);
+    var arena: Arena = .init(vm.gpa);
     defer arena.deinit();
     const owned = try vm.newSource(text, "eval");
     var parser: @import("Parser.zig") = .init(arena.allocator(), owned.text);
@@ -1709,7 +1773,7 @@ pub fn directEval(vm: *Vm, frame: *Frame, env_id: u16, arg: Value) Error!Value {
     const f = try vm.functionObject(cl);
     try vm.checkNative();
     try vm.pushFrame(f, frame.this, .undefined, &.{}, true);
-    return interpreter.run(vm, null);
+    return try interpreter.run(vm, null);
 }
 
 pub fn evaluate(vm: *Vm, source: []const u8, url: []const u8) Error!Value {
@@ -1717,7 +1781,7 @@ pub fn evaluate(vm: *Vm, source: []const u8, url: []const u8) Error!Value {
 }
 
 pub fn createFunction(vm: *Vm, parameters: []const u8, body: []const u8, is_async: bool, is_generator: bool) Error!Value {
-    var arena: std.heap.ArenaAllocator = .init(vm.gpa);
+    var arena: Arena = .init(vm.gpa);
     defer arena.deinit();
     var parser: @import("Parser.zig") = .init(arena.allocator(), "");
     const parsed = parser.parseFunctionParts(parameters, body, is_async, is_generator);

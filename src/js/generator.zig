@@ -6,7 +6,8 @@ const Error = Vm.Error;
 const Call = Vm.Call;
 const Frame = Vm.Frame;
 const Value = @import("value.zig").Value;
-const Object = @import("object.zig").Object;
+const object = @import("object.zig");
+const Object = object.Object;
 const bytecode = @import("bytecode.zig");
 const interpreter = @import("interpreter.zig");
 const promise = @import("promise.zig");
@@ -168,9 +169,9 @@ pub fn resumeGenerator(vm: *Vm, g: *Generator, mode: Frame.ResumeMode, value: Va
         .return_ => vm.iterResult(value, true),
     };
     const v = try continueFrame(vm, g, mode, value);
-    if (g.state == .done) return vm.iterResult(v, true);
+    if (g.state == .done) return try vm.iterResult(v, true);
     if (g.suspension == .delegate) return v;
-    return vm.iterResult(v, false);
+    return try vm.iterResult(v, false);
 }
 
 pub fn stepAsync(vm: *Vm, g: *Generator, mode: Frame.ResumeMode, value: Value) Error!void {
@@ -324,7 +325,7 @@ fn closeAndThrow(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn unwrapResult(vm: *Vm, c: *const Call) Error!Value {
-    return vm.iterResult(c.arg(0), c.native().magic == 1);
+    return try vm.iterResult(c.arg(0), c.native().magic == 1);
 }
 
 pub fn asyncFromSync(vm: *Vm, iterator: Value, next: Value) Error!Value {
@@ -340,8 +341,11 @@ pub const ForIn = struct {
     object: ?*Object,
     keys: std.ArrayList(Value) = .empty,
     index: usize = 0,
+    own: usize = 0,
+    shape: ?*object.Shape = null,
 
     pub fn trace(f: *ForIn, h: *Heap) void {
+        h.markOptional(f.shape);
         h.markOptional(f.object);
         h.markAll(f.keys.items);
     }
@@ -356,6 +360,7 @@ pub const ForIn = struct {
         if (v.isNullish()) return .cell(f);
         const o = try vm.toObject(v);
         f.object = o;
+        if (try f.startPlain(vm, o)) return .cell(f);
         var seen: std.HashMapUnmanaged(Value, void, Value.HashContext, 80) = .empty;
         defer seen.deinit(vm.gpa);
         var keys: std.ArrayList(Value) = .empty;
@@ -378,6 +383,36 @@ pub const ForIn = struct {
             }
         }
         return .cell(f);
+    }
+
+    fn isPlain(o: *const Object) bool {
+        return switch (o.class) {
+            .proxy, .host, .string, .typed_array, .module_namespace => false,
+            else => true,
+        };
+    }
+
+    fn startPlain(f: *ForIn, vm: *Vm, o: *Object) Error!bool {
+        if (!isPlain(o) or o.shape.dictionary) return false;
+        var it = o.shape.prototype;
+        while (it) |p| : (it = p.shape.prototype) {
+            if (!isPlain(p) or p.element_count > 0) return false;
+            for (p.shape.entries()) |e| if (e.flags.enumerable and !e.key.isSymbol() and e.key != .empty) return false;
+        }
+        try f.keys.ensureTotalCapacityPrecise(vm.gpa, @as(usize, o.element_count) + o.shape.count);
+        for (o.items(), 0..) |v, i| if (v != .empty) f.keys.appendAssumeCapacity(.int(@intCast(i)));
+        for (o.shape.entries()) |e| if (e.flags.enumerable and e.key.isString()) f.keys.appendAssumeCapacity(e.key);
+        f.own = f.keys.items.len;
+        f.shape = o.shape;
+        return true;
+    }
+
+    pub fn nextOwn(f: *ForIn) ?Value {
+        if (f.index >= f.own or f.object.?.shape != f.shape) return null;
+        const key = f.keys.items[f.index];
+        if (!key.isString()) return null;
+        f.index += 1;
+        return key;
     }
 
     pub fn next(f: *ForIn, vm: *Vm) Error!?Value {

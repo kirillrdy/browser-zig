@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("../Arena.zig");
 const Io = std.Io;
 const Library = @import("../font/Library.zig");
 const css_parser = @import("../css/parser.zig");
@@ -39,8 +40,8 @@ client: *net.Pool,
 lib: *Library,
 vm: *Vm,
 wake: ?std.posix.fd_t,
-scratch: std.heap.ArenaAllocator,
-permanent: std.heap.ArenaAllocator,
+scratch: Arena,
+permanent: Arena,
 selectors: std.StringHashMapUnmanaged([]const selector.Selector) = .empty,
 property_names: std.AutoHashMapUnmanaged(Value, ?[]const u8) = .empty,
 private: [8]*js.Symbol,
@@ -152,6 +153,7 @@ pub const Resource = struct {
     image: ?*const Image = null,
     image_decoded: bool = false,
     code: ?*Code = null,
+    module: ?*js.Module.Compiled = null,
     key: []const u8 = "",
     owner: ?*Page = null,
     seen_by: u32 = 0,
@@ -436,7 +438,10 @@ fn traceAll(context: *anyopaque, h: *Heap) void {
     var stores = e.storages.valueIterator();
     while (stores.next()) |v| h.mark(v.*);
     var resources = e.resources.valueIterator();
-    while (resources.next()) |r| h.markOptional(r.*.code);
+    while (resources.next()) |r| {
+        h.markOptional(r.*.code);
+        h.markOptional(r.*.module);
+    }
     h.markOptional(e.prelude);
 }
 
@@ -1046,6 +1051,15 @@ fn frame(e: *Engine) Error!void {
         e.enter(p);
         if (contexts.isHidden(p)) try p.updateTitle() else try p.updateRendering();
     }
+}
+
+/// Collects garbage while nothing else is due, so that it seldom has to happen in the middle of a script.
+pub fn tidy(e: *Engine) void {
+    const vm = e.vm;
+    if (!vm.heap.wantsCollection() or vm.depth != 0) return;
+    if (e.timeout()) |t| if (t < 1) return;
+    vm.enterNative();
+    vm.collect();
 }
 
 pub fn timeout(e: *const Engine) ?f64 {

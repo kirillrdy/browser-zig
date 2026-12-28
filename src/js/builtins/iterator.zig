@@ -92,7 +92,7 @@ fn loadMethod(vm: *Vm, c: *const Call) Error!Value {
     _ = try vm.get(.object(vm.realm.global), try vm.keyFrom("Iterator"));
     const f = try vm.get(.object(p), key);
     if (f == Value.object(c.callee)) return vm.throwType("Iterator helper is not available", .{});
-    return vm.call(f, c.this, c.args);
+    return try vm.call(f, c.this, c.args);
 }
 
 pub fn install(vm: *Vm) Error!void {

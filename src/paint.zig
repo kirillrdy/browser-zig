@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("Arena.zig");
 const Canvas = @import("Canvas.zig");
 const Image = @import("Image.zig");
 const Animation = @import("image/Animation.zig");
@@ -614,7 +615,7 @@ pub const Painter = struct {
         const top = Canvas.snap((baseline + below) * p.scale + p.y);
         var from = x;
         if (s.skip_ink) {
-            var arena_state: std.heap.ArenaAllocator = .init(p.lib.gpa);
+            var arena_state: Arena = .init(p.lib.gpa);
             defer arena_state.deinit();
             const style = try f.textStyle(p.lib);
             var it: Library.GlyphIterator = .{ .lib = p.lib, .style = style, .text = string };
@@ -647,7 +648,7 @@ pub const Painter = struct {
         const dots = "\u{2026}";
         const dots_width = try p.lib.textWidth(try layout.textStyle(p.lib, holder), dots);
         if (room <= 0) return;
-        var arena: std.heap.ArenaAllocator = .init(p.lib.gpa);
+        var arena: Arena = .init(p.lib.gpa);
         defer arena.deinit();
         const clusters = try Library.Text.clusters(p.lib, arena.allocator(), style, string);
         const from_end = f.isRightToLeft() != holder.is_rtl;
@@ -866,6 +867,7 @@ pub const Painter = struct {
             .svg => |v| try svg.draw(p.lib, p.canvas, v.root, .{ width, height }, @round(x * p.scale + p.x), @round(y * p.scale + p.y), width * p.scale, height * p.scale, p.invert),
             .canvas => |n| if (canvas_element.contextOf(n)) |c| {
                 if (c.pixels.len == 0) return;
+                try c.settle();
                 const at = p.deviceRect(x, y, width, height);
                 p.canvas.drawLayer(.{ .width = c.width, .height = c.height, .pixels = c.pixels }, .{ @floatFromInt(at.left), @floatFromInt(at.top), @floatFromInt(at.right - at.left), @floatFromInt(at.bottom - at.top) }, 1);
             },

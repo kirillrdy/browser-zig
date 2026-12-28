@@ -72,12 +72,14 @@ pub fn nodeFrom(v: Value) ?*Node {
 }
 
 pub fn thisNode(vm: *Vm, c: *const Call) Error!*Node {
-    return nodeFrom(c.this) orelse vm.throwType("Illegal invocation", .{});
+    if (nodeFrom(c.this)) |n| return n;
+    return vm.throwType("Illegal invocation", .{});
 }
 
 pub fn thisElement(vm: *Vm, c: *const Call) Error!*Node {
     const n = try thisNode(vm, c);
-    return if (n.data == .element) n else vm.throwType("Illegal invocation", .{});
+    if (n.data == .element) return n;
+    return vm.throwType("Illegal invocation", .{});
 }
 
 pub fn argNode(vm: *Vm, c: *const Call, i: usize) Error!*Node {
@@ -90,11 +92,11 @@ pub fn pageOfNode(node: *const Node) *Page {
 
 pub fn wrap(node: *Node) Error!Value {
     if (node.wrapper) |w| return .object(@ptrCast(@alignCast(w)));
-    return pageOfNode(node).wrapNode(node);
+    return try pageOfNode(node).wrapNode(node);
 }
 
 pub fn wrapOptional(node: ?*Node) Error!Value {
-    return wrap(node orelse return .null);
+    return try wrap(node orelse return .null);
 }
 
 pub fn string(vm: *Vm, v: Value) Error![]const u8 {
@@ -116,7 +118,7 @@ pub fn argString(vm: *Vm, c: *const Call, i: usize) Error![]const u8 {
 }
 
 pub fn text(vm: *Vm, s: []const u8) Error!Value {
-    return vm.newString(s);
+    return try vm.newString(s);
 }
 
 pub fn atom(vm: *Vm, s: []const u8) Error!Value {
@@ -137,7 +139,7 @@ pub fn throwDom(vm: *Vm, name: []const u8, comptime format: []const u8, args: an
 
 pub fn member(vm: *Vm, options: Value, name: []const u8) Error!Value {
     if (!options.isObject()) return .undefined;
-    return vm.get(options, .string(try vm.intern(name)));
+    return try vm.get(options, .string(try vm.intern(name)));
 }
 
 pub fn flag(vm: *Vm, options: Value, name: []const u8) Error!bool {

@@ -76,7 +76,7 @@ pub fn preventExtensions(vm: *Vm, o: *Object) Error!bool {
 pub fn getOwn(vm: *Vm, o: *Object, key: Value) Error!?Vm.Property {
     if (key.isSymbol() and key.asSymbol().private) return null;
     const t = try trap(vm, o, .getOwnPropertyDescriptor);
-    const f = t.function orelse return vm.getOwn(t.target, key);
+    const f = t.function orelse return try vm.getOwn(t.target, key);
     const r = try vm.call(f, t.handler, &.{ .object(t.target), try vm.keyToValue(key) });
     if (!r.isObject() and r != .undefined) return vm.throwType("'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined", .{});
     const actual = try vm.getOwn(t.target, key);
@@ -130,7 +130,7 @@ pub fn has(vm: *Vm, o: *Object, key: Value) Error!bool {
 
 pub fn get(vm: *Vm, o: *Object, key: Value, receiver: Value) Error!Value {
     const t = try trap(vm, o, .get);
-    const f = t.function orelse return vm.getFrom(t.target, key, receiver);
+    const f = t.function orelse return try vm.getFrom(t.target, key, receiver);
     const v = try vm.call(f, t.handler, &.{ .object(t.target), try vm.keyToValue(key), receiver });
     if (t.target.class != .proxy) if (try vm.getOwn(t.target, key)) |a| if (!a.flags.configurable) {
         if (!a.flags.accessor and !a.flags.writable and !v.sameValue(a.value) or a.flags.accessor and a.getter == null and v != .undefined)
@@ -187,14 +187,14 @@ pub fn ownKeys(vm: *Vm, o: *Object, list: *std.ArrayList(Value)) Error!void {
 
 pub fn call(vm: *Vm, o: *Object, this: Value, args: []const Value) Error!Value {
     const t = try trap(vm, o, .apply);
-    const f = t.function orelse return vm.call(.object(t.target), this, args);
-    return vm.call(f, t.handler, &.{ .object(t.target), this, .object(try vm.newArray(args)) });
+    const f = t.function orelse return try vm.call(.object(t.target), this, args);
+    return try vm.call(f, t.handler, &.{ .object(t.target), this, .object(try vm.newArray(args)) });
 }
 
 pub fn construct(vm: *Vm, o: *Object, args: []const Value, new_target: Value) Error!Value {
     const t = try trap(vm, o, .construct);
     const target = if (new_target == Value.object(o)) new_target else new_target;
-    const f = t.function orelse return vm.construct(.object(t.target), args, target);
+    const f = t.function orelse return try vm.construct(.object(t.target), args, target);
     const r = try vm.call(f, t.handler, &.{ .object(t.target), .object(try vm.newArray(args)), new_target });
     if (!r.isObject()) return vm.throwType("proxy [[Construct]] must return an object", .{});
     return r;

@@ -419,9 +419,23 @@ pub fn firstMatch(top: *Node, list: []const selector.Selector) ?*Node {
     if (simpleKind(list)) |s| if (s == .id) {
         if (top.data == .document) return elementById(top.document, s.id);
     };
-    var it: ?*Node = top.following(top);
-    while (it) |n| : (it = n.following(top)) if (n.data == .element and selector.matchesAny(list, n, .{ .anchor = top, .scope = if (top.isShadowRoot()) top else null })) return n;
-    return null;
+    if (list.len == 1 and top.data == .document) {
+        const context: selector.Context = .{ .anchor = top };
+        for (list[0].compounds[0].parts) |*part| {
+            const name, const value = switch (part.*) {
+                .class => |v| .{ "class", v },
+                .attribute => |a| if (a.op == .equals and !a.ignore_case) .{ a.name, a.value } else continue,
+                else => continue,
+            };
+            switch (top.document.index.find(top.document, name, value)) {
+                .unknown => continue,
+                .none => return null,
+                .only => |n| return if (selector.matchesIn(&list[0], n, context)) n else null,
+            }
+        }
+    }
+    var search: selector.Search = .init(list, top, .{ .anchor = top, .scope = if (top.isShadowRoot()) top else null });
+    return search.next();
 }
 
 pub fn elementById(doc: *dom.Document, id: []const u8) ?*Node {
@@ -446,8 +460,8 @@ fn querySelectorAll(vm: *Vm, c: *const Call) Error!Value {
     var out: std.ArrayList(*Node) = .empty;
     const a = b.scratch(vm);
     const context: selector.Context = .{ .anchor = n, .scope = if (n.isShadowRoot()) n else null };
-    var it: ?*Node = n.following(n);
-    while (it) |x| : (it = x.following(n)) if (x.data == .element and selector.matchesAny(list, x, context)) try out.append(a, x);
+    var search: selector.Search = .init(list, n, context);
+    while (search.next()) |x| try out.append(a, x);
     return collections.static(b.pageOfNode(n), out.items);
 }
 

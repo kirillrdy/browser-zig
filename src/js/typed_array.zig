@@ -237,7 +237,7 @@ fn allocate(vm: *Vm, length: usize, max: ?usize, prototype: *Object, shared: boo
     errdefer vm.gpa.free(memory);
     const b = try vm.heap.create(Buffer);
     b.* = .{ .memory = memory, .length = length, .max_length = max, .shared = shared };
-    return vm.newCellObject(prototype, .array_buffer, b);
+    return try vm.newCellObject(prototype, .array_buffer, b);
 }
 
 pub fn adoptBuffer(vm: *Vm, memory: []align(8) u8, length: usize, max_length: ?usize) Error!*Object {
@@ -245,13 +245,13 @@ pub fn adoptBuffer(vm: *Vm, memory: []align(8) u8, length: usize, max_length: ?u
     const b = try vm.heap.create(Buffer);
     b.* = .{ .memory = memory, .length = length, .max_length = max_length };
     vm.heap.external(memory.len);
-    return vm.newCellObject(vm.realm.get(.array_buffer_prototype), .array_buffer, b);
+    return try vm.newCellObject(vm.realm.get(.array_buffer_prototype), .array_buffer, b);
 }
 
 pub fn borrowedBuffer(vm: *Vm, memory: []align(8) u8, owner: *anyopaque) Error!*Object {
     const b = try vm.heap.create(Buffer);
     b.* = .{ .memory = memory, .length = memory.len, .owner = owner };
-    return vm.newCellObject(vm.realm.get(.array_buffer_prototype), .array_buffer, b);
+    return try vm.newCellObject(vm.realm.get(.array_buffer_prototype), .array_buffer, b);
 }
 
 pub fn newArray(vm: *Vm, kind: Kind, length: usize) Error!*Object {
@@ -265,7 +265,7 @@ pub fn newView(vm: *Vm, kind: Kind, buffer: *Object, offset: usize, length: ?usi
         v.count = n;
         v.end = offset + n * kind.size();
     }
-    return vm.newCellObject(prototype, .typed_array, v);
+    return try vm.newCellObject(prototype, .typed_array, v);
 }
 
 pub fn bytesOf(v: Value) ?[]u8 {

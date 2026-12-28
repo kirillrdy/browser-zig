@@ -366,7 +366,7 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
         entry.* = .{ .page = page, .url = page.base_url };
         try l.inline_modules.append(a, entry);
         s.entry = entry;
-        try parseModule(entry, s.text, page.base_url);
+        try parseModule(entry, .{ .text = s.text }, page.base_url);
     } else {
         s.state = .ready;
     }
@@ -478,26 +478,35 @@ fn moduleLoaded(context: *anyopaque, r: *Resource) Error!void {
         e.state = .failed;
         e.failure = .object(try vm.newError(.type_error, try std.fmt.allocPrint(page.engine.scratch.allocator(), "Failed to fetch dynamically imported module: {s}", .{e.url})));
     } else {
-        var text = r.body();
-        if (std.mem.endsWith(u8, net.splitFragment(e.url)[0], ".json")) text = try std.fmt.allocPrint(page.engine.scratch.allocator(), "export default {s};", .{text});
-        try parseModule(e, text, r.url());
+        if (r.module) |compiled| {
+            try parseModule(e, .{ .compiled = compiled }, r.url());
+        } else {
+            var text = r.body();
+            if (std.mem.endsWith(u8, net.splitFragment(e.url)[0], ".json")) text = try std.fmt.allocPrint(page.engine.scratch.allocator(), "export default {s};", .{text});
+            try parseModule(e, .{ .text = text }, r.url());
+            if (e.module) |m| r.module = m.compiled;
+        }
     }
     try checkGraphs(page);
 }
 
-fn parseModule(e: *Entry, text: []const u8, url: []const u8) Error!void {
+fn parseModule(e: *Entry, from: union(enum) { text: []const u8, compiled: *js.Module.Compiled }, url: []const u8) Error!void {
     const page = e.page;
     const vm = page.engine.vm;
     const a = page.arena.allocator();
     const saved = vm.realm;
     vm.realm = page.realm;
     defer vm.realm = saved;
-    const m = js.Module.parse(vm, text, url) catch |err| {
-        if (err != error.JsException) return err;
-        e.state = .failed;
-        e.failure = vm.exception;
-        return;
+    const compiled = switch (from) {
+        .compiled => |c| c,
+        .text => |text| js.Module.compile(vm, text, url) catch |err| {
+            if (err != error.JsException) return err;
+            e.state = .failed;
+            e.failure = vm.exception;
+            return;
+        },
     };
+    const m = try js.Module.create(vm, compiled);
     e.module = m;
     m.host = e;
     e.dependencies = try a.alloc(*Entry, m.requests.len);

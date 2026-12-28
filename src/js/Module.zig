@@ -19,13 +19,13 @@ arena: *std.heap.ArenaAllocator,
 gpa: Allocator,
 url: []const u8,
 realm: *Realm,
-source: *bytecode.Source,
-program: ?*const ast.Program,
-code: ?*bytecode.Code = null,
-requests: []const []const u8 = &.{},
+compiled: *Compiled,
+program: *const ast.Program,
+code: *bytecode.Code,
+requests: []const []const u8,
 dependencies: []?*Module = &.{},
-names: []const []const u8 = &.{},
-checked: []const bool = &.{},
+names: []const []const u8,
+checked: []const bool,
 cells: []*Upvalue = &.{},
 callee: ?*Object = null,
 generator: ?*generators.Generator = null,
@@ -39,10 +39,30 @@ parents: std.ArrayList(*Module) = .empty,
 settled: bool = false,
 host: ?*anyopaque = null,
 
+/// What the text of a module turns into, which every page that loads the same text can share.
+pub const Compiled = struct {
+    arena: *std.heap.ArenaAllocator,
+    source: *bytecode.Source,
+    program: ?*const ast.Program = null,
+    code: ?*bytecode.Code = null,
+    names: []const []const u8 = &.{},
+    checked: []const bool = &.{},
+
+    pub fn trace(c: *Compiled, h: *Heap) void {
+        h.markCell(c.source);
+        h.markOptional(c.code);
+        h.countExternal(c.arena.queryCapacity());
+    }
+
+    pub fn finalize(c: *Compiled, gpa: Allocator) void {
+        c.arena.deinit();
+        gpa.destroy(c.arena);
+    }
+};
+
 pub fn trace(m: *Module, h: *Heap) void {
     h.markCell(m.realm);
-    h.markCell(m.source);
-    h.markOptional(m.code);
+    h.markCell(m.compiled);
     for (m.dependencies) |d| h.markOptional(d);
     for (m.cells) |c| h.markCell(c);
     h.markOptional(m.callee);
@@ -59,25 +79,55 @@ pub fn finalize(m: *Module, gpa: Allocator) void {
     gpa.destroy(m.arena);
 }
 
-pub fn parse(vm: *Vm, text: []const u8, url: []const u8) Error!*Module {
+pub fn compile(vm: *Vm, text: []const u8, url: []const u8) Error!*Compiled {
     const source = try vm.newSource(text, url);
-    const arena = try vm.gpa.create(std.heap.ArenaAllocator);
-    arena.* = .init(vm.gpa);
-    const m = try vm.heap.create(Module);
-    m.* = .{ .arena = arena, .gpa = vm.gpa, .url = source.url, .realm = vm.realm, .source = source, .program = null };
+    const arena = try newArena(vm.gpa);
+    const compiled = vm.heap.create(Compiled) catch |err| {
+        vm.gpa.destroy(arena);
+        return err;
+    };
+    compiled.* = .{ .arena = arena, .source = source };
     const a = arena.allocator();
     var parser: @import("Parser.zig") = .init(a, source.text);
     const program = parser.parseProgram(.{ .module = true }) catch |err| return vm.syntaxError(err, parser.message, source, parser.position);
-    m.program = program;
-    m.requests = program.requests;
-    m.dependencies = try a.alloc(?*Module, program.requests.len);
-    @memset(m.dependencies, null);
     var compiler: @import("Compiler.zig") = .{ .arena = a, .heap = &vm.heap, .atoms = &vm.atoms, .source = source };
-    const compiled = compiler.compileModule(program) catch |err| return vm.syntaxError(err, compiler.message, source, compiler.position);
-    m.code = compiled.code;
-    m.names = compiled.names;
-    m.checked = compiled.checked;
+    const result = compiler.compileModule(program) catch |err| return vm.syntaxError(err, compiler.message, source, compiler.position);
+    compiled.program = program;
+    compiled.code = result.code;
+    compiled.names = result.names;
+    compiled.checked = result.checked;
+    return compiled;
+}
+
+pub fn create(vm: *Vm, compiled: *Compiled) Error!*Module {
+    const program = compiled.program.?;
+    const arena = try newArena(vm.gpa);
+    const m = vm.heap.create(Module) catch |err| {
+        vm.gpa.destroy(arena);
+        return err;
+    };
+    m.* = .{
+        .arena = arena,
+        .gpa = vm.gpa,
+        .url = compiled.source.url,
+        .realm = vm.realm,
+        .compiled = compiled,
+        .program = program,
+        .code = compiled.code.?,
+        .requests = program.requests,
+        .names = compiled.names,
+        .checked = compiled.checked,
+    };
+    const dependencies = try arena.allocator().alloc(?*Module, program.requests.len);
+    @memset(dependencies, null);
+    m.dependencies = dependencies;
     return m;
+}
+
+fn newArena(gpa: Allocator) Allocator.Error!*std.heap.ArenaAllocator {
+    const arena = try gpa.create(std.heap.ArenaAllocator);
+    arena.* = .init(gpa);
+    return arena;
 }
 
 const Resolution = union(enum) { cell: *Upvalue, namespace: *Module, ambiguous, missing };
@@ -88,7 +138,7 @@ fn cellOf(m: *Module, name: []const u8) ?*Upvalue {
 }
 
 fn importOf(m: *Module, local: []const u8) ?ast.Import {
-    for (m.program.?.imports) |i| if (std.mem.eql(u8, i.local, local)) return i;
+    for (m.program.imports) |i| if (std.mem.eql(u8, i.local, local)) return i;
     return null;
 }
 
@@ -98,7 +148,7 @@ fn resolveExport(m: *Module, name: []const u8, chain: ?*const Link) Resolution {
     var at = chain;
     while (at) |l| : (at = l.previous) if (l.module == m and std.mem.eql(u8, l.name, name)) return .missing;
     const link_here: Link = .{ .module = m, .name = name, .previous = chain };
-    for (m.program.?.exports) |e| switch (e) {
+    for (m.program.exports) |e| switch (e) {
         .local => |l| if (std.mem.eql(u8, l.name, name)) {
             if (m.importOf(l.local)) |i| {
                 const from = m.dependencies[i.module].?;
@@ -120,7 +170,7 @@ fn resolveExport(m: *Module, name: []const u8, chain: ?*const Link) Resolution {
     };
     if (std.mem.eql(u8, name, "default")) return .missing;
     var found: Resolution = .missing;
-    for (m.program.?.exports) |e| if (e == .all) {
+    for (m.program.exports) |e| if (e == .all) {
         const r = m.dependencies[e.all].?.resolveExport(name, &link_here);
         if (r == .missing) continue;
         if (r == .ambiguous) return r;
@@ -132,7 +182,7 @@ fn resolveExport(m: *Module, name: []const u8, chain: ?*const Link) Resolution {
 
 fn collectNames(m: *Module, out: *std.StringArrayHashMapUnmanaged(void), a: Allocator, visited: *std.AutoArrayHashMapUnmanaged(*Module, void), is_root: bool) Error!void {
     if ((try visited.getOrPut(a, m)).found_existing) return;
-    for (m.program.?.exports) |e| switch (e) {
+    for (m.program.exports) |e| switch (e) {
         .local => |l| if (is_root or !std.mem.eql(u8, l.name, "default")) try out.put(a, l.name, {}),
         .from => |f| if (is_root or !std.mem.eql(u8, f.as, "default")) try out.put(a, f.as, {}),
         .all => |d| try m.dependencies[d].?.collectNames(out, a, visited, false),
@@ -213,7 +263,7 @@ fn bindImports(m: *Module, vm: *Vm) Error!void {
     if (m.status != .linking) return;
     m.status = .linked;
     for (m.dependencies) |d| try d.?.bindImports(vm);
-    for (m.program.?.imports) |i| {
+    for (m.program.imports) |i| {
         const from = m.dependencies[i.module].?;
         const index = for (m.names, 0..) |n, k| {
             if (std.mem.eql(u8, n, i.local)) break k;
@@ -234,7 +284,7 @@ fn bindImports(m: *Module, vm: *Vm) Error!void {
     const size = m.cells.len * @sizeOf(*Upvalue);
     if (size > Heap.max_cell - @sizeOf(bytecode.Closure)) return m.linkLarge(vm);
     const c = try vm.heap.createWithTail(bytecode.Closure, size);
-    c.* = .{ .code = m.code.?, .realm = m.realm, .module = m };
+    c.* = .{ .code = m.code, .realm = m.realm, .module = m };
     c.upvalue_count = @intCast(m.cells.len);
     @memcpy(c.upvalues(), m.cells);
     try m.hoist(vm, c);
@@ -242,7 +292,7 @@ fn bindImports(m: *Module, vm: *Vm) Error!void {
 
 fn linkLarge(m: *Module, vm: *Vm) Error!void {
     const c = try vm.heap.create(bytecode.Closure);
-    c.* = .{ .code = m.code.?, .realm = m.realm, .module = m, .external = m.cells.ptr, .upvalue_count = @intCast(m.cells.len) };
+    c.* = .{ .code = m.code, .realm = m.realm, .module = m, .external = m.cells.ptr, .upvalue_count = @intCast(m.cells.len) };
     try m.hoist(vm, c);
 }
 
@@ -312,4 +362,32 @@ fn fail(m: *Module, vm: *Vm, reason: Value) Error!void {
     if (m.parents.items.len > 0) promises.of(m.completion.?).handled = true;
     try promises.reject(vm, m.completion.?, reason);
     for (m.parents.items) |p| try p.fail(vm, reason);
+}
+
+test "pages that share a compiled module do not share its state" {
+    const js = @import("js.zig");
+    const vm = try Vm.create(std.testing.allocator);
+    defer vm.destroy();
+    vm.enterNative();
+    vm.jit.threshold = 10;
+    var compiled: ?*Compiled = null;
+    for ([_][]const u8{ "'a'", "'b'", "'c'" }, [_][]const u8{ "a100true", "b100true", "c100true" }) |name, wanted| {
+        vm.realm = try js.newRealm(vm);
+        const setup = try std.fmt.allocPrint(std.testing.allocator, "var who = {s}, seen = new Set", .{name});
+        defer std.testing.allocator.free(setup);
+        _ = try vm.evaluate(setup, "");
+        if (compiled == null) compiled = try compile(vm,
+            \\let count = 0; const tag = (t) => t;
+            \\function step() { count++; seen.add(tag`x`); return who }
+            \\for (let i = 0; i < 100; i++) step();
+            \\globalThis.result = step() + (count - 1) + (seen.size === 1 && tag`y` instanceof Array);
+        , "m.js");
+        const m = try create(vm, compiled.?);
+        try m.link(vm);
+        _ = try m.evaluate(vm);
+        vm.collect();
+        const actual = try vm.utf8(std.testing.allocator, try vm.evaluate("result", ""));
+        defer std.testing.allocator.free(actual);
+        try std.testing.expectEqualStrings(wanted, actual);
+    }
 }

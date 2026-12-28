@@ -465,23 +465,32 @@ pub fn roundShadow(c: *Canvas, area: [4]f32, radius: f32, deviation: f32, color:
     const near = radius + reach;
     const step = @max(1, @floor(deviation / 4));
     const steps: i32 = @intFromFloat(@ceil(reach / step));
+    var weights: [64]f32 = undefined;
+    var total: f32 = 0;
+    const count: usize = @intCast(2 * steps + 1);
+    std.debug.assert(count <= weights.len);
+    for (weights[0..count], 0..) |*w, i| {
+        const away = (@as(f32, @floatFromInt(i)) - @as(f32, @floatFromInt(steps))) * step;
+        w.* = @exp(-away * away / (2 * deviation * deviation));
+        total += w.*;
+    }
+    var across: [2048]f32 = undefined;
+    const known = across[0..@intCast(@min(across.len, r.right - r.left))];
+    for (known, 0..) |*v, i| v.* = covered(@as(f32, @floatFromInt(r.left + @as(i32, @intCast(i)))) + 0.5, area[0], area[2], deviation);
     for (@intCast(r.top)..@intCast(r.bottom)) |py| {
         const y = @as(f32, @floatFromInt(py)) + 0.5;
         const is_end = y < area[1] + near or y > area[3] - near;
         const down = covered(y, area[1], area[3], deviation);
         for (c.pixels[py * c.width ..][@intCast(r.left)..@intCast(r.right)], @intCast(r.left)..) |*p, px| {
             const x = @as(f32, @floatFromInt(px)) + 0.5;
+            const column = px - @as(usize, @intCast(r.left));
             if (!is_end or (x >= area[0] + near and x <= area[2] - near)) {
-                mixShadow(p, source, down * covered(x, area[0], area[2], deviation));
+                mixShadow(p, source, down * if (column < known.len) known[column] else covered(x, area[0], area[2], deviation));
                 continue;
             }
             var sum: f32 = 0;
-            var total: f32 = 0;
-            var k = -steps;
-            while (k <= steps) : (k += 1) {
-                const away = @as(f32, @floatFromInt(k)) * step;
-                const weight = @exp(-away * away / (2 * deviation * deviation));
-                total += weight;
+            for (weights[0..count], 0..) |weight, i| {
+                const away = (@as(f32, @floatFromInt(i)) - @as(f32, @floatFromInt(steps))) * step;
                 const at = y + away;
                 if (at <= area[1] or at >= area[3]) continue;
                 const into = @max(0, @max(area[1] + radius - at, at - area[3] + radius));

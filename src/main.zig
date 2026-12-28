@@ -108,6 +108,7 @@ fn screenshot(gpa: std.mem.Allocator, io: Io, client: *net.Pool, lib: *Library, 
 }
 
 test {
+    _ = @import("Arena.zig");
     _ = @import("base64.zig");
     _ = @import("brotli.zig");
     _ = @import("font/WebFonts.zig");
@@ -124,6 +125,7 @@ test {
     _ = @import("gl/Compiler.zig");
     _ = @import("gl/Drawing.zig");
     _ = @import("dom.zig");
+    _ = @import("Index.zig");
     _ = @import("html/entities.zig");
     _ = @import("html/Tokenizer.zig");
     _ = @import("html/TreeBuilder.zig");
@@ -155,6 +157,7 @@ test {
     _ = @import("media/h264/filter.zig");
     _ = @import("web/ImportMap.zig");
     _ = @import("web/media.zig");
+    _ = @import("web/Sketch.zig");
     _ = @import("js/js.zig");
     _ = @import("web/url.zig");
     _ = @import("web/test.zig");

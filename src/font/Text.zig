@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("../Arena.zig");
 const Library = @import("Library.zig");
 const WebFonts = @import("WebFonts.zig");
 const emoji = @import("emoji.zig");
@@ -19,15 +20,15 @@ gpa: Allocator,
 buffer: Buffer,
 shapers: std.ArrayList(*Shaper) = .empty,
 features: std.HashMapUnmanaged(Features, *const Features, FeaturesContext, 80) = .empty,
-features_arena: std.heap.ArenaAllocator,
+features_arena: Arena,
 latins: std.AutoHashMapUnmanaged([2]u32, *Latin) = .empty,
-latins_arena: std.heap.ArenaAllocator,
+latins_arena: Arena,
 fresh: Store,
 stale: Store,
 key: std.ArrayList(u8) = .empty,
 
 const Store = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: Arena,
     runs: std.StringHashMapUnmanaged([]const Shaped) = .empty,
     size: usize = 0,
 
@@ -393,7 +394,7 @@ fn shapeSpan(lib: *Library, a: Allocator, out: *std.ArrayList(Shaped), style: *c
 }
 
 fn shapeText(lib: *Library, a: Allocator, style: *const Library.TextStyle, text: []const u8, before: unicode.Script) Error![]const Shaped {
-    var scratch: std.heap.ArenaAllocator = .init(lib.gpa);
+    var scratch: Arena = .init(lib.gpa);
     defer scratch.deinit();
     const tmp = scratch.allocator();
     var letters: std.ArrayList(Letter) = .empty;
@@ -590,7 +591,7 @@ fn placeIn(style: *const Library.TextStyle, text: []const u8, c: Cluster, offset
 }
 
 pub fn caret(lib: *Library, style: Library.TextStyle, text: []const u8, offset: usize) Error!f32 {
-    var arena: std.heap.ArenaAllocator = .init(lib.gpa);
+    var arena: Arena = .init(lib.gpa);
     defer arena.deinit();
     const all = try clusters(lib, arena.allocator(), style, text);
     for (all) |c| if (offset < c.end) return placeIn(&style, text, c, offset);
@@ -598,7 +599,7 @@ pub fn caret(lib: *Library, style: Library.TextStyle, text: []const u8, offset: 
 }
 
 pub fn offsetAt(lib: *Library, style: Library.TextStyle, text: []const u8, x: f32) Error!usize {
-    var arena: std.heap.ArenaAllocator = .init(lib.gpa);
+    var arena: Arena = .init(lib.gpa);
     defer arena.deinit();
     var best: usize = 0;
     var distance = std.math.inf(f32);

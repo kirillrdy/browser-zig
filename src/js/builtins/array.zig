@@ -16,13 +16,13 @@ const max_length: f64 = 9007199254740991;
 
 fn indexKey(vm: *Vm, i: usize) Error!Value {
     if (i <= std.math.maxInt(i32)) return .int(@intCast(i));
-    return vm.toKey(.number(@floatFromInt(i)));
+    return try vm.toKey(.number(@floatFromInt(i)));
 }
 
 fn at(vm: *Vm, o: *Object, i: usize) Error!Value {
     if (i < o.element_count and o.class == .array and o.elements[i] != .empty) return o.elements[i];
     try vm.poll();
-    return vm.getFrom(o, try indexKey(vm, i), .object(o));
+    return try vm.getFrom(o, try indexKey(vm, i), .object(o));
 }
 
 fn has(vm: *Vm, o: *Object, i: usize) Error!bool {
@@ -33,11 +33,11 @@ fn has(vm: *Vm, o: *Object, i: usize) Error!bool {
 
 fn put(vm: *Vm, o: *Object, i: usize, v: Value) Error!void {
     try vm.poll();
-    return vm.setProperty(.object(o), try indexKey(vm, i), v, true);
+    return try vm.setProperty(.object(o), try indexKey(vm, i), v, true);
 }
 
 fn putLength(vm: *Vm, o: *Object, n: usize) Error!void {
-    return vm.setProperty(.object(o), vm.name(.length), .from(n), true);
+    return try vm.setProperty(.object(o), vm.name(.length), .from(n), true);
 }
 
 fn remove(vm: *Vm, o: *Object, i: usize) Error!void {
@@ -71,7 +71,7 @@ fn isArray(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn makeFrom(vm: *Vm, target: Value, length: ?usize) Error!*Object {
-    if (!Vm.isConstructor(target) or target == Value.object(vm.realm.get(.array))) return vm.newArray(&.{});
+    if (!Vm.isConstructor(target) or target == Value.object(vm.realm.get(.array))) return try vm.newArray(&.{});
     const r = try vm.construct(target, if (length) |n| &.{.from(n)} else &.{}, target);
     return r.asObject();
 }
@@ -128,7 +128,7 @@ fn fromAsync(vm: *Vm, c: *const Call) Error!Value {
         \\  return out;
         \\})
     ;
-    return vm.call(try vm.evaluate(source, ""), c.this, c.args);
+    return try vm.call(try vm.evaluate(source, ""), c.this, c.args);
 }
 
 fn speciesCreate(vm: *Vm, o: *Object, n: usize) Error!*Object {
@@ -374,8 +374,8 @@ fn joinWith(vm: *Vm, c: *const Call, locale: bool) Error!Value {
 fn toStringMethod(vm: *Vm, c: *const Call) Error!Value {
     const o = try vm.toObject(c.this);
     const f = try vm.get(.object(o), vm.name(.join));
-    if (Vm.isCallable(f)) return vm.call(f, .object(o), &.{});
-    return vm.call(try vm.get(.object(vm.realm.get(.object_prototype)), vm.name(.toString)), .object(o), &.{});
+    if (Vm.isCallable(f)) return try vm.call(f, .object(o), &.{});
+    return try vm.call(try vm.get(.object(vm.realm.get(.object_prototype)), vm.name(.toString)), .object(o), &.{});
 }
 
 fn reverse(vm: *Vm, c: *const Call) Error!Value {
@@ -402,7 +402,7 @@ fn receiver(vm: *Vm, c: *const Call) Error!*Object {
         _ = try typed_array.viewOf(vm, c.this);
         return c.this.asObject();
     }
-    return vm.toObject(c.this);
+    return try vm.toObject(c.this);
 }
 
 fn lengthFor(vm: *Vm, o: *Object) Error!usize {
@@ -758,17 +758,17 @@ fn iterator(vm: *Vm, c: *const Call) Error!Value {
 fn iteratorNext(vm: *Vm, c: *const Call) Error!Value {
     if (!c.this.isObject() or c.this.asObject().class != .array_iterator) return vm.throwType("next method called on incompatible receiver", .{});
     const it = c.this.asObject().cell(collections.Iterator);
-    const o = it.target orelse return vm.iterResult(.undefined, true);
+    const o = it.target orelse return try vm.iterResult(.undefined, true);
     if (o.class == .typed_array) _ = try typed_array.viewOf(vm, .object(o));
     const i: usize = @intCast(it.sequence);
     if (i >= try lengthFor(vm, o)) {
         it.target = null;
-        return vm.iterResult(.undefined, true);
+        return try vm.iterResult(.undefined, true);
     }
     it.sequence += 1;
-    if (it.kind == .keys) return vm.iterResult(.from(i), false);
+    if (it.kind == .keys) return try vm.iterResult(.from(i), false);
     const v = try at(vm, o, i);
-    return vm.iterResult(if (it.kind == .values) v else .object(try vm.newArray(&.{ .from(i), v })), false);
+    return try vm.iterResult(if (it.kind == .values) v else .object(try vm.newArray(&.{ .from(i), v })), false);
 }
 
 pub fn installShared(vm: *Vm, p: *Object) Error!void {

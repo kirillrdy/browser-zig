@@ -27,8 +27,8 @@ fn formatNumber(vm: *Vm, c: *const Call) Error!Value {
     const options = c.arg(1);
     const v = try vm.toNumeric(c.arg(0));
     const d = if (v.isBigInt()) v.asBigInt().toNumber() else v.asNumber();
-    if (d != d) return vm.newString("NaN");
-    if (std.math.isInf(d)) return vm.newString(if (d < 0) "-∞" else "∞");
+    if (d != d) return try vm.newString("NaN");
+    if (std.math.isInf(d)) return try vm.newString(if (d < 0) "-∞" else "∞");
     var minimum: ?u32 = null;
     var maximum: ?u32 = null;
     var grouping = true;
@@ -62,7 +62,7 @@ fn formatNumber(vm: *Vm, c: *const Call) Error!Value {
     const negative = grouped.len > 0 and grouped[0] == '-';
     const out = try std.fmt.allocPrint(vm.gpa, "{s}{s}{s}{s}", .{ if (negative) "-" else "", if (currency) "$" else "", grouped[@intFromBool(negative)..], if (percent) "%" else "" });
     defer vm.gpa.free(out);
-    return vm.newString(out);
+    return try vm.newString(out);
 }
 
 fn localeNumber(vm: *Vm, c: *const Call) Error!Value {
@@ -92,7 +92,7 @@ fn formatDate(vm: *Vm, c: *const Call) Error!Value {
     const v = c.arg(0);
     if (v.isObject() and v.asObject().class == .date) t = v.asObject().data.value.asNumber() else if (v == .undefined) t = @floor(if (vm.host.now_ms) |f| f(vm.host.context.?) else 0) else t = try vm.toNumber(v);
     if (t != t) {
-        if (defaults & 4 != 0) return vm.newString("Invalid Date");
+        if (defaults & 4 != 0) return try vm.newString("Invalid Date");
         return vm.throwRange("Invalid time value", .{});
     }
     var utc = false;
@@ -198,7 +198,7 @@ fn formatDate(vm: *Vm, c: *const Call) Error!Value {
         }
         if (hour != .none and twelve) try out.appendSlice(gpa, if (f.hour < 12) " AM" else " PM");
     }
-    return vm.newString(out.items);
+    return try vm.newString(out.items);
 }
 
 fn localeDate(vm: *Vm, c: *const Call) Error!Value {

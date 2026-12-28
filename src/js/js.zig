@@ -18,6 +18,7 @@ pub const Symbol = @import("string.zig").Symbol;
 pub const newRealm = @import("setup.zig").newRealm;
 
 test {
+    _ = @import("Pool.zig");
     _ = Parser;
     _ = Vm;
     _ = @import("value.zig");

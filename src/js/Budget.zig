@@ -9,15 +9,22 @@ limit: usize,
 parent: ?*Budget = null,
 used: std.atomic.Value(usize) = .init(0),
 
+const small = 512 << 10;
+
 pub fn allocator(b: *Budget) Allocator {
     return .{ .ptr = b, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
 }
 
 pub fn take(b: *Budget, n: usize) bool {
     if (b.parent) |p| if (!p.take(n)) return false;
-    if (b.used.fetchAdd(n, .monotonic) +| n <= b.limit) return true;
+    if (b.used.fetchAdd(n, .monotonic) +| n <= b.limitFor(n)) return true;
     b.give(n);
     return false;
+}
+
+/// Large requests leave something for small ones, or there would be no room to say that the memory ran out.
+fn limitFor(b: *const Budget, n: usize) usize {
+    return if (n > small) b.limit - b.limit / 32 else b.limit;
 }
 
 pub fn give(b: *Budget, n: usize) void {
@@ -72,4 +79,13 @@ test "a budget refuses what goes over it and gets back what is freed" {
     one.allocator().free(first);
     other.allocator().free(second);
     try std.testing.expectEqual(0, whole.used.load(.monotonic) + one.used.load(.monotonic) + other.used.load(.monotonic));
+}
+
+test "large requests leave room for small ones" {
+    var b: Budget = .{ .backing = std.testing.allocator, .limit = 32 << 20 };
+    try std.testing.expect(b.take(30 << 20));
+    try std.testing.expect(!b.take((1 << 20) + 1));
+    try std.testing.expect(b.take(1 << 20));
+    for (0..4) |_| try std.testing.expect(b.take(256 << 10));
+    try std.testing.expect(!b.take(1));
 }

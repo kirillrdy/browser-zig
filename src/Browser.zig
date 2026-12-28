@@ -251,6 +251,7 @@ pub fn step(b: *Browser) !void {
         }
     };
     try b.window.flush();
+    b.engine.tidy();
     try b.wait();
     if (b.repeat) |r| if (b.now() >= r.at_ms) {
         b.repeat = .{ .code = r.code, .at_ms = b.now() + @divTrunc(1000, @max(1, b.repeat_rate)) };

@@ -3,6 +3,8 @@ const Allocator = std.mem.Allocator;
 const Budget = @import("Budget.zig");
 const Value = @import("value.zig").Value;
 const cell_types = @import("cells.zig").types;
+const Pool = @import("Pool.zig");
+const Code = @import("bytecode.zig").Code;
 
 const Heap = @This();
 
@@ -12,6 +14,9 @@ budget: ?*Budget = null,
 least_threshold: usize = usual_threshold,
 blocks: std.AutoArrayHashMapUnmanaged(usize, void) = .empty,
 spare: std.ArrayList(*Block) = .empty,
+pool: Pool = .{},
+codes: std.ArrayList(*Code) = .empty,
+survived: usize = 0,
 open: [class_count]?*Block = @splat(null),
 free_lists: [class_count]?*FreeCell = @splat(null),
 low: usize = std.math.maxInt(usize),
@@ -37,7 +42,7 @@ const Header = packed struct(u64) {
 const FreeCell = struct { next: ?*FreeCell };
 
 const block_size = 256 << 10;
-pub const usual_threshold = 128 << 20;
+pub const usual_threshold = 256 << 20;
 const cell_unit = 16;
 const class_count = 1024 / cell_unit + 1;
 pub const max_cell = 1024 - @sizeOf(Header);
@@ -83,6 +88,8 @@ pub fn deinit(h: *Heap) void {
     h.blocks.deinit(h.gpa);
     h.gray.deinit(h.marking);
     h.ephemerons.deinit(h.marking);
+    h.codes.deinit(h.marking);
+    h.pool.deinit(h.gpa);
 }
 
 pub fn create(h: *Heap, T: type) Allocator.Error!*T {
@@ -95,6 +102,11 @@ pub fn createWithTail(h: *Heap, T: type, tail: usize) Allocator.Error!*T {
     const class = size / cell_unit;
     const free = h.free_lists[class] orelse try h.refill(class);
     h.free_lists[class] = free.next;
+    if (free.next) |next| {
+        const bytes: [*]const u8 = @ptrCast(next);
+        @prefetch(bytes, .{ .rw = .write });
+        @prefetch(bytes + 64, .{ .rw = .write });
+    }
     h.allocated += size;
     const header = headerOf(free);
     header.* = .{ .kind = comptime kindOf(T), .marked = false };
@@ -139,10 +151,8 @@ fn finalize(h: *Heap, header: *Header) void {
     switch (header.kind) {
         inline 0...cell_types.len - 1 => |k| {
             const T = cell_types[k];
-            if (@hasDecl(T, "finalize")) {
-                const body: *T = @ptrFromInt(@intFromPtr(header) + @sizeOf(Header));
-                body.finalize(h.gpa);
-            }
+            const body: *T = @ptrFromInt(@intFromPtr(header) + @sizeOf(Header));
+            if (@hasDecl(T, "finalizeIn")) body.finalizeIn(h) else if (@hasDecl(T, "finalize")) body.finalize(h.gpa);
         },
         else => unreachable,
     }
@@ -154,6 +164,11 @@ pub fn external(h: *Heap, bytes: usize) void {
 
 pub fn shouldCollect(h: *const Heap) bool {
     return h.allocated >= h.threshold;
+}
+
+/// Whether enough has been allocated to collect while there is nothing else to do.
+pub fn wantsCollection(h: *const Heap) bool {
+    return h.allocated -| h.survived >= (h.threshold -| h.survived) / 3;
 }
 
 pub fn mark(h: *Heap, v: Value) void {
@@ -221,6 +236,8 @@ pub fn sweep(h: *Heap) void {
         map.dropDead();
     }
     h.ephemerons.clearRetainingCapacity();
+    for (h.codes.items) |c| c.forgetDead();
+    h.codes.clearRetainingCapacity();
     h.free_lists = @splat(null);
     var live: usize = 0;
     var i: usize = 0;
@@ -257,6 +274,7 @@ pub fn sweep(h: *Heap) void {
     const kept_external = h.live_external;
     h.live_external = 0;
     h.allocated = live + kept_external;
+    h.survived = h.allocated;
     h.threshold = if (h.stress) 0 else @max(h.least_threshold, h.allocated * 2);
 }
 

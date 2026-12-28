@@ -594,7 +594,7 @@ fn listed(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn controlCount(vm: *Vm, c: *const Call) Error!Value {
-    return vm.getNamed(try collections.controls(try b.thisElement(vm, c)), "length");
+    return try vm.getNamed(try collections.controls(try b.thisElement(vm, c)), "length");
 }
 
 const Selection = enum(u32) { start, end, direction };
@@ -940,7 +940,7 @@ fn matrixObject(vm: *Vm, page: *Page, m: [6]f64) Error!Value {
     const constructor = try vm.getNamed(.object(page.realm.global), "DOMMatrix");
     var values: [6]Value = undefined;
     for (&values, m) |*v, x| v.* = .number(x);
-    return vm.construct(constructor, &.{.object(try vm.newArray(&values))}, constructor);
+    return try vm.construct(constructor, &.{.object(try vm.newArray(&values))}, constructor);
 }
 
 fn getScreenMatrix(vm: *Vm, c: *const Call) Error!Value {
@@ -952,7 +952,7 @@ fn getScreenMatrix(vm: *Vm, c: *const Call) Error!Value {
 fn createSvgPoint(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(try b.thisElement(vm, c));
     const constructor = try vm.getNamed(.object(page.realm.global), if (c.native().magic == 0) "DOMPoint" else "DOMMatrix");
-    return vm.construct(constructor, &.{}, constructor);
+    return try vm.construct(constructor, &.{}, constructor);
 }
 
 fn animatedString(vm: *Vm, c: *const Call) Error!Value {
@@ -974,7 +974,7 @@ fn dialog(vm: *Vm, c: *const Call) Error!Value {
 fn animate(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(try b.thisElement(vm, c));
     const helper = try vm.getNamed(page.prelude, "animation");
-    return vm.call(helper, .undefined, c.args);
+    return try vm.call(helper, .undefined, c.args);
 }
 
 fn getAnimations(vm: *Vm, _: *const Call) Error!Value {

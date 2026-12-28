@@ -122,7 +122,39 @@ pub const Tag = enum {
     xmp,
 
     pub fn fromName(name: []const u8) Tag {
-        return std.meta.stringToEnum(Tag, name) orelse .unknown;
+        if (name.len == 0 or name.len > longest) return .unknown;
+        var i = hash(name);
+        while (by_name[i] != .unknown) : (i = (i + 1) % by_name.len) {
+            if (same(@tagName(by_name[i]), name)) return by_name[i];
+        }
+        return .unknown;
+    }
+
+    const longest = 16;
+
+    fn hash(name: []const u8) usize {
+        const n = name.len;
+        return (name[0] *% 31 + @as(usize, name[n - 1]) * 7 + @as(usize, name[n / 2]) * 131 + n * 37) % 512;
+    }
+
+    const by_name = blk: {
+        @setEvalBranchQuota(20000);
+        var t: [512]Tag = @splat(.unknown);
+        for (std.enums.values(Tag)) |tag| {
+            if (tag == .unknown) continue;
+            const name = @tagName(tag);
+            std.debug.assert(name.len <= longest);
+            var i = hash(name);
+            while (t[i] != .unknown) i = (i + 1) % t.len;
+            t[i] = tag;
+        }
+        break :blk t;
+    };
+
+    test "every tag is found by its name" {
+        for (std.enums.values(Tag)) |tag| try std.testing.expectEqual(tag, fromName(@tagName(tag)));
+        try std.testing.expectEqual(.unknown, fromName("divs"));
+        try std.testing.expectEqual(.unknown, fromName(""));
     }
 
     pub fn isVoid(tag: Tag) bool {
@@ -132,6 +164,35 @@ pub const Tag = enum {
         };
     }
 };
+
+/// Compares short names without a call.
+pub inline fn same(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (a.ptr == b.ptr or a.len == 0) return true;
+    if (a.len > 16) return std.mem.eql(u8, a, b);
+    if (a.len >= 8) return part(u64, a, 0) == part(u64, b, 0) and part(u64, a, a.len - 8) == part(u64, b, b.len - 8);
+    if (a.len >= 4) return part(u32, a, 0) == part(u32, b, 0) and part(u32, a, a.len - 4) == part(u32, b, b.len - 4);
+    return a[0] == b[0] and a[a.len / 2] == b[b.len / 2] and a[a.len - 1] == b[b.len - 1];
+}
+
+inline fn part(T: type, text: []const u8, at: usize) T {
+    return @as(*align(1) const T, @ptrCast(text[at..].ptr)).*;
+}
+
+test "short names are compared whole" {
+    var a: [20]u8 = undefined;
+    for (&a, 0..) |*c, i| c.* = @intCast(i);
+    for (0..a.len + 1) |n| {
+        var b = a;
+        try std.testing.expect(same(a[0..n], b[0..n]));
+        for (0..n) |i| {
+            b[i] ^= 0x40;
+            try std.testing.expect(!same(a[0..n], b[0..n]));
+            b[i] ^= 0x40;
+        }
+        if (n > 0) try std.testing.expect(!same(a[0..n], b[0 .. n - 1]));
+    }
+}
 
 pub const Attribute = struct {
     name: []const u8,
@@ -239,7 +300,7 @@ pub const Node = struct {
     pub fn attr(node: *const Node, name: []const u8) ?[]const u8 {
         const e = node.element() orelse return null;
         for (e.attributes.items) |a| {
-            if (std.mem.eql(u8, a.name, name)) return a.value;
+            if (same(a.name, name)) return a.value;
         }
         return null;
     }
@@ -248,16 +309,20 @@ pub const Node = struct {
         const list = &node.data.element.attributes;
         if (std.mem.eql(u8, name, "id")) node.document.noteId(value);
         for (list.items) |*a| if (std.mem.eql(u8, a.name, name)) {
+            const old = a.value;
             a.value = value;
-            return;
+            return node.document.index.attributeChanged(node, name, old, value);
         };
         try list.append(gpa, .{ .name = name, .value = value });
+        node.document.index.attributeChanged(node, name, null, value);
     }
 
     pub fn removeAttribute(node: *Node, name: []const u8) void {
         const list = &node.data.element.attributes;
         for (list.items, 0..) |a, i| if (std.mem.eql(u8, a.name, name)) {
+            const old = a.value;
             _ = list.orderedRemove(i);
+            node.document.index.attributeChanged(node, name, old, null);
             return;
         };
     }
@@ -275,10 +340,12 @@ pub const Node = struct {
         child.prev = if (reference) |r| r.prev else parent.last_child;
         if (child.prev) |p| p.next = child else parent.first_child = child;
         if (reference) |r| r.prev = child else parent.last_child = child;
+        parent.document.index.treeChanged(parent.document, child, .add);
     }
 
     pub fn remove(node: *Node) void {
         const parent = node.parent orelse return;
+        parent.document.index.treeChanged(parent.document, node, .remove);
         if (node.prev) |p| p.next = node.next else parent.first_child = node.next;
         if (node.next) |n| n.prev = node.prev else parent.last_child = node.prev;
         node.parent = null;
@@ -459,6 +526,7 @@ pub const Document = struct {
     version: u32 = 0,
     ids: std.StringHashMapUnmanaged(*Node) = .empty,
     known_ids: std.StaticBitSet(4096) = .empty,
+    index: @import("Index.zig") = .{},
     focused: ?*Node = null,
     hovered: ?*Node = null,
     active: ?*Node = null,

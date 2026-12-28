@@ -33,7 +33,7 @@ fn valueOf(vm: *Vm, c: *const Call) Error!Value {
 
 fn formatted(vm: *Vm, d: f64) Error!Value {
     var buffer: [128]u8 = undefined;
-    return vm.newString(number.format(&buffer, d));
+    return try vm.newString(number.format(&buffer, d));
 }
 
 fn toStringMethod(vm: *Vm, c: *const Call) Error!Value {
@@ -43,7 +43,7 @@ fn toStringMethod(vm: *Vm, c: *const Call) Error!Value {
     if (radix == 10 or d != d or std.math.isInf(d)) return formatted(vm, d);
     const text = try number.toRadix(vm.gpa, d, @trunc(radix));
     defer vm.gpa.free(text);
-    return vm.newString(text);
+    return try vm.newString(text);
 }
 
 const Decimal = struct {
@@ -133,7 +133,7 @@ fn toFixed(vm: *Vm, c: *const Call) Error!Value {
     if (d != d or @abs(d) >= 1e21) return formatted(vm, d);
     const text = try fixed(vm.gpa, d, @trunc(places));
     defer vm.gpa.free(text);
-    return vm.newString(text);
+    return try vm.newString(text);
 }
 
 fn exponential(vm: *Vm, d: f64, x: *const Decimal, digits: usize) Error!Value {
@@ -146,7 +146,7 @@ fn exponential(vm: *Vm, d: f64, x: *const Decimal, digits: usize) Error!Value {
         for (1..digits) |i| try out.append(vm.gpa, x.digit(@intCast(i)));
     }
     try out.print(vm.gpa, "e{s}{d}", .{ if (d != 0 and x.point - 1 < 0) "-" else "+", if (d == 0) 0 else @abs(x.point - 1) });
-    return vm.newString(out.items);
+    return try vm.newString(out.items);
 }
 
 fn toExponential(vm: *Vm, c: *const Call) Error!Value {
@@ -183,7 +183,7 @@ fn toPrecision(vm: *Vm, c: *const Call) Error!Value {
     if (e < -6 or e >= n) return exponential(vm, d, &x, @intCast(n));
     const text = try fixedDigits(vm.gpa, &x, d, if (d == 0) 1 else x.point, @intCast(n - 1 - e));
     defer vm.gpa.free(text);
-    return vm.newString(text);
+    return try vm.newString(text);
 }
 
 fn fixedDigits(gpa: std.mem.Allocator, x: *const Decimal, d: f64, point: i32, places: u32) error{OutOfMemory}![]u8 {
@@ -310,7 +310,7 @@ fn bigIntToString(vm: *Vm, c: *const Call) Error!Value {
     if (radix < 2 or radix > 36) return vm.throwRange("toString() radix must be between 2 and 36", .{});
     const text = try b.format(vm.gpa, @trunc(radix));
     defer vm.gpa.free(text);
-    return vm.newString(text);
+    return try vm.newString(text);
 }
 
 fn bigIntValueOf(vm: *Vm, c: *const Call) Error!Value {
@@ -456,7 +456,7 @@ fn encode(vm: *Vm, c: *const Call) Error!Value {
         for (bytes[0..len]) |b| try out.print(vm.gpa, "%{X:0>2}", .{b});
         i += n;
     }
-    return vm.newString(out.items);
+    return try vm.newString(out.items);
 }
 
 fn hexByte(text: string.String.Slice, i: usize) ?u8 {
@@ -521,7 +521,7 @@ fn escape(vm: *Vm, c: *const Call) Error!Value {
         const x = text.at(i);
         if (x < 0x80 and (std.ascii.isAlphanumeric(@intCast(x)) or std.mem.findScalar(u8, "@*_+-./", @intCast(x)) != null)) try out.append(vm.gpa, @intCast(x)) else if (x < 256) try out.print(vm.gpa, "%{X:0>2}", .{x}) else try out.print(vm.gpa, "%u{X:0>4}", .{x});
     }
-    return vm.newString(out.items);
+    return try vm.newString(out.items);
 }
 
 fn unescape(vm: *Vm, c: *const Call) Error!Value {

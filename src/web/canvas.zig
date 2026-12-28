@@ -6,6 +6,7 @@ const color = @import("../css/color.zig");
 const css = @import("../css/style.zig");
 const Library = @import("../font/Library.zig");
 const Page = @import("../Page.zig");
+const Sketch = @import("Sketch.zig");
 const Path = @import("../Path.zig");
 const Stroker = @import("../Stroker.zig");
 const Transform = Path.Transform;
@@ -104,6 +105,7 @@ pub const Context = struct {
     state: State,
     stack: std.ArrayList(State) = .empty,
     path: Path,
+    sketch: Sketch,
     is_flat: bool = true,
     is_second: bool = false,
 
@@ -118,6 +120,7 @@ pub const Context = struct {
         const gpa = c.page.gpa;
         const pixels = try gpa.alloc(u32, @as(usize, size[0]) * size[1]);
         @memset(pixels, 0);
+        c.sketch.discard();
         gpa.free(c.pixels);
         c.pixels = pixels;
         c.width, c.height = size;
@@ -127,6 +130,7 @@ pub const Context = struct {
     }
 
     pub fn deinit(c: *Context) void {
+        c.sketch.deinit();
         c.page.gpa.free(c.pixels);
         c.path.deinit();
         c.stack.deinit(c.page.gpa);
@@ -142,40 +146,39 @@ pub const Context = struct {
         c.page.needs_paint = true;
     }
 
-    fn fillPath(c: *Context, path: *const Path, rule: Path.FillRule, paint: Paint) Allocator.Error!void {
+    pub fn settle(c: *Context) Allocator.Error!void {
+        if (!c.is_flat) return;
         var canvas = c.target();
-        switch (paint) {
-            .color => |v| {
+        try c.sketch.settle(&canvas, c.page.engine.lib);
+    }
+
+    fn drawShape(c: *Context, path: *const Path, rule: Path.FillRule, stroke: ?Sketch.Stroke, paint: Paint) Allocator.Error!void {
+        const ink: Sketch.Ink = switch (paint) {
+            .color => |v| blk: {
                 var with_alpha = v;
                 with_alpha.a = @intFromFloat(@round(@as(f32, @floatFromInt(v.a)) * c.state.alpha));
-                try path.fill(&canvas, rule, with_alpha, true);
+                if (with_alpha.a == 0) return;
+                break :blk .{ .color = with_alpha };
             },
-            .gradient => |g| {
-                g.inverse = invert(c.state.transform) orelse return;
-                try path.shade(&canvas, rule, g, c.state.alpha);
+            .gradient => |g| blk: {
+                var copy = g.*;
+                copy.inverse = invert(c.state.transform) orelse return;
+                break :blk .{ .gradient = .{ .gradient = copy, .alpha = c.state.alpha } };
             },
-        }
+        };
+        if (c.state.clip.isEmpty()) return;
+        var canvas = c.target();
+        try c.sketch.addShape(&canvas, c.page.engine.lib, path, rule, stroke, ink);
         c.painted();
     }
 
+    fn fillPath(c: *Context, path: *const Path, rule: Path.FillRule, paint: Paint) Allocator.Error!void {
+        return c.drawShape(path, rule, null, paint);
+    }
+
     fn strokePath(c: *Context, path: *const Path) Allocator.Error!void {
-        const gpa = c.page.gpa;
-        const inverse = invert(c.state.transform) orelse return;
-        var source: Path = .{ .gpa = gpa, .transform = c.state.transform };
-        defer source.deinit();
-        try source.verbs.appendSlice(gpa, path.verbs.items);
-        try source.points.ensureTotalCapacity(gpa, path.points.items.len);
-        for (path.points.items) |p| source.points.appendAssumeCapacity(inverse.apply(p));
-        if (c.state.dash.len > 0) {
-            var dashed: Path = .{ .gpa = gpa, .transform = c.state.transform };
-            defer dashed.deinit();
-            try dash(&dashed, &source, c.state.dash, c.state.dash_offset);
-            std.mem.swap(Path, &dashed, &source);
-        }
-        var outline: Path = .{ .gpa = gpa, .transform = c.state.transform };
-        defer outline.deinit();
-        try Stroker.stroke(&outline, &source, c.state.line_width);
-        try c.fillPath(&outline, .nonzero, c.state.stroke);
+        const s = &c.state;
+        return c.drawShape(path, .nonzero, .{ .width = s.line_width, .dash = s.dash, .dash_offset = s.dash_offset, .transform = s.transform }, s.stroke);
     }
 
     fn isRightToLeft(c: *Context) Allocator.Error!bool {
@@ -195,6 +198,25 @@ pub const Context = struct {
         return .{ .face = choice.face, .web = choice.web, .size = s.font_size };
     }
 };
+
+pub fn outlineOf(gpa: Allocator, path: *const Path, stroke: Sketch.Stroke) Allocator.Error!?Path {
+    const inverse = invert(stroke.transform) orelse return null;
+    var source: Path = .{ .gpa = gpa, .transform = stroke.transform };
+    defer source.deinit();
+    try source.verbs.appendSlice(gpa, path.verbs.items);
+    try source.points.ensureTotalCapacity(gpa, path.points.items.len);
+    for (path.points.items) |p| source.points.appendAssumeCapacity(inverse.apply(p));
+    if (stroke.dash.len > 0) {
+        var dashed: Path = .{ .gpa = gpa, .transform = stroke.transform };
+        defer dashed.deinit();
+        try dash(&dashed, &source, stroke.dash, stroke.dash_offset);
+        std.mem.swap(Path, &dashed, &source);
+    }
+    var outline: Path = .{ .gpa = gpa, .transform = stroke.transform };
+    errdefer outline.deinit();
+    try Stroker.stroke(&outline, &source, stroke.width);
+    return outline;
+}
 
 pub fn dash(out: *Path, source: *const Path, pattern: []const f32, offset: f32) Allocator.Error!void {
     var total: f32 = 0;
@@ -297,7 +319,7 @@ fn getContext(vm: *Vm, c: *const Call) Error!Value {
         break :blk made.asObject();
     };
     const x = try page.arena.allocator().create(Context);
-    x.* = .{ .is_flat = is_flat, .is_second = is_second, .node = n, .page = page, .object = o, .pixels = &.{}, .width = 0, .height = 0, .state = .{ .clip = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } }, .path = .{ .gpa = page.gpa } };
+    x.* = .{ .is_flat = is_flat, .is_second = is_second, .node = n, .page = page, .object = o, .pixels = &.{}, .width = 0, .height = 0, .state = .{ .clip = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 } }, .path = .{ .gpa = page.gpa }, .sketch = .{ .gpa = page.gpa, .io = page.engine.io } };
     try x.resize();
     if (is_flat) o.data = .{ .host = .{ .class = &context_class, .ptr = x } };
     (try n.ensureState()).canvas = x;
@@ -306,7 +328,7 @@ fn getContext(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn flush(vm: *Vm, x: *Context) Error!void {
-    if (x.is_flat) return;
+    if (x.is_flat) return try x.settle();
     _ = try vm.call(try vm.getNamed(x.page.prelude, "flushGl"), .undefined, &.{try b.wrap(x.node)});
 }
 
@@ -319,7 +341,10 @@ pub fn unpack(pixel: u32) [4]u8 {
 }
 
 pub fn pixelsOf(n: *Node, a: Allocator) Allocator.Error!?struct { [2]u32, []const u32 } {
-    if (contextOf(n)) |x| return .{ .{ x.width, x.height }, x.pixels };
+    if (contextOf(n)) |x| {
+        try x.settle();
+        return .{ .{ x.width, x.height }, x.pixels };
+    }
     const page = b.pageOfNode(n);
     const image = page.imageOf(n) orelse return null;
     const natural: [2]f32 = .{ image.natural.width orelse 300, image.natural.height orelse 150 };
@@ -421,7 +446,7 @@ fn getTransform(vm: *Vm, c: *const Call) Error!Value {
     const x = try this(vm, c);
     const t = x.state.transform;
     const constructor = try vm.getNamed(.object(x.page.realm.global), "DOMMatrix");
-    return vm.construct(constructor, &.{.object(try vm.newArray(&.{ .number(t.a), .number(t.b), .number(t.c), .number(t.d), .number(t.e), .number(t.f) }))}, constructor);
+    return try vm.construct(constructor, &.{.object(try vm.newArray(&.{ .number(t.a), .number(t.b), .number(t.c), .number(t.d), .number(t.e), .number(t.f) }))}, constructor);
 }
 
 const path_class: HostClass = .{ .name = "Path2D", .finalize = finalizePath };
@@ -610,7 +635,8 @@ fn block(vm: *Vm, c: *const Call) Error!Value {
         .clearRect => {
             const r = path.bounds().intersect(x.state.clip);
             if (r.isEmpty()) return .undefined;
-            for (@intCast(r.top)..@intCast(r.bottom)) |y| @memset(x.pixels[y * x.width ..][@intCast(r.left)..@intCast(r.right)], 0);
+            var canvas = x.target();
+            try x.sketch.addClear(&canvas, x.page.engine.lib, r);
             x.painted();
         },
     }
@@ -657,8 +683,9 @@ fn text(vm: *Vm, c: *const Call) Error!Value {
         .gradient => |g| if (g.stops.items.len > 0) g.stops.items[0].color else return .undefined,
     };
     ink.a = @intFromFloat(@round(@as(f32, @floatFromInt(ink.a)) * s.alpha));
+    if (ink.a == 0 or s.clip.isEmpty()) return .undefined;
     var canvas = x.target();
-    for (parts) |p| try drawTextTransformed(&canvas, lib, p.style, s.transform, @as(f32, @floatCast(px)) + dx + p.x, @as(f32, @floatCast(py)) + dy, p.text, ink);
+    for (parts) |p| try x.sketch.addText(&canvas, lib, p.style, s.transform, .{ @as(f32, @floatCast(px)) + dx + p.x, @as(f32, @floatCast(py)) + dy }, p.text, ink);
     x.painted();
     return .undefined;
 }
@@ -858,6 +885,7 @@ fn drawImage(vm: *Vm, c: *const Call) Error!Value {
     var v: [8]f32 = @splat(0);
     const count = @min(8, c.args.len -| 1);
     for (0..count) |i| v[i] = try b.float(vm, c.arg(i + 1));
+    try x.settle();
     var canvas = x.target();
     const page = b.pageOfNode(n);
     var natural: [2]f32 = undefined;
@@ -927,6 +955,7 @@ fn getImageData(vm: *Vm, c: *const Call) Error!Value {
     if (width == 0 or height == 0) return b.throwDom(vm, "IndexSizeError", "The source width is 0.", .{});
     const v, const bytes = try imageData(vm, x.page, width, height);
     if (creating) return v;
+    try x.settle();
     for (0..height) |row| for (0..width) |column| {
         const px = left +| @as(i32, @intCast(column));
         const py = top +| @as(i32, @intCast(row));
@@ -948,6 +977,7 @@ fn putImageData(vm: *Vm, c: *const Call) Error!Value {
     const left = try vm.toInt32(c.arg(1));
     const top = try vm.toInt32(c.arg(2));
     if (width == 0) return .undefined;
+    try x.settle();
     for (0..bytes.len / 4) |i| {
         const px = left +| @as(i32, @intCast(i % width));
         const py = top +| @as(i32, @intCast(i / width));

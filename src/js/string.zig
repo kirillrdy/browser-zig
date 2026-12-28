@@ -157,10 +157,10 @@ pub const String = struct {
     }
 
     pub fn fromSlice(h: *Heap, text: Slice) Allocator.Error!*String {
-        return switch (text) {
-            .narrow => |n| fromLatin1(h, n),
-            .wide => |w| fromUtf16(h, w),
-        };
+        switch (text) {
+            .narrow => |n| return try fromLatin1(h, n),
+            .wide => |w| return try fromUtf16(h, w),
+        }
     }
 
     pub fn fromUtf8(h: *Heap, text: []const u8) Allocator.Error!*String {
@@ -169,7 +169,7 @@ pub const String = struct {
             ascii = false;
             break;
         };
-        if (ascii) return fromLatin1(h, text);
+        if (ascii) return try fromLatin1(h, text);
         var len: usize = 0;
         var max: u21 = 0;
         var it: Decoder = .{ .bytes = text };
@@ -316,11 +316,24 @@ const Leaves = struct {
     }
 };
 
+fn asciiLength(text: []const u8) usize {
+    const Block = @Vector(32, u8);
+    var i: usize = 0;
+    while (i + 32 <= text.len) : (i += 32) {
+        const block: Block = text[i..][0..32].*;
+        if (@reduce(.Or, block) >= 0x80) break;
+    }
+    while (i < text.len and text[i] < 0x80) i += 1;
+    return i;
+}
+
 pub fn appendUtf8(gpa: Allocator, out: *std.ArrayList(u8), text: String.Slice) Allocator.Error!void {
     switch (text) {
         .narrow => |n| {
             try out.ensureUnusedCapacity(gpa, n.len);
-            for (n) |c| if (c < 0x80) try out.append(gpa, c) else try out.appendSlice(gpa, &.{ 0xC0 | c >> 6, 0x80 | (c & 0x3F) });
+            const plain = asciiLength(n);
+            out.appendSliceAssumeCapacity(n[0..plain]);
+            for (n[plain..]) |c| if (c < 0x80) try out.append(gpa, c) else try out.appendSlice(gpa, &.{ 0xC0 | c >> 6, 0x80 | (c & 0x3F) });
         },
         .wide => |w| {
             var i: usize = 0;

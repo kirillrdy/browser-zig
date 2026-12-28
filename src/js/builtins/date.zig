@@ -401,13 +401,13 @@ fn writeYear(out: *std.Io.Writer, year: i64) !void {
 fn formatted(vm: *Vm, t: f64, style: Style) Error!Value {
     if (t != t) {
         if (style == .iso) return vm.throwRange("Invalid time value", .{});
-        return vm.newString("Invalid Date");
+        return try vm.newString("Invalid Date");
     }
     var buffer: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     const f = split(if (style == .utc or style == .iso) t else toLocal(vm, t));
     write(vm, &w, f, t, style) catch unreachable;
-    return vm.newString(w.buffered());
+    return try vm.newString(w.buffered());
 }
 
 fn write(vm: *Vm, w: *std.Io.Writer, f: Fields, t: f64, style: Style) !void {
@@ -453,7 +453,7 @@ fn toJson(vm: *Vm, c: *const Call) Error!Value {
     const o: Value = .object(try vm.toObject(c.this));
     const p = try vm.toPrimitive(o, .number);
     if (p.isNumber() and !std.math.isFinite(p.asNumber())) return .null;
-    return vm.invoke(o, try vm.keyFrom("toISOString"), &.{});
+    return try vm.invoke(o, try vm.keyFrom("toISOString"), &.{});
 }
 
 fn toPrimitive(vm: *Vm, c: *const Call) Error!Value {

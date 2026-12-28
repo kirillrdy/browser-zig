@@ -22,6 +22,18 @@ fn constructor(vm: *Vm, c: *const Call) Error!Value {
 fn keyList(vm: *Vm, v: Value, comptime kind: enum { keys, values, entries }) Error!Value {
     const o = try vm.toObject(v);
     const list = try vm.newArray(&.{});
+    if (kind == .keys and o.class == .object and !o.shape.dictionary) {
+        try list.reserveElements(&vm.heap, @as(usize, o.element_count) + o.shape.count);
+        for (o.items(), 0..) |x, i| if (x != .empty) try list.push(&vm.heap, try vm.keyToValue(.int(@intCast(i))));
+        var n = list.element_count;
+        for (o.shape.entries()) |e| if (e.flags.enumerable and e.key.isString()) {
+            list.elements[n] = e.key;
+            n += 1;
+        };
+        list.element_count = n;
+        list.length = n;
+        return .object(list);
+    }
     var keys: std.ArrayList(Value) = .empty;
     defer keys.deinit(vm.gpa);
     try vm.guard(&keys);
@@ -71,7 +83,17 @@ fn assign(vm: *Vm, c: *const Call) Error!Value {
         const from = try vm.toObject(source);
         keys.clearRetainingCapacity();
         try vm.ownKeys(from, &keys);
+        const shape = from.shape;
+        const is_plain = from.class == .object and !shape.dictionary;
         for (keys.items) |key| {
+            if (is_plain and from.shape == shape and !key.isInt()) {
+                const e = shape.find(key).?;
+                if (!e.flags.enumerable) continue;
+                if (!e.flags.accessor) {
+                    try vm.setProperty(.object(o), key, from.slot(e.slot).*, true);
+                    continue;
+                }
+            }
             const p = try vm.getOwn(from, key) orelse continue;
             if (!p.flags.enumerable) continue;
             const v = if (p.flags.accessor or from.class == .proxy) try vm.getFrom(from, key, .object(from)) else p.value;
@@ -290,8 +312,8 @@ pub fn isArray(vm: *Vm, v: Value) Error!bool {
 }
 
 fn toStringMethod(vm: *Vm, c: *const Call) Error!Value {
-    if (c.this == .undefined) return vm.newString("[object Undefined]");
-    if (c.this == .null) return vm.newString("[object Null]");
+    if (c.this == .undefined) return try vm.newString("[object Undefined]");
+    if (c.this == .null) return try vm.newString("[object Null]");
     const o = try vm.toObject(c.this);
     const fallback = if (try isArray(vm, .object(o))) "Array" else switch (o.class) {
         .arguments => "Arguments",
@@ -313,7 +335,7 @@ fn toStringMethod(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn toLocaleString(vm: *Vm, c: *const Call) Error!Value {
-    return vm.invoke(c.this, vm.name(.toString), &.{});
+    return try vm.invoke(c.this, vm.name(.toString), &.{});
 }
 
 fn valueOf(vm: *Vm, c: *const Call) Error!Value {
@@ -380,7 +402,7 @@ fn functionConstructor(vm: *Vm, c: *const Call) Error!Value {
 
 pub fn call(vm: *Vm, c: *const Call) Error!Value {
     if (!Vm.isCallable(c.this)) return vm.throwType("Function.prototype.call was called on a non-function", .{});
-    return vm.call(c.this, c.arg(0), c.args[@min(1, c.args.len)..]);
+    return try vm.call(c.this, c.arg(0), c.args[@min(1, c.args.len)..]);
 }
 
 pub fn listFrom(vm: *Vm, v: Value, list: *std.ArrayList(Value)) Error!void {
@@ -399,7 +421,7 @@ pub fn apply(vm: *Vm, c: *const Call) Error!Value {
     try vm.guard(&list);
     defer vm.unguard();
     if (!c.arg(1).isNullish()) try listFrom(vm, c.arg(1), &list);
-    return vm.call(c.this, c.arg(0), list.items);
+    return try vm.call(c.this, c.arg(0), list.items);
 }
 
 fn bind(vm: *Vm, c: *const Call) Error!Value {
@@ -431,7 +453,7 @@ fn functionToString(vm: *Vm, c: *const Call) Error!Value {
     const o = c.this.asObject();
     if (o.class == .function) {
         const code = o.cell(bytecode.Closure).code;
-        if (!std.mem.startsWith(u8, code.source.url, "browser:") and code.end > code.start) return vm.newString(code.source.text[code.start..code.end]);
+        if (!std.mem.startsWith(u8, code.source.url, "browser:") and code.end > code.start) return try vm.newString(code.source.text[code.start..code.end]);
     }
     const own: []u8 = blk: {
         const e = o.shape.find(vm.name(.name)) orelse break :blk try vm.gpa.dupe(u8, "");
@@ -441,7 +463,7 @@ fn functionToString(vm: *Vm, c: *const Call) Error!Value {
     defer vm.gpa.free(own);
     const text = try std.fmt.allocPrint(vm.gpa, "function {s}() {{ [native code] }}", .{own});
     defer vm.gpa.free(text);
-    return vm.newString(text);
+    return try vm.newString(text);
 }
 
 fn hasInstance(vm: *Vm, c: *const Call) Error!Value {
@@ -589,7 +611,7 @@ fn reflectApply(vm: *Vm, c: *const Call) Error!Value {
     try vm.guard(&list);
     defer vm.unguard();
     try listFrom(vm, c.arg(2), &list);
-    return vm.call(c.arg(0), c.arg(1), list.items);
+    return try vm.call(c.arg(0), c.arg(1), list.items);
 }
 
 fn reflectConstruct(vm: *Vm, c: *const Call) Error!Value {
@@ -601,7 +623,7 @@ fn reflectConstruct(vm: *Vm, c: *const Call) Error!Value {
     try vm.guard(&list);
     defer vm.unguard();
     try listFrom(vm, c.arg(1), &list);
-    return vm.construct(c.arg(0), list.items, new_target);
+    return try vm.construct(c.arg(0), list.items, new_target);
 }
 
 fn reflectDefine(vm: *Vm, c: *const Call) Error!Value {
@@ -617,7 +639,7 @@ fn reflectDelete(vm: *Vm, c: *const Call) Error!Value {
 
 fn reflectGet(vm: *Vm, c: *const Call) Error!Value {
     const o = try targetOf(vm, c);
-    return vm.getFrom(o, try vm.toKey(c.arg(1)), if (c.args.len > 2) c.arg(2) else c.arg(0));
+    return try vm.getFrom(o, try vm.toKey(c.arg(1)), if (c.args.len > 2) c.arg(2) else c.arg(0));
 }
 
 fn reflectSet(vm: *Vm, c: *const Call) Error!Value {

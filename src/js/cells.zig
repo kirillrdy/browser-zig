@@ -16,6 +16,7 @@ pub const types = .{
     bytecode.Closure,
     @import("Realm.zig"),
     @import("Module.zig"),
+    @import("Module.zig").Compiled,
     @import("function.zig").Native,
     @import("function.zig").Bound,
     @import("generator.zig").Generator,

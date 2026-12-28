@@ -285,10 +285,23 @@ pub const Object = struct {
         }
     }
 
-    pub fn finalize(o: *Object, gpa: Allocator) void {
-        if (o.slot_capacity > 0) gpa.free(o.slots[0..o.slot_capacity]);
-        if (o.element_capacity > 0) gpa.free(o.elements[0..o.element_capacity]);
+    pub fn finalizeIn(o: *Object, h: *Heap) void {
+        const gpa = h.gpa;
+        if (o.slot_capacity > 0) h.pool.free(gpa, o.slots[0..o.slot_capacity]);
+        if (o.element_capacity > 0) h.pool.free(gpa, o.elements[0..o.element_capacity]);
         if (o.class == .host or o.class == .platform) if (o.data.host.class.finalize) |f| f(o, gpa);
+    }
+
+    /// Gives an object without properties those of `o` at once, or does nothing if that is not certain to be the same.
+    pub fn copyInto(o: *const Object, h: *Heap, to: *Object) Allocator.Error!bool {
+        const shape = o.shape;
+        if (o.class != .object or to.class != .object or shape.dictionary or o.element_count > 0) return false;
+        if (to.shape.count != 0 or to.shape.dictionary or to.element_count > 0 or !to.extensible or to.is_prototype or to.shape.prototype != shape.prototype) return false;
+        for (shape.entries()) |e| if (e.flags != Flags.data or !e.key.isString()) return false;
+        try to.reserveSlots(h, shape.slot_count);
+        for (0..shape.slot_count) |i| to.slot(@intCast(i)).* = @constCast(o).slot(@intCast(i)).*;
+        to.shape = shape;
+        return true;
     }
 
     pub fn cell(o: *const Object, T: type) *T {
@@ -310,10 +323,10 @@ pub const Object = struct {
     pub fn reserveSlots(o: *Object, h: *Heap, count: u32) Allocator.Error!void {
         if (count <= inline_count + o.slot_capacity) return;
         const capacity = @max(4, (count - inline_count) + (count - inline_count) / 2);
-        const memory = if (o.slot_capacity == 0) try h.gpa.alloc(Value, capacity) else try h.gpa.realloc(o.slots[0..o.slot_capacity], capacity);
-        h.external((capacity - o.slot_capacity) * 8);
+        const memory = if (o.slot_capacity == 0) try h.pool.alloc(h.gpa, capacity) else try h.pool.realloc(h.gpa, o.slots[0..o.slot_capacity], capacity);
+        h.external((memory.len - o.slot_capacity) * 8);
         o.slots = memory.ptr;
-        o.slot_capacity = @intCast(capacity);
+        o.slot_capacity = @intCast(memory.len);
     }
 
     pub fn addProperty(o: *Object, h: *Heap, key: Value, value: Value, flags: Flags) Allocator.Error!void {
@@ -404,10 +417,10 @@ pub const Object = struct {
         if (count <= o.element_capacity) return;
         const capacity = @max(4, count, o.element_capacity + o.element_capacity / 2);
         if (capacity > std.math.maxInt(u32)) return error.OutOfMemory;
-        const memory = if (o.element_capacity == 0) try h.gpa.alloc(Value, capacity) else try h.gpa.realloc(o.elements[0..o.element_capacity], capacity);
-        h.external((capacity - o.element_capacity) * 8);
+        const memory = if (o.element_capacity == 0) try h.pool.alloc(h.gpa, capacity) else try h.pool.realloc(h.gpa, o.elements[0..o.element_capacity], capacity);
+        h.external((memory.len - o.element_capacity) * 8);
         o.elements = memory.ptr;
-        o.element_capacity = @intCast(capacity);
+        o.element_capacity = @intCast(memory.len);
     }
 
     pub fn hasSparse(o: *const Object) bool {

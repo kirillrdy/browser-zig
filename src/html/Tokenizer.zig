@@ -148,15 +148,33 @@ fn doctype(t: *Tokenizer) Allocator.Error!Token {
 
 const whitespace = " \t\r\n\x0c";
 
+fn Set(comptime members: []const u8) type {
+    return struct {
+        const has = blk: {
+            var t: [256]bool = @splat(false);
+            for (members) |c| t[c] = true;
+            break :blk t;
+        };
+
+        inline fn find(text: []const u8, from: usize) usize {
+            var i = from;
+            while (i < text.len and !has[text[i]]) i += 1;
+            return i;
+        }
+    };
+}
+
 fn skipWhitespace(t: *Tokenizer) void {
-    t.pos = std.mem.findNonePos(u8, t.input, t.pos, whitespace) orelse t.input.len;
+    while (t.pos < t.input.len and Set(whitespace).has[t.input[t.pos]]) t.pos += 1;
 }
 
 fn startTag(t: *Tokenizer) Allocator.Error!Token {
     const name_start = t.pos;
-    t.pos = std.mem.findAnyPos(u8, t.input, t.pos, whitespace ++ "/>") orelse t.input.len;
+    t.pos = Set(whitespace ++ "/>").find(t.input, t.pos);
+    const written = t.input[name_start..t.pos];
+    const known: dom.Tag = .fromName(written);
     var tag: Token.StartTag = .{
-        .name = try std.ascii.allocLowerString(t.arena, t.input[name_start..t.pos]),
+        .name = if (known != .unknown) @tagName(known) else try std.ascii.allocLowerString(t.arena, written),
         .attributes = .empty,
         .self_closing = false,
     };
@@ -179,8 +197,11 @@ fn startTag(t: *Tokenizer) Allocator.Error!Token {
 
 fn attribute(t: *Tokenizer, tag: *Token.StartTag) Allocator.Error!void {
     const start = t.pos;
-    t.pos = std.mem.findAnyPos(u8, t.input, start + 1, whitespace ++ "/>=") orelse t.input.len;
-    const name = try std.ascii.allocLowerString(t.arena, t.input[start..t.pos]);
+    t.pos = @min(Set(whitespace ++ "/>=").find(t.input, start + 1), t.input.len);
+    const written = t.input[start..t.pos];
+    const name = for (written) |c| {
+        if (std.ascii.isUpper(c)) break try std.ascii.allocLowerString(t.arena, written);
+    } else written;
     t.skipWhitespace();
 
     var value: []const u8 = "";
@@ -196,12 +217,12 @@ fn attribute(t: *Tokenizer, tag: *Token.StartTag) Allocator.Error!void {
             t.pos = @min(end + 1, t.input.len);
         } else {
             const from = t.pos;
-            t.pos = std.mem.findAnyPos(u8, t.input, from, whitespace ++ ">") orelse t.input.len;
+            t.pos = Set(whitespace ++ ">").find(t.input, from);
             value = t.input[from..t.pos];
         }
         value = try t.decode(value, true);
     }
-    for (tag.attributes.items) |a| if (std.mem.eql(u8, a.name, name)) return;
+    for (tag.attributes.items) |a| if (dom.same(a.name, name)) return;
     try tag.attributes.append(t.arena, .{ .name = name, .value = value });
 }
 

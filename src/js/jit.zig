@@ -5,6 +5,7 @@ const Vm = @import("Vm.zig");
 const Value = @import("value.zig").Value;
 const bytecode = @import("bytecode.zig");
 const Code = bytecode.Code;
+const Object = @import("object.zig").Object;
 const Memory = @import("jit/Memory.zig");
 const stubs = @import("jit/stubs.zig");
 const translate = @import("jit/translate.zig");
@@ -17,12 +18,25 @@ pub const Native = struct {
     base: usize,
     entries: []const u32,
     call_entry: usize,
+    sites: []Site,
 
     pub fn destroy(n: *Native, gpa: Allocator) void {
         n.owner.release(gpa, n.memory);
         gpa.free(n.entries);
+        gpa.free(n.sites);
         gpa.destroy(n);
     }
+};
+
+/// What a call needs of the function that was last called at one place, so that it need not be looked up in the objects.
+pub const Site = struct {
+    callee: ?*Object = null,
+    closure: *bytecode.Closure = undefined,
+    code: *Code = undefined,
+    realm: *Vm.Realm = undefined,
+    upvalue_table: [*]*bytecode.Upvalue = undefined,
+    entry: usize = 0,
+    register_count: usize = 0,
 };
 
 pub const Outcome = enum(u32) { interpret, returned, failed };
@@ -31,6 +45,7 @@ pub const State = struct {
     memory: ?*Memory = null,
     shared: stubs.Shared = undefined,
     result: Value = .undefined,
+    target: usize = 0,
     failure: Vm.Error = error.JsException,
     stack_limit: usize = 0,
     threshold: u32 = 600,
@@ -75,9 +90,10 @@ noinline fn compile(vm: *Vm, code: *Code) bool {
         return false;
     }
     code.native = translate.compile(vm, code) catch return false;
+    code.call_entry = code.native.?.call_entry;
     vm.jit.refused -= 1;
     vm.jit.compiled += 1;
-    vm.heap.external(code.native.?.memory.len + code.native.?.entries.len * 4);
+    vm.heap.external(code.native.?.memory.len + code.native.?.entries.len * 4 + code.native.?.sites.len * @sizeOf(Site));
     return true;
 }
 

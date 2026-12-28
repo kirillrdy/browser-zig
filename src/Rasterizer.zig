@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("Arena.zig");
 const Path = @import("Path.zig");
 const EdgeClipper = @import("EdgeClipper.zig");
 
@@ -64,7 +65,7 @@ pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Boun
     @memset(coverage, 0);
     var mask: Mask = .{ .left = out.left, .top = out.top, .width = @intCast(width), .height = @intCast(height), .coverage = coverage };
 
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: Arena = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

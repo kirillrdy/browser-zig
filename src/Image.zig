@@ -96,16 +96,43 @@ pub const Store = struct {
     base_url: []const u8 = "",
     map: std.StringHashMapUnmanaged(?*const Image) = .empty,
     source: ?Source = null,
+    recent: ?*Recent = null,
+
+    /// Remembers what references stand for, since those with data in them are long.
+    pub const Recent = struct {
+        arena: Allocator,
+        items: [32]struct { base: []const u8 = "", reference: []const u8 = "", url: []const u8 = "" } = @splat(.{}),
+
+        fn at(r: *Recent, reference: []const u8) *@TypeOf(r.items[0]) {
+            const n = reference.len;
+            return &r.items[if (n == 0) 0 else (n *% 31 +% reference[n / 2] +% @as(usize, reference[n * 3 / 4]) * 7) % r.items.len];
+        }
+
+        fn find(r: *Recent, base: []const u8, reference: []const u8) ?[]const u8 {
+            const x = r.at(reference);
+            return if (x.url.len > 0 and std.mem.eql(u8, x.reference, reference) and std.mem.eql(u8, x.base, base)) x.url else null;
+        }
+
+        fn add(r: *Recent, base: []const u8, reference: []const u8, url: []const u8) Allocator.Error!void {
+            const x = r.at(reference);
+            if (x.url.len > 0) return;
+            x.* = .{ .base = try r.arena.dupe(u8, base), .reference = try r.arena.dupe(u8, reference), .url = url };
+        }
+    };
 
     pub const Source = struct { context: *anyopaque, request: *const fn (*anyopaque, []const u8) Allocator.Error!void };
 
     pub fn find(s: *const Store, arena: Allocator, reference: []const u8) Allocator.Error!?*const Image {
         if (s.map.count() == 0 and s.source == null) return null;
+        if (s.recent) |r| if (r.find(s.base_url, reference)) |url| if (s.map.get(url)) |known| return known;
         const url = net.resolve(arena, s.base_url, reference) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
-        if (s.map.get(url)) |known| return known;
+        if (s.map.getEntry(url)) |known| {
+            if (s.recent) |r| try r.add(s.base_url, reference, known.key_ptr.*);
+            return known.value_ptr.*;
+        }
         if (s.source) |source| {
             try source.request(source.context, url);
             return s.map.get(url) orelse null;

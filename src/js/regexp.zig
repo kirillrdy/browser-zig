@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("../Arena.zig");
 const Heap = @import("Heap.zig");
 const Vm = @import("Vm.zig");
 const Error = Vm.Error;
@@ -14,7 +15,7 @@ const Pattern = @import("Pattern.zig");
 const helpers = @import("builtins/helpers.zig");
 
 pub const Program = struct {
-    arena: std.heap.ArenaAllocator.State,
+    arena: Arena.State,
     pattern: Pattern,
 
     pub fn finalize(p: *Program, gpa: Allocator) void {
@@ -58,9 +59,9 @@ fn compile(vm: *Vm, source: *String, flags: *String) Error!*Program {
         defer vm.gpa.free(text);
         return vm.throwError(.syntax_error, "Invalid flags supplied to RegExp constructor '{s}'", .{text});
     };
-    var arena: std.heap.ArenaAllocator = .init(vm.gpa);
+    var arena: Arena = .init(vm.gpa);
     errdefer arena.deinit();
-    var scratch: std.heap.ArenaAllocator = .init(vm.gpa);
+    var scratch: Arena = .init(vm.gpa);
     defer scratch.deinit();
     var diagnostics: Pattern.Diagnostics = .{};
     const pattern = Pattern.compile(arena.allocator(), scratch.allocator(), source.flat(), parsed, &diagnostics) catch |err| switch (err) {
@@ -173,7 +174,7 @@ fn matchFrom(vm: *Vm, o: *Object, s: *String) Error!?[]const u32 {
 
 fn captureValue(vm: *Vm, text: String.Slice, captures: []const u32, i: usize) Error!Value {
     if (captures[i * 2] == Pattern.none or captures[i * 2 + 1] == Pattern.none) return .undefined;
-    return vm.newStringSlice(text.sub(captures[i * 2], captures[i * 2 + 1]));
+    return try vm.newStringSlice(text.sub(captures[i * 2], captures[i * 2 + 1]));
 }
 
 fn groupsObject(vm: *Vm, p: *const Program, values: []const Value) Error!Value {
@@ -256,11 +257,11 @@ fn toStringMethod(vm: *Vm, c: *const Call) Error!Value {
 fn sourceGetter(vm: *Vm, c: *const Call) Error!Value {
     if (!c.this.isObject()) return vm.throwType("RegExp.prototype.source getter called on non-object", .{});
     if (c.this.asObject().class != .regexp) {
-        if (c.this.asObject() == vm.realm.get(.regexp_prototype)) return vm.newString("(?:)");
+        if (c.this.asObject() == vm.realm.get(.regexp_prototype)) return try vm.newString("(?:)");
         return vm.throwType("RegExp.prototype.source getter called on non-RegExp object", .{});
     }
     const text = c.this.asObject().cell(RegExp).source.flat();
-    if (text.len() == 0) return vm.newString("(?:)");
+    if (text.len() == 0) return try vm.newString("(?:)");
     var out: std.ArrayList(u16) = .empty;
     defer out.deinit(vm.gpa);
     var in_class = false;
@@ -395,13 +396,13 @@ fn matchAllMethod(vm: *Vm, c: *const Call) Error!Value {
 fn matchAllNext(vm: *Vm, c: *const Call) Error!Value {
     if (!c.this.isObject() or c.this.asObject().class != .regexp_iterator) return vm.throwType("next method called on incompatible receiver", .{});
     const it = c.this.asObject().cell(StringIterator);
-    if (it.done) return vm.iterResult(.undefined, true);
+    if (it.done) return try vm.iterResult(.undefined, true);
     const r = try execute(vm, it.matcher, it.text) orelse {
         it.done = true;
-        return vm.iterResult(.undefined, true);
+        return try vm.iterResult(.undefined, true);
     };
     if (!it.global) it.done = true else if ((try vm.toString(try vm.get(.object(r), .int(0)))).len == 0) try advanceLast(vm, it.matcher, it.text, it.unicode);
-    return vm.iterResult(.object(r), false);
+    return try vm.iterResult(.object(r), false);
 }
 
 fn searchMethod(vm: *Vm, c: *const Call) Error!Value {

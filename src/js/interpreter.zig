@@ -319,8 +319,7 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
                     }
                 }
                 frame.pc = @intCast(pc);
-                if (base.isNullish()) return vm.throwType("Cannot set properties of {s}", .{if (base == .null) "null" else "undefined"});
-                try vm.setProperty(base, try vm.toKey(key), regs[i.c], code.strict);
+                try setIndex(vm, frame, i);
             },
             .get_super => {
                 frame.pc = @intCast(pc);
@@ -786,20 +785,8 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
                     pc += 1;
                     continue :sw i.op;
                 }
-                if (cache.key.isString() and !o.shape.dictionary and o.shape.find(cache.key) == null) {
-                    const before = o.shape;
-                    try o.addProperty(&vm.heap, cache.key, regs[i.b], .data);
-                    if (!o.shape.dictionary) {
-                        cache.shape = before;
-                        cache.next_shape = o.shape;
-                        cache.slot = before.slot_count;
-                    }
-                    i = fetch(single, instructions, pc);
-                    pc += 1;
-                    continue :sw i.op;
-                }
                 frame.pc = @intCast(pc);
-                try vm.define(o, cache.key, regs[i.b], .data);
+                try defineField(vm, frame, i);
             },
             .define_index => {
                 frame.pc = @intCast(pc);
@@ -1131,6 +1118,13 @@ pub inline fn beginCall(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!bool {
                 }
             }
         }
+        if (o.class == .bound_function) {
+            const b = o.cell(function.Bound);
+            if (try spreadFrame(vm, b.target, b.this, b.args, args)) {
+                vm.frames[vm.depth - 1].destination = i.a;
+                return true;
+            }
+        }
         if (o.class == .function and o.cell(Closure).code.isPlain()) {
             try vm.pushFrame(o, this, .undefined, args, false);
             vm.frames[vm.depth - 1].destination = i.a;
@@ -1162,8 +1156,6 @@ pub inline fn beginConstruct(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!bo
 
 fn applyFrame(vm: *Vm, f: *Object, this: Value, list: Value) Error!bool {
     if (f.class != .function) return false;
-    const code = f.cell(Closure).code;
-    if (code.is_generator or code.is_async or code.is_class_constructor) return false;
     var items: []const Value = &.{};
     if (list.isObject()) {
         const o = list.asObject();
@@ -1180,11 +1172,19 @@ fn applyFrame(vm: *Vm, f: *Object, this: Value, list: Value) Error!bool {
         items = o.items();
         for (items) |v| if (v == .empty) return false;
     } else if (!list.isNullish()) return false;
+    return try spreadFrame(vm, f, this, &.{}, items);
+}
+
+/// Starts a function whose arguments are not next to each other, unless that takes more than a frame.
+fn spreadFrame(vm: *Vm, f: *Object, this: Value, first: []const Value, rest: []const Value) Error!bool {
+    if (f.class != .function or !f.cell(Closure).code.isPlain()) return false;
     const top = vm.stack_top;
-    if (top + items.len > vm.stack.len) return false;
-    const args = vm.stack[top..][0..items.len];
-    @memcpy(args, items);
-    vm.stack_top += items.len;
+    const count = first.len + rest.len;
+    if (top + count > vm.stack.len) return false;
+    const args = vm.stack[top..][0..count];
+    @memcpy(args[0..first.len], first);
+    @memcpy(args[first.len..], rest);
+    vm.stack_top += count;
     errdefer vm.stack_top = top;
     try vm.pushFrame(f, this, .undefined, args, false);
     vm.frames[vm.depth - 1].previous_top = top;
@@ -1252,7 +1252,7 @@ fn getGlobal(vm: *Vm, cache: *bytecode.Cache, quiet: bool) Error!Value {
         defer vm.gpa.free(text);
         return vm.throwError(.reference_error, "{s} is not defined", .{text});
     }
-    return vm.getFrom(r.global, cache.key, r.this);
+    return try vm.getFrom(r.global, cache.key, r.this);
 }
 
 fn setGlobal(vm: *Vm, cache: *bytecode.Cache, value: Value, strict: bool) Error!void {
@@ -1276,7 +1276,7 @@ fn setGlobal(vm: *Vm, cache: *bytecode.Cache, value: Value, strict: bool) Error!
         defer vm.gpa.free(text);
         return vm.throwError(.reference_error, "{s} is not defined", .{text});
     }
-    return vm.setProperty(.object(r.global), key, value, strict);
+    return try vm.setProperty(.object(r.global), key, value, strict);
 }
 
 fn declareGlobal(vm: *Vm, key: Value, kind: u8, value: Value) Error!void {
@@ -1297,14 +1297,60 @@ fn declareGlobal(vm: *Vm, key: Value, kind: u8, value: Value) Error!void {
     }
 }
 
+pub fn defineField(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!void {
+    const o = frame.registers[i.a].asObject();
+    const value = frame.registers[i.b];
+    const cache = &frame.code.caches[i.cacheIndex()];
+    if (o.shape == cache.shape) {
+        try o.reserveSlots(&vm.heap, cache.slot + 1);
+        o.shape = cache.next_shape.?;
+        o.slot(cache.slot).* = value;
+        return;
+    }
+    if (cache.key.isString() and !o.shape.dictionary and o.shape.find(cache.key) == null) {
+        const before = o.shape;
+        try o.addProperty(&vm.heap, cache.key, value, .data);
+        if (!o.shape.dictionary) {
+            cache.shape = before;
+            cache.next_shape = o.shape;
+            cache.slot = before.slot_count;
+        }
+        return;
+    }
+    return vm.define(o, cache.key, value, .data);
+}
+
+pub fn setIndex(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!void {
+    const base = frame.registers[i.a];
+    const key = frame.registers[i.b];
+    const value = frame.registers[i.c];
+    if (base.isObject()) {
+        const o = base.asObject();
+        if (key.isInt()) {
+            const n: u32 = @bitCast(key.asInt());
+            if (o.class == .array and n == o.element_count and n == o.length and vm.hasFastIteration(o) and o.extensible and o.length_writable) return o.setElement(&vm.heap, n, value);
+        } else if (key.isString()) if (vm.knownSlot(o, key.asString())) |slot| {
+            slot.* = value;
+            return;
+        };
+    }
+    if (base.isNullish()) return vm.throwType("Cannot set properties of {s}", .{if (base == .null) "null" else "undefined"});
+    const name = try vm.toKey(key);
+    if (base.isObject() and !name.isInt()) {
+        const o = base.asObject();
+        if ((o.class == .object or o.class == .function) and o.extensible and vm.knownAbsent(o, name)) return o.addProperty(&vm.heap, name, value, .data);
+    }
+    return vm.setProperty(base, name, value, frame.code.strict);
+}
+
 pub fn getIndex(vm: *Vm, base: Value, key: Value) Error!Value {
-    if (base.isString() and key.isInt() and key.asInt() >= 0 and key.asInt() < base.asString().len) return vm.characterAt(base.asString(), @intCast(key.asInt()));
+    if (base.isString() and key.isInt() and key.asInt() >= 0 and key.asInt() < base.asString().len) return try vm.characterAt(base.asString(), @intCast(key.asInt()));
     if (base.isNullish()) {
         const text = if (key.isObject()) try vm.gpa.dupe(u8, "[object]") else try vm.describeKey(key);
         defer vm.gpa.free(text);
         return vm.throwType("Cannot read properties of {s} (reading '{s}')", .{ if (base == .null) "null" else "undefined", text });
     }
-    return vm.get(base, try vm.toKey(key));
+    return try vm.get(base, try vm.toKey(key));
 }
 
 pub fn add(vm: *Vm, a: Value, b: Value) Error!Value {
@@ -1422,6 +1468,7 @@ pub fn copyProperties(vm: *Vm, target: *Object, source: Value, excluded: []const
     const from = try vm.toObject(source);
     var keys: std.ArrayList(Value) = .empty;
     defer keys.deinit(vm.gpa);
+    if (excluded.len == 0 and try from.copyInto(&vm.heap, target)) return;
     try vm.ownKeys(from, &keys);
     outer: for (keys.items) |key| {
         for (excluded) |e| if (e == key) continue :outer;

@@ -146,7 +146,7 @@ pub fn new(vm: *Vm) Error!*Object {
 fn newWith(vm: *Vm, prototype: *Object) Error!*Object {
     const p = try vm.heap.create(Promise);
     p.* = .{};
-    return vm.newCellObject(prototype, .promise, p);
+    return try vm.newCellObject(prototype, .promise, p);
 }
 
 pub fn of(o: *Object) *Promise {
@@ -270,17 +270,17 @@ fn thenMethod(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn catchMethod(vm: *Vm, c: *const Call) Error!Value {
-    return vm.invoke(c.this, vm.name(.then), &.{ .undefined, c.arg(0) });
+    return try vm.invoke(c.this, vm.name(.then), &.{ .undefined, c.arg(0) });
 }
 
 fn finallyMethod(vm: *Vm, c: *const Call) Error!Value {
     if (!c.this.isObject()) return vm.throwType("Promise.prototype.finally called on a non-object", .{});
     const constructor = try speciesOf(vm, c.this);
-    if (!Vm.isCallable(c.arg(0))) return vm.invoke(c.this, vm.name(.then), &.{ c.arg(0), c.arg(0) });
+    if (!Vm.isCallable(c.arg(0))) return try vm.invoke(c.this, vm.name(.then), &.{ c.arg(0), c.arg(0) });
     const captures: [3]Value = .{ c.arg(0), constructor, .undefined };
     const a = try vm.newNative(vm.name(.empty), finallyHandler, .{ .length = 1, .captures = captures });
     const b = try vm.newNative(vm.name(.empty), finallyHandler, .{ .length = 1, .captures = captures, .magic = 1 });
-    return vm.invoke(c.this, vm.name(.then), &.{ .object(a), .object(b) });
+    return try vm.invoke(c.this, vm.name(.then), &.{ .object(a), .object(b) });
 }
 
 fn finallyHandler(vm: *Vm, c: *const Call) Error!Value {
@@ -288,7 +288,7 @@ fn finallyHandler(vm: *Vm, c: *const Call) Error!Value {
     const r = try vm.call(n.captures[0], .undefined, &.{});
     const p = try promiseResolve(vm, n.captures[1], r);
     const f = try vm.newNative(vm.name(.empty), finallyValue, .{ .captures = .{ c.arg(0), .undefined, .undefined }, .magic = n.magic });
-    return vm.invoke(p, vm.name(.then), &.{.object(f)});
+    return try vm.invoke(p, vm.name(.then), &.{.object(f)});
 }
 
 fn finallyValue(vm: *Vm, c: *const Call) Error!Value {

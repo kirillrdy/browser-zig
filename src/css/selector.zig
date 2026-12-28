@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Node = @import("../dom.zig").Node;
+const same = @import("../dom.zig").same;
 const scanTo = @import("parser.zig").scanTo;
 const trim = @import("parser.zig").trim;
 
@@ -535,6 +536,44 @@ fn parseNth(text: []const u8) error{Invalid}!Nth {
     return .{ .a = a, .b = b };
 }
 
+/// Walks the elements below `top` in document order and gives those that match.
+pub const Search = struct {
+    list: []const Selector,
+    top: *Node,
+    at: ?*Node,
+    context: Context,
+    only: ?*const Simple,
+
+    pub fn init(list: []const Selector, top: *Node, context: Context) Search {
+        const is_simple = context.scope == null and list.len == 1 and list[0].compounds.len == 1 and list[0].compounds[0].parts.len == 1;
+        return .{ .list = list, .top = top, .at = top, .context = context, .only = if (is_simple) &list[0].compounds[0].parts[0] else null };
+    }
+
+    pub fn next(s: *Search) ?*Node {
+        if (s.only) |part| switch (part.*) {
+            .class => |class| while (s.step()) |n| {
+                const text = n.attr("class") orelse continue;
+                if (hasWord(text, class)) return n;
+            },
+            .attribute => |*a| while (s.step()) |n| {
+                const text = n.attr(a.name) orelse continue;
+                if (matchAttribute(a, text)) return n;
+            },
+            else => while (s.step()) |n| if (matchSimple(part, n, s.context)) return n,
+        } else while (s.step()) |n| if (matchesAny(s.list, n, s.context)) return n;
+        return null;
+    }
+
+    inline fn step(s: *Search) ?*Node {
+        while (s.at) |n| {
+            s.at = n.first_child orelse n.followingSkippingChildren(s.top);
+            const found = s.at orelse return null;
+            if (found.data == .element) return found;
+        }
+        return null;
+    }
+};
+
 pub fn matches(selector: *const Selector, node: *const Node) bool {
     return matchFrom(selector.compounds, node, .{});
 }
@@ -637,8 +676,8 @@ fn matchSimple(simple: *const Simple, node: *const Node, context: Context) bool 
     return switch (simple.*) {
         .universal => true,
         .never => false,
-        .type => |name| std.mem.eql(u8, name, e.name) or (e.namespace != .html and std.ascii.eqlIgnoreCase(name, e.name)),
-        .id => |id| std.mem.eql(u8, node.attr("id") orelse return false, id),
+        .type => |name| same(name, e.name) or (e.namespace != .html and std.ascii.eqlIgnoreCase(name, e.name)),
+        .id => |id| same(node.attr("id") orelse return false, id),
         .class => |class| hasWord(node.attr("class") orelse return false, class),
         .attribute => |*a| matchAttribute(a, node.attr(a.name) orelse return false),
         .root => parentElement(node) == null,
@@ -687,11 +726,20 @@ fn matchHas(list: []const Selector, node: *const Node) bool {
     return false;
 }
 
+inline fn isSpace(c: u8) bool {
+    return c == ' ' or (c >= '\t' and c <= '\r' and c != 0x0b);
+}
+
 pub fn hasWord(text: []const u8, word: []const u8) bool {
     if (text.len < word.len) return false;
-    if (text.len == word.len) return std.mem.eql(u8, text, word);
-    var it = std.mem.tokenizeAny(u8, text, " \t\r\n\x0c");
-    while (it.next()) |w| if (std.mem.eql(u8, w, word)) return true;
+    if (text.len == word.len) return same(text, word);
+    var at: usize = 0;
+    while (at < text.len) {
+        const start = at;
+        while (at < text.len and !isSpace(text[at])) at += 1;
+        if (same(text[start..at], word)) return at > start;
+        at += 1;
+    }
     return false;
 }
 
@@ -705,7 +753,7 @@ fn matchAttribute(a: *const Attribute, value: []const u8) bool {
     };
     return switch (a.op) {
         .exists => unreachable,
-        .equals => std.mem.eql(u8, value, a.value),
+        .equals => same(value, a.value),
         .word => hasWord(value, a.value),
         .dash => std.mem.startsWith(u8, value, a.value) and (value.len == a.value.len or value[a.value.len] == '-'),
         .prefix => a.value.len > 0 and std.mem.startsWith(u8, value, a.value),

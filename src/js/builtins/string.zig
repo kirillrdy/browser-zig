@@ -15,7 +15,7 @@ const helpers = @import("helpers.zig");
 fn thisString(vm: *Vm, c: *const Call) Error!*String {
     if (c.this.isString()) return c.this.asString();
     if (c.this.isNullish()) return vm.throwType("String.prototype method called on null or undefined", .{});
-    return vm.toString(c.this);
+    return try vm.toString(c.this);
 }
 
 fn constructor(vm: *Vm, c: *const Call) Error!Value {
@@ -35,7 +35,7 @@ fn valueOf(vm: *Vm, c: *const Call) Error!Value {
 fn fromCharCode(vm: *Vm, c: *const Call) Error!Value {
     if (c.args.len == 1) {
         const x: u16 = @truncate(try vm.toUint32(c.args[0]));
-        return vm.newStringSlice(.{ .wide = &.{x} });
+        return try vm.newStringSlice(.{ .wide = &.{x} });
     }
     const out = try vm.gpa.alloc(u16, c.args.len);
     defer vm.gpa.free(out);
@@ -74,7 +74,7 @@ fn charAt(vm: *Vm, c: *const Call) Error!Value {
     const s = try thisString(vm, c);
     const i = try vm.toInteger(c.arg(0));
     if (i < 0 or i >= @as(f64, @floatFromInt(s.len))) return vm.name(.empty);
-    return vm.characterAt(s, @trunc(i));
+    return try vm.characterAt(s, @trunc(i));
 }
 
 fn charCodeAt(vm: *Vm, c: *const Call) Error!Value {
@@ -99,7 +99,7 @@ fn at(vm: *Vm, c: *const Call) Error!Value {
     const r = try vm.toInteger(c.arg(0));
     const i = if (r < 0) n + r else r;
     if (i < 0 or i >= n) return .undefined;
-    return vm.characterAt(s, @trunc(i));
+    return try vm.characterAt(s, @trunc(i));
 }
 
 fn position(vm: *Vm, v: Value, len: usize, default: usize) Error!usize {
@@ -124,7 +124,7 @@ fn lastIndexOf(vm: *Vm, c: *const Call) Error!Value {
 
 fn plainNeedle(vm: *Vm, v: Value) Error!*String {
     if (try regexp.isRegExp(vm, v)) return vm.throwType("First argument must not be a regular expression", .{});
-    return vm.toString(v);
+    return try vm.toString(v);
 }
 
 fn includes(vm: *Vm, c: *const Call) Error!Value {
@@ -153,7 +153,7 @@ fn endsWith(vm: *Vm, c: *const Call) Error!Value {
 fn piece(vm: *Vm, s: *String, from: usize, to: usize) Error!Value {
     if (from >= to) return vm.name(.empty);
     if (from == 0 and to == s.len) return .string(s);
-    return vm.newStringSlice((try s.slice(&vm.heap)).sub(from, to));
+    return try vm.newStringSlice((try s.slice(&vm.heap)).sub(from, to));
 }
 
 fn slice(vm: *Vm, c: *const Call) Error!Value {
@@ -207,7 +207,7 @@ fn trim(vm: *Vm, c: *const Call) Error!Value {
     const m = c.native().magic;
     const t = number.trim(try s.slice(&vm.heap), m & 1 != 0, m & 2 != 0);
     if (t.len() == s.len) return .string(s);
-    return vm.newStringSlice(t);
+    return try vm.newStringSlice(t);
 }
 
 fn pad(vm: *Vm, c: *const Call) Error!Value {
@@ -338,7 +338,7 @@ fn match(vm: *Vm, c: *const Call) Error!Value {
     const source = if (c.arg(0) == .undefined) vm.name(.empty).asString() else try vm.toString(c.arg(0));
     _ = try source.slice(&vm.heap);
     const rx = try regexp.create(vm, source, if (which == .matchAll) vm.single_characters['g'] else vm.name(.empty).asString());
-    return vm.invoke(.object(rx), vm.wellKnown(which), &.{.string(s)});
+    return try vm.invoke(.object(rx), vm.wellKnown(which), &.{.string(s)});
 }
 
 fn normalize(vm: *Vm, c: *const Call) Error!Value {
@@ -493,10 +493,10 @@ fn iteratorNext(vm: *Vm, c: *const Call) Error!Value {
     if (!c.this.isObject() or c.this.asObject().class != .string_iterator) return vm.throwType("next method called on incompatible receiver", .{});
     const it = c.this.asObject().cell(regexp.StringIterator);
     const text = try it.text.slice(&vm.heap);
-    if (it.index >= text.len()) return vm.iterResult(.undefined, true);
+    if (it.index >= text.len()) return try vm.iterResult(.undefined, true);
     const n = text.codePointAt(it.index)[1];
     it.index += n;
-    return vm.iterResult(try vm.newStringSlice(text.sub(it.index - n, it.index)), false);
+    return try vm.iterResult(try vm.newStringSlice(text.sub(it.index - n, it.index)), false);
 }
 
 pub fn install(vm: *Vm) Error!void {

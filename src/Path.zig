@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("Arena.zig");
 const Canvas = @import("Canvas.zig");
 const Color = @import("css/color.zig").Color;
 const Rasterizer = @import("Rasterizer.zig");
@@ -394,7 +395,7 @@ pub fn ellipticRect(p: *Path, left: f32, top: f32, right: f32, bottom: f32, radi
 }
 
 pub fn spanBetween(p: *const Path, top: f32, bottom: f32) Allocator.Error!?[2]f32 {
-    var arena_state: std.heap.ArenaAllocator = .init(p.gpa);
+    var arena_state: Arena = .init(p.gpa);
     defer arena_state.deinit();
     var span: [2]f32 = .{ std.math.inf(f32), -std.math.inf(f32) };
     for (try p.flatten(arena_state.allocator())) |loop| for (loop.points, 0..) |a, i| {
@@ -532,7 +533,7 @@ pub fn bounds(p: *const Path) Canvas.Rect {
 }
 
 fn fillAliased(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color) Allocator.Error!void {
-    var arena_state: std.heap.ArenaAllocator = .init(p.gpa);
+    var arena_state: Arena = .init(p.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const placed = try p.place(.{ 0, 0 });
@@ -597,10 +598,18 @@ pub fn contains(p: *const Path, at: Point) Allocator.Error!bool {
 
 pub fn shade(p: *const Path, canvas: *Canvas, rule: FillRule, gradient: anytype, alpha: f32) Allocator.Error!void {
     if (canvas.clip.isEmpty()) return;
+    const mask = try p.maskWithin(rule, canvas.clip);
+    defer mask.deinit(p.gpa);
+    shadeMask(canvas, mask, gradient, alpha);
+}
+
+pub fn maskWithin(p: *const Path, rule: FillRule, clip: Canvas.Rect) Allocator.Error!Rasterizer.Mask {
     const placed = try p.place(.{ 0, 0 });
     defer p.gpa.free(placed.points.allocatedSlice());
-    const mask = try Rasterizer.render(p.gpa, &placed, rule, canvas.clip, null);
-    defer mask.deinit(p.gpa);
+    return Rasterizer.render(p.gpa, &placed, rule, clip, null);
+}
+
+pub fn shadeMask(canvas: *Canvas, mask: Rasterizer.Mask, gradient: anytype, alpha: f32) void {
     for (0..mask.height) |row| for (0..mask.width) |column| {
         const coverage = mask.coverage[row * mask.width + column];
         if (coverage == 0) continue;

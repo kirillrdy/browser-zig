@@ -1,6 +1,7 @@
 //! Part of the port of HarfBuzz; see the notice in Buffer.zig.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("../../Arena.zig");
 const TrueType = @import("../TrueType.zig");
 const Table = TrueType.Table;
 const Outline = @import("../Outline.zig");
@@ -23,7 +24,7 @@ const Error = Buffer.Error;
 
 const Shaper = @This();
 
-arena: std.heap.ArenaAllocator,
+arena: Arena,
 font: TrueType,
 tables: Tables,
 selectors: Table,
@@ -149,7 +150,7 @@ pub fn extents(s: *Shaper, g: u32) Error!?Extents {
 }
 
 fn measure(s: *Shaper, g: u16) Error!?Extents {
-    var scratch: std.heap.ArenaAllocator = .init(s.arena.child_allocator);
+    var scratch: Arena = .init(s.arena.child_allocator);
     defer scratch.deinit();
     if (g >= s.font.glyph_count) return null;
     var low: [2]f32 = @splat(std.math.inf(f32));

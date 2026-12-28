@@ -169,7 +169,7 @@ fn classOf(kind: Collection) object.Class {
 pub fn newMapObject(vm: *Vm, class: object.Class, prototype: *Object) Error!*Object {
     const m = try vm.heap.create(MapData);
     m.* = .{ .weak = class == .weak_map or class == .weak_set };
-    return vm.newCellObject(prototype, class, m);
+    return try vm.newCellObject(prototype, class, m);
 }
 
 fn construct(vm: *Vm, c: *const Call) Error!Value {
@@ -264,13 +264,13 @@ fn Methods(comptime kind: Collection) type {
 fn iteratorNext(vm: *Vm, c: *const Call) Error!Value {
     if (!c.this.isObject() or c.this.asObject().class != .collection_iterator) return vm.throwType("next method called on incompatible receiver", .{});
     const it = c.this.asObject().cell(Iterator);
-    const target = it.target orelse return vm.iterResult(.undefined, true);
+    const target = it.target orelse return try vm.iterResult(.undefined, true);
     const e = target.cell(MapData).nextFrom(&it.sequence, &it.hint) orelse {
         it.target = null;
-        return vm.iterResult(.undefined, true);
+        return try vm.iterResult(.undefined, true);
     };
     const value = if (target.class == .set) e.key else e.value;
-    return vm.iterResult(switch (it.kind) {
+    return try vm.iterResult(switch (it.kind) {
         .keys => e.key,
         .values => value,
         .entries => .object(try vm.newArray(&.{ e.key, value })),

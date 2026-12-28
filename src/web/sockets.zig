@@ -173,14 +173,17 @@ pub fn update(e: *Engine) Error!void {
     for (e.channels.list.items) |c| {
         if (c.state == .waiting and !c.is_aborted and c.page != null and c.at <= start and mayStart(e, c)) c.start(start);
         if (c.state == .connecting and c.at <= start) c.cancel();
-        if (c.link == .socket) c.buffered -= c.link.socket.net.takeSent();
         _ = c.deadline();
     }
     var is_busy = true;
     while (is_busy and e.now() - start < 8) {
         is_busy = false;
         var i: usize = 0;
-        while (i < e.channels.list.items.len) : (i += 1) is_busy = try step(e, e.channels.list.items[i]) or is_busy;
+        while (i < e.channels.list.items.len) : (i += 1) {
+            const c = e.channels.list.items[i];
+            if (c.link == .socket) c.buffered -= c.link.socket.net.takeSent();
+            is_busy = try step(e, c) or is_busy;
+        }
     }
     reap(e);
 }

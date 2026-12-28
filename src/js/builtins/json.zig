@@ -5,196 +5,275 @@ const Call = Vm.Call;
 const Value = @import("../value.zig").Value;
 const string = @import("../string.zig");
 const String = string.String;
-const Object = @import("../object.zig").Object;
+const object = @import("../object.zig");
+const Object = object.Object;
 const number = @import("../number.zig");
 const objects = @import("object.zig");
 const helpers = @import("helpers.zig");
 
-const Reader = struct {
-    vm: *Vm,
-    text: String.Slice,
-    i: usize = 0,
-    depth: u32 = 0,
+fn Reader(comptime Unit: type) type {
+    return struct {
+        vm: *Vm,
+        text: []const Unit,
+        i: usize = 0,
+        keys: [64]?*String = @splat(null),
+        depth: usize = 0,
+        before: [8]Growth = @splat(.{}),
 
-    fn fail(r: *Reader) Error {
-        if (r.i >= r.text.len()) return r.vm.throwError(.syntax_error, "Unexpected end of JSON input", .{});
-        const s = try r.vm.newStringSlice(r.text.sub(r.i, r.i + 1));
-        const token = try r.vm.utf8(r.vm.gpa, s);
-        defer r.vm.gpa.free(token);
-        return r.vm.throwError(.syntax_error, "Unexpected token '{s}' in JSON at position {d}", .{ token, r.i });
-    }
+        const Self = @This();
 
-    fn peek(r: *const Reader) u16 {
-        return if (r.i < r.text.len()) r.text.at(r.i) else 0;
-    }
+        /// The shapes that the last object at some depth went through, as the next one is often like it.
+        const Growth = struct { count: usize = 0, shapes: [16]*object.Shape = undefined };
 
-    fn space(r: *Reader) void {
-        while (r.i < r.text.len()) : (r.i += 1) switch (r.text.at(r.i)) {
-            ' ', '\t', '\n', '\r' => {},
-            else => return,
-        };
-    }
-
-    fn word(r: *Reader, comptime text: []const u8, v: Value) Error!Value {
-        for (text) |c| {
-            if (r.peek() != c) return r.fail();
-            r.i += 1;
+        fn slice(text: []const Unit) String.Slice {
+            return if (Unit == u8) .{ .narrow = text } else .{ .wide = text };
         }
-        return v;
-    }
 
-    fn value(r: *Reader) Error!Value {
-        r.space();
-        switch (r.peek()) {
-            '{' => {
-                r.i += 1;
-                r.depth += 1;
-                defer r.depth -= 1;
-                try r.vm.checkNative();
-                const o = try r.vm.newObject();
+        /// Reads the key, given that it is what `shape` added.
+        fn expect(r: *Self, shape: *const object.Shape) bool {
+            const key = shape.entries()[shape.count - 1].key.asString().flat();
+            if (key != .narrow) return false;
+            const n = key.narrow.len;
+            const rest = r.text[r.i..];
+            if (rest.len < n + 2 or rest[0] != '"' or rest[n + 1] != '"') return false;
+            for (key.narrow, rest[1..][0..n]) |x, y| if (x != y) return false;
+            r.i += n + 2;
+            return true;
+        }
+
+        fn members(r: *Self, o: *Object) Error!void {
+            const known = &r.before[(r.depth - 1) % r.before.len];
+            var follows = true;
+            var n: usize = 0;
+            while (true) : (n += 1) {
                 r.space();
-                if (r.peek() == '}') {
-                    r.i += 1;
-                    return .object(o);
-                }
-                while (true) {
-                    r.space();
-                    if (r.peek() != '"') return r.fail();
-                    const key = try r.propertyKey();
-                    r.space();
-                    if (r.peek() != ':') return r.fail();
-                    r.i += 1;
-                    const v = try r.value();
+                const guess: ?*object.Shape = if (follows and n < known.count) known.shapes[n] else null;
+                const is_known = guess != null and r.expect(guess.?);
+                var is_plain = true;
+                const key: Value = if (is_known) .undefined else try r.propertyKey(&is_plain);
+                r.space();
+                if (r.peek() != ':') return r.fail();
+                r.i += 1;
+                const v = try r.value();
+                if (is_known) {
+                    try o.reserveSlots(&r.vm.heap, guess.?.slot_count);
+                    o.slot(guess.?.slot_count - 1).* = v;
+                    o.shape = guess.?;
+                } else {
+                    const count = o.shape.count;
                     if (key.isString() and o.shape.find(key) == null) try o.addProperty(&r.vm.heap, key, v, .data) else try r.vm.createData(o, key, v);
-                    r.space();
-                    const c = r.peek();
-                    if (c != ',' and c != '}') return r.fail();
-                    r.i += 1;
-                    if (c == '}') return .object(o);
-                }
-            },
-            '[' => {
-                r.i += 1;
-                try r.vm.checkNative();
-                const o = try r.vm.newArray(&.{});
-                r.space();
-                if (r.peek() == ']') {
-                    r.i += 1;
-                    return .object(o);
-                }
-                while (true) {
-                    try o.push(&r.vm.heap, try r.value());
-                    r.space();
-                    const c = r.peek();
-                    if (c != ',' and c != ']') return r.fail();
-                    r.i += 1;
-                    if (c == ']') return .object(o);
-                }
-            },
-            '"' => return r.text_(),
-            't' => return r.word("true", .true),
-            'f' => return r.word("false", .false),
-            'n' => return r.word("null", .null),
-            '-', '0'...'9' => {
-                const start = r.i;
-                if (r.peek() == '-') r.i += 1;
-                if (r.peek() == '0') r.i += 1 else try r.digits();
-                var integer = true;
-                if (r.peek() == '.') {
-                    integer = false;
-                    r.i += 1;
-                    try r.digits();
-                }
-                if (r.peek() | 32 == 'e') {
-                    integer = false;
-                    r.i += 1;
-                    if (r.peek() == '-' or r.peek() == '+') r.i += 1;
-                    try r.digits();
-                }
-                if (integer and r.i - start < 10 and r.text.at(start) != '-') {
-                    var n: i32 = 0;
-                    for (start..r.i) |k| n = n * 10 + (r.text.at(k) - '0');
-                    return .int(n);
-                }
-                return .number(number.parse(r.text.sub(start, r.i)));
-            },
-            else => return r.fail(),
-        }
-    }
-
-    fn digits(r: *Reader) Error!void {
-        const start = r.i;
-        while (r.peek() >= '0' and r.peek() <= '9') r.i += 1;
-        if (r.i == start) return r.fail();
-    }
-
-    fn plain(r: *Reader) ?String.Slice {
-        const start = r.i + 1;
-        var i = start;
-        while (i < r.text.len()) : (i += 1) switch (r.text.at(i)) {
-            '"' => {
-                r.i = i + 1;
-                return r.text.sub(start, i);
-            },
-            '\\', 0...31 => return null,
-            else => {},
-        };
-        return null;
-    }
-
-    fn propertyKey(r: *Reader) Error!Value {
-        if (r.plain()) |s| {
-            if (string.arrayIndex(s)) |i| return .int(i);
-            return .string(try r.vm.atoms.internSlice(&r.vm.heap, s));
-        }
-        return r.vm.toKey(try r.text_());
-    }
-
-    fn text_(r: *Reader) Error!Value {
-        if (r.plain()) |s| return r.vm.newStringSlice(s);
-        var out: std.ArrayList(u16) = .empty;
-        defer out.deinit(r.vm.gpa);
-        r.i += 1;
-        while (true) {
-            if (r.i >= r.text.len()) return r.vm.throwError(.syntax_error, "Unterminated string in JSON at position {d}", .{r.i});
-            const c = r.text.at(r.i);
-            if (c < 32) return r.vm.throwError(.syntax_error, "Bad control character in string literal in JSON at position {d}", .{r.i});
-            r.i += 1;
-            if (c == '"') break;
-            if (c != '\\') {
-                try out.append(r.vm.gpa, c);
-                continue;
-            }
-            const e = r.peek();
-            try out.append(r.vm.gpa, switch (e) {
-                '"', '\\', '/' => e,
-                'b' => 8,
-                'f' => 12,
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                'u' => blk: {
-                    var v: u16 = 0;
-                    for (0..4) |_| {
-                        r.i += 1;
-                        const x = r.peek();
-                        v = v << 4 | (std.fmt.charToDigit(if (x < 0x80) @intCast(x) else 0, 16) catch return r.vm.throwError(.syntax_error, "Bad Unicode escape in JSON at position {d}", .{r.i}));
+                    // What comes after a key that has escapes or is an index is not foreseen.
+                    if (follows) known.count = n;
+                    follows = follows and is_plain and key.isString() and n < known.shapes.len and !o.shape.dictionary and o.shape.count == count + 1;
+                    if (follows) {
+                        known.shapes[n] = o.shape;
+                        known.count = n + 1;
                     }
-                    break :blk v;
-                },
-                else => return r.vm.throwError(.syntax_error, "Bad escaped character in JSON at position {d}", .{r.i}),
-            });
-            r.i += 1;
+                }
+                r.space();
+                const c = r.peek();
+                if (c != ',' and c != '}') return r.fail();
+                r.i += 1;
+                if (c == '}') return;
+            }
         }
-        return .string(try .fromUtf16(&r.vm.heap, out.items));
-    }
-};
+
+        fn fail(r: *Self) Error {
+            if (r.i >= r.text.len) return r.vm.throwError(.syntax_error, "Unexpected end of JSON input", .{});
+            const s = try r.vm.newStringSlice(slice(r.text[r.i .. r.i + 1]));
+            const token = try r.vm.utf8(r.vm.gpa, s);
+            defer r.vm.gpa.free(token);
+            return r.vm.throwError(.syntax_error, "Unexpected token '{s}' in JSON at position {d}", .{ token, r.i });
+        }
+
+        fn peek(r: *const Self) u16 {
+            return if (r.i < r.text.len) r.text[r.i] else 0;
+        }
+
+        fn space(r: *Self) void {
+            while (r.i < r.text.len) : (r.i += 1) switch (r.text[r.i]) {
+                ' ', '\t', '\n', '\r' => {},
+                else => return,
+            };
+        }
+
+        fn word(r: *Self, comptime text: []const u8, v: Value) Error!Value {
+            for (text) |c| {
+                if (r.peek() != c) return r.fail();
+                r.i += 1;
+            }
+            return v;
+        }
+
+        fn value(r: *Self) Error!Value {
+            r.space();
+            switch (r.peek()) {
+                '{' => {
+                    r.i += 1;
+                    r.depth += 1;
+                    defer r.depth -= 1;
+                    try r.vm.checkNative();
+                    const o = try r.vm.newObject();
+                    r.space();
+                    if (r.peek() == '}') {
+                        r.i += 1;
+                        return .object(o);
+                    }
+                    try r.members(o);
+                    return .object(o);
+                },
+                '[' => {
+                    r.i += 1;
+                    try r.vm.checkNative();
+                    const o = try r.vm.newArray(&.{});
+                    r.space();
+                    if (r.peek() == ']') {
+                        r.i += 1;
+                        return .object(o);
+                    }
+                    while (true) {
+                        try o.push(&r.vm.heap, try r.value());
+                        r.space();
+                        const c = r.peek();
+                        if (c != ',' and c != ']') return r.fail();
+                        r.i += 1;
+                        if (c == ']') return .object(o);
+                    }
+                },
+                '"' => return r.text_(),
+                't' => return r.word("true", .true),
+                'f' => return r.word("false", .false),
+                'n' => return r.word("null", .null),
+                '-', '0'...'9' => {
+                    const start = r.i;
+                    if (r.peek() == '-') r.i += 1;
+                    if (r.peek() == '0') r.i += 1 else try r.digits();
+                    var integer = true;
+                    if (r.peek() == '.') {
+                        integer = false;
+                        r.i += 1;
+                        try r.digits();
+                    }
+                    if (r.peek() | 32 == 'e') {
+                        integer = false;
+                        r.i += 1;
+                        if (r.peek() == '-' or r.peek() == '+') r.i += 1;
+                        try r.digits();
+                    }
+                    if (integer and r.i - start < 10 and r.text[start] != '-') {
+                        var n: i32 = 0;
+                        for (start..r.i) |k| n = n * 10 + (r.text[k] - '0');
+                        return .int(n);
+                    }
+                    return .number(number.parse(slice(r.text[start..r.i])));
+                },
+                else => return r.fail(),
+            }
+        }
+
+        fn digits(r: *Self) Error!void {
+            const start = r.i;
+            while (r.peek() >= '0' and r.peek() <= '9') r.i += 1;
+            if (r.i == start) return r.fail();
+        }
+
+        fn plain(r: *Self) ?[]const Unit {
+            const start = r.i + 1;
+            var i = start;
+            const Block = @Vector(16, Unit);
+            while (i + 16 <= r.text.len) : (i += 16) {
+                const block: Block = r.text[i..][0..16].*;
+                const quote = @as(u16, @bitCast(block == @as(Block, @splat('"'))));
+                const slash = @as(u16, @bitCast(block == @as(Block, @splat('\\'))));
+                const control = @as(u16, @bitCast(block < @as(Block, @splat(32))));
+                const special = quote | slash | control;
+                if (special == 0) continue;
+                i += @ctz(special);
+                if (r.text[i] != '"') return null;
+                r.i = i + 1;
+                return r.text[start..i];
+            }
+            while (i < r.text.len) : (i += 1) switch (r.text[i]) {
+                '"' => {
+                    r.i = i + 1;
+                    return r.text[start..i];
+                },
+                '\\', 0...31 => return null,
+                else => {},
+            };
+            return null;
+        }
+
+        fn propertyKey(r: *Self, is_plain: *bool) Error!Value {
+            if (r.peek() != '"') return r.fail();
+            if (r.plain()) |text| {
+                const s = slice(text);
+                if (string.arrayIndex(s)) |i| return .int(i);
+                const n = s.len();
+                if (n == 0) return .string(try r.vm.atoms.internSlice(&r.vm.heap, s));
+                const seen = &r.keys[(@as(usize, s.at(0)) *% 7 +% @as(usize, s.at(n - 1)) *% 3 +% n) % r.keys.len];
+                if (seen.*) |key| if (key.flat().eql(s)) return .string(key);
+                const key = try r.vm.atoms.internSlice(&r.vm.heap, s);
+                seen.* = key;
+                return .string(key);
+            }
+            is_plain.* = false;
+            return r.vm.toKey(try r.text_());
+        }
+
+        fn text_(r: *Self) Error!Value {
+            if (r.plain()) |s| return r.vm.newStringSlice(slice(s));
+            var out: std.ArrayList(u16) = .empty;
+            defer out.deinit(r.vm.gpa);
+            r.i += 1;
+            while (true) {
+                if (r.i >= r.text.len) return r.vm.throwError(.syntax_error, "Unterminated string in JSON at position {d}", .{r.i});
+                const c = r.text[r.i];
+                if (c < 32) return r.vm.throwError(.syntax_error, "Bad control character in string literal in JSON at position {d}", .{r.i});
+                r.i += 1;
+                if (c == '"') break;
+                if (c != '\\') {
+                    try out.append(r.vm.gpa, c);
+                    continue;
+                }
+                const e = r.peek();
+                try out.append(r.vm.gpa, switch (e) {
+                    '"', '\\', '/' => e,
+                    'b' => 8,
+                    'f' => 12,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'u' => blk: {
+                        var v: u16 = 0;
+                        for (0..4) |_| {
+                            r.i += 1;
+                            const x = r.peek();
+                            v = v << 4 | (std.fmt.charToDigit(if (x < 0x80) @intCast(x) else 0, 16) catch return r.vm.throwError(.syntax_error, "Bad Unicode escape in JSON at position {d}", .{r.i}));
+                        }
+                        break :blk v;
+                    },
+                    else => return r.vm.throwError(.syntax_error, "Bad escaped character in JSON at position {d}", .{r.i}),
+                });
+                r.i += 1;
+            }
+            return .string(try .fromUtf16(&r.vm.heap, out.items));
+        }
+    };
+}
 
 pub fn parseText(vm: *Vm, s: *String) Error!Value {
-    var r: Reader = .{ .vm = vm, .text = try s.slice(&vm.heap) };
+    return switch (try s.slice(&vm.heap)) {
+        .narrow => |text| try parseUnits(u8, vm, text),
+        .wide => |text| try parseUnits(u16, vm, text),
+    };
+}
+
+fn parseUnits(comptime Unit: type, vm: *Vm, text: []const Unit) Error!Value {
+    var r: Reader(Unit) = .{ .vm = vm, .text = text };
     const v = try r.value();
     r.space();
-    if (r.i < r.text.len()) return r.fail();
+    if (r.i < r.text.len) return r.fail();
     return v;
 }
 
@@ -224,7 +303,7 @@ fn revive(vm: *Vm, holder: *Object, key: Value, f: Value) Error!Value {
             if (x == .undefined) _ = try vm.deleteOwn(o, k) else _ = try vm.defineOwn(o, k, .data(x, .data));
         }
     }
-    return vm.call(f, .object(holder), &.{ try vm.keyToValue(key), v });
+    return try vm.call(f, .object(holder), &.{ try vm.keyToValue(key), v });
 }
 
 fn parse(vm: *Vm, c: *const Call) Error!Value {

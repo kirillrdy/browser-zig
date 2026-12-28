@@ -15,6 +15,10 @@ register_count: u32,
 names: []const Name,
 flags: Flags,
 first: ?[4]u64 = null,
+/// What the character after that can be, when every match has one.
+second: ?[4]u64 = null,
+/// All that `first` has, when that is little.
+starts: []const u8 = &.{},
 literal: []const u16 = &.{},
 
 pub const Name = struct { text: []const u16, index: u32 };
@@ -958,7 +962,12 @@ pub fn compile(arena: Allocator, scratch: Allocator, text: String.Slice, flags: 
         .flags = flags,
     };
     var first: [4]u64 = @splat(0);
-    if (result.collectFirst(0, &first, 0)) result.first = first;
+    if (result.collectFirst(0, 0, &first, 0)) result.first = first;
+    var second: [4]u64 = @splat(0);
+    if (result.first != null and result.collectFirst(0, 1, &second, 0)) result.second = second;
+    var starts: std.ArrayList(u8) = .empty;
+    if (result.first) |set| for (0..256) |unit| if (has(&set, unit)) try starts.append(scratch, @intCast(unit));
+    if (starts.items.len <= most_starts and std.mem.findScalar(u8, starts.items, 255) == null) result.starts = try arena.dupe(u8, starts.items);
     var literal: std.ArrayList(u16) = .empty;
     for (result.instructions) |i| {
         if (i.op != .char or i.a > 0xFFFF or flags.full() and i.a >= 0xD800) break;
@@ -968,11 +977,29 @@ pub fn compile(arena: Allocator, scratch: Allocator, text: String.Slice, flags: 
     return result;
 }
 
-fn collectFirst(p: *const Pattern, start: u32, out: *[4]u64, depth: u32) bool {
+const most_starts = 3;
+
+fn has(set: *const [4]u64, c: usize) bool {
+    return set[c >> 6] >> @intCast(c & 63) & 1 == 1;
+}
+
+/// Adds what a match can have after its first `skipped` characters. False if there is no telling.
+fn collectFirst(p: *const Pattern, start: u32, skipped: u32, out: *[4]u64, depth: u32) bool {
     if (depth > 40) return false;
+    var left = skipped;
     var pc = start;
     while (true) {
         const i = p.instructions[pc];
+        if (left > 0) switch (i.op) {
+            .char, .char_fold, .set, .any, .any_line => {
+                if (p.flags.full()) return false;
+                left -= 1;
+                pc += 1;
+                continue;
+            },
+            .run, .run_lazy, .counter_loop, .counter_loop_lazy, .counter_start => return false,
+            else => {},
+        };
         switch (i.op) {
             .char => {
                 setBit(out, i.a);
@@ -996,15 +1023,15 @@ fn collectFirst(p: *const Pattern, start: u32, out: *[4]u64, depth: u32) bool {
             .save, .reset, .counter_start => pc += 1,
             .jump => pc = i.a,
             .split, .split_lazy => {
-                if (!p.collectFirst(pc + 1, out, depth + 1)) return false;
+                if (!p.collectFirst(pc + 1, left, out, depth + 1)) return false;
                 pc = i.a;
             },
             .counter_loop, .counter_loop_lazy => {
-                if (p.instructions[pc + 1].a == 0) if (!p.collectFirst(i.b, out, depth + 1)) return false;
+                if (p.instructions[pc + 1].a == 0) if (!p.collectFirst(i.b, left, out, depth + 1)) return false;
                 pc += 2;
             },
             .run, .run_lazy => {
-                if (i.a == 0) if (!p.collectFirst(pc + 2, out, depth + 1)) return false;
+                if (i.a == 0) if (!p.collectFirst(pc + 2, left, out, depth + 1)) return false;
                 pc += 1;
             },
             .word, .word_fold, .not_word, .not_word_fold, .line_start => pc += 1,
@@ -1093,10 +1120,27 @@ fn Matcher(comptime C: type) type {
                 return null;
             }
             const first = m.p.first orelse return i;
-            while (i < m.text.len) : (i += 1) {
-                const c = @min(m.text[i], 255);
-                if (first[c >> 6] >> @intCast(c & 63) & 1 == 1) return i;
+            while (m.nextStart(&first, i)) |at| : (i = at + 1) {
+                const second = m.p.second orelse return at;
+                if (at + 1 >= m.text.len) return null;
+                if (has(&second, @min(m.text[at + 1], 255))) return at;
             }
+            return null;
+        }
+
+        fn nextStart(m: *const M, first: *const [4]u64, from: usize) ?usize {
+            var i = from;
+            const starts = m.p.starts;
+            if (starts.len > 0) {
+                const Block = @Vector(16, C);
+                while (i + 16 <= m.text.len) : (i += 16) {
+                    const block: Block = m.text[i..][0..16].*;
+                    var found: u16 = 0;
+                    for (starts) |c| found |= @bitCast(block == @as(Block, @splat(c)));
+                    if (found != 0) return i + @ctz(found);
+                }
+            }
+            while (i < m.text.len) : (i += 1) if (has(first, @min(m.text[i], 255))) return i;
             return null;
         }
 

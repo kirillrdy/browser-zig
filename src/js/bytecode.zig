@@ -171,6 +171,37 @@ pub const Cache = struct {
     next_shape: ?*object.Shape = null,
     slot: u32 = 0,
     epoch: u32 = 0,
+    /// Compiled code has `quick_slot` built in, so objects of `quick_shape` need no other checks.
+    quick_shape: ?*object.Shape = null,
+    quick_place: *Value = undefined,
+    quick_epoch: u32 = 0,
+    quick_slot: u32 = no_slot,
+
+    pub const no_slot = std.math.maxInt(u32);
+    /// The property is found on a prototype, at `quick_place`.
+    pub const inherited = no_slot - 1;
+
+    pub fn fill(k: *Cache, shape: *object.Shape, holder: ?*object.Object, slot: u32, epoch: u32) void {
+        k.shape = shape;
+        k.holder = holder;
+        k.slot = slot;
+        k.epoch = epoch;
+        if (holder) |h| {
+            if (k.quick_slot != inherited) return;
+            k.quick_place = h.slot(slot);
+            k.quick_epoch = epoch;
+        } else if (k.quick_slot != slot) return;
+        k.quick_shape = shape;
+    }
+
+    /// Fixes what compiled code may assume, going by what has been seen so far.
+    pub fn settle(k: *Cache) bool {
+        const shape = k.shape orelse return false;
+        if (k.next_shape != null) return false;
+        k.quick_slot = if (k.holder == null) k.slot else inherited;
+        k.fill(shape, k.holder, k.slot, k.epoch);
+        return true;
+    }
 };
 
 pub const Handler = struct { start: u32, end: u32, target: u32, register: u16, is_catch: bool };
@@ -231,6 +262,7 @@ pub const Code = struct {
     is_derived: bool = false,
     heat: u32 = 0,
     native: ?*jit.Native = null,
+    call_entry: usize = 0,
 
     pub const Kind = enum { normal, arrow, method, constructor };
 
@@ -246,12 +278,8 @@ pub const Code = struct {
         h.markCell(c.source);
         h.markCell(c.name);
         h.markAll(c.constants);
-        for (c.caches) |*k| {
-            h.mark(k.key);
-            k.shape = null;
-            k.holder = null;
-            k.next_shape = null;
-        }
+        for (c.caches) |*k| h.mark(k.key);
+        if (c.caches.len > 0 or c.native != null) h.codes.append(h.marking, c) catch @panic("out of memory during garbage collection");
         for (c.functions) |f| h.markCell(f);
         for (c.regexps) |r| {
             h.markCell(r.pattern);
@@ -264,6 +292,25 @@ pub const Code = struct {
         }
         h.countExternal(c.instructions.len * 12 + c.caches.len * @sizeOf(Cache));
         if (c.native) |n| h.countExternal(n.memory.len + n.entries.len * 4);
+    }
+
+    /// The caches do not keep what they refer to alive.
+    pub fn forgetDead(c: *Code) void {
+        if (c.native) |n| for (n.sites) |*s| {
+            if (!isLive(s.callee)) s.callee = null;
+        };
+        for (c.caches) |*k| {
+            if (!isLive(k.quick_shape)) k.quick_shape = null;
+            if (k.shape == null and k.holder == null and k.next_shape == null) continue;
+            if (isLive(k.shape) and isLive(k.holder) and isLive(k.next_shape)) continue;
+            k.shape = null;
+            k.holder = null;
+            k.next_shape = null;
+        }
+    }
+
+    fn isLive(cell: anytype) bool {
+        return if (cell) |x| Heap.isMarked(x) else true;
     }
 
     pub fn finalize(c: *Code, gpa: Allocator) void {

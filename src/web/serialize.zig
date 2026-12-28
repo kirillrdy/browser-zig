@@ -307,14 +307,14 @@ const Decoder = struct {
             .hole => return .empty,
             .int => return .int(try d.number(i32)),
             .double => return .number(@bitCast(try d.number(u64))),
-            .narrow => return vm.newStringSlice(.{ .narrow = try d.take(try d.count()) }),
+            .narrow => return try vm.newStringSlice(.{ .narrow = try d.take(try d.count()) }),
             .wide => {
                 const n = try d.count();
                 const bytes = try d.take(@as(usize, n) * 2);
                 const units = try vm.gpa.alloc(u16, n);
                 defer vm.gpa.free(units);
                 @memcpy(std.mem.sliceAsBytes(units), bytes);
-                return vm.newStringSlice(.{ .wide = units });
+                return try vm.newStringSlice(.{ .wide = units });
             },
             .bigint => {
                 const is_negative = try d.number(u8) != 0;

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("../Arena.zig");
 const dom = @import("../dom.zig");
 const Node = dom.Node;
 const parser = @import("parser.zig");
@@ -1848,7 +1849,7 @@ fn legacyFontSize(value: []const u8) ?[]const u8 {
 }
 
 const TestPage = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: Arena,
     doc: *dom.Document,
     styles: StyleMap,
 
