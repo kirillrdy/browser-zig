@@ -26,10 +26,15 @@ pub const Url = struct {
         return std.fmt.allocPrint(a, "{s}//{s}", .{ u.scheme, try u.hostWithPort(a) });
     }
 
+    fn hasOpaquePath(u: *const Url) bool {
+        return !u.has_host and !std.mem.startsWith(u8, u.path, "/");
+    }
+
     pub fn format(u: *const Url, a: Allocator) Allocator.Error![]const u8 {
+        const before_host = if (u.has_host) "//" else if (std.mem.startsWith(u8, u.path, "//")) "/." else "";
         const at = if (u.username.len + u.password.len > 0) "@" else "";
         const colon = if (u.password.len > 0) ":" else "";
-        return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{ u.scheme, if (u.has_host) "//" else "", u.username, colon, u.password, at, try u.hostWithPort(a), u.path, u.query, u.fragment });
+        return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{ u.scheme, before_host, u.username, colon, u.password, at, try u.hostWithPort(a), u.path, u.query, u.fragment });
     }
 };
 
@@ -70,7 +75,7 @@ pub fn parse(a: Allocator, raw: []const u8, base: ?[]const u8) Allocator.Error!?
         rest = rest[i + 1 ..];
     } else {
         parent = (try parse(a, base orelse return null, null)) orelse return null;
-        if (!parent.?.has_host and rest.len > 0) return null;
+        if (parent.?.hasOpaquePath() and rest.len > 0) return null;
         u.scheme = parent.?.scheme;
     }
     var query: ?[]const u8 = null;
@@ -99,7 +104,7 @@ pub fn parse(a: Allocator, raw: []const u8, base: ?[]const u8) Allocator.Error!?
     };
     u.query = query orelse "";
     if (!special and !std.mem.startsWith(u8, rest, "//")) {
-        u.path = try encode(a, rest, "");
+        u.path = if (std.mem.startsWith(u8, rest, "/")) try normalize(a, rest) else try encode(a, rest, "");
         return u;
     }
     rest = std.mem.trimStart(u8, rest, if (std.mem.eql(u8, u.scheme, "file:")) "" else "/");
@@ -177,6 +182,14 @@ test parse {
         .{ "y.js", "file:///tmp/x/index.html", "file:///tmp/x/y.js" },
         .{ "data:text/plain,hi there", null, "data:text/plain,hi there" },
         .{ "https://u:p@h:8080", null, "https://u:p@h:8080/" },
+        .{ "/_next/a.mp3?v#f", "x:/", "x:/_next/a.mp3?v#f" },
+        .{ "../c", "x:/a/b/d", "x:/a/c" },
+        .{ "//h/p", "x:/a", "x://h/p" },
+        .{ "https://e.com/a", "x:/", "https://e.com/a" },
+        .{ "x:/a/../b", null, "x:/b" },
+        .{ "x:/..//a", null, "x:/.//a" },
+        .{ "a", "data:text/plain,x", null },
+        .{ "a", "mailto:x@e.com", null },
         .{ "relative", null, null },
         .{ "http://", null, null },
         .{ "http://h:99999/", null, null },
