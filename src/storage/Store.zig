@@ -16,6 +16,7 @@ changed: Io.Condition = .init,
 sites: std.StringHashMapUnmanaged(*Site) = .empty,
 jobs: std.ArrayList(Job) = .empty,
 queued: usize = 0,
+compacting: bool = false,
 finished: std.ArrayList(Result) = .empty,
 writer: ?Io.Future(void) = null,
 closing: bool = false,
@@ -521,10 +522,11 @@ pub fn take(s: *Store, gpa: Allocator) Allocator.Error![]Result {
     return out;
 }
 
+/// Waits until everything is written and no file is being made smaller.
 pub fn drain(s: *Store) void {
     s.mutex.lockUncancelable(s.io);
     defer s.mutex.unlock(s.io);
-    while (s.queued > 0) s.changed.waitUncancelable(s.io, &s.mutex);
+    while (s.queued > 0 or s.compacting) s.changed.waitUncancelable(s.io, &s.mutex);
 }
 
 pub fn clear(s: *Store, site: *Site) Allocator.Error!void {
@@ -634,7 +636,11 @@ fn save(s: *Store, batch: *Batch) void {
     };
     s.finished.append(s.gpa, .{ .ticket = batch.ticket, .ok = ok, .to = batch.to }) catch {};
     s.destroyBatch(batch);
-    if (log.pending == 0 and log.end > 2 * log.live + slack or log.index.count() == 0 and log.pending == 0) s.compact(log);
+    if (log.pending == 0 and log.end > 2 * log.live + slack or log.index.count() == 0 and log.pending == 0) {
+        s.compacting = true;
+        defer s.compacting = false;
+        s.compact(log);
+    }
     s.changed.broadcast(io);
     if (s.wake) |fd| _ = std.os.linux.write(fd, std.mem.asBytes(&@as(u64, 1)), 8);
 }
