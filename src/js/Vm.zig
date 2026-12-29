@@ -66,7 +66,7 @@ regexp_cache: @import("regexp.zig").Cache = .empty,
 regexp_scratch: @import("Pattern.zig").Scratch = .{},
 guarded: std.ArrayList(*const std.ArrayList(Value)) = .empty,
 joining: std.ArrayList(*Object) = .empty,
-lookups: [16384]Lookup = @splat(.{}),
+lookups: [16384]Lookup = undefined,
 function_shapes: [2]Growth = @splat(.{}),
 result_shape: Growth = .{},
 absent: ?*Object = null,
@@ -160,6 +160,7 @@ pub fn createWith(gpa: Allocator, options: Options) Allocator.Error!*Vm {
     errdefer gpa.destroy(vm);
     const heap: Heap = .{ .gpa = gpa, .marking = options.marking orelse gpa, .least_threshold = options.least_threshold, .threshold = options.least_threshold, .budget = options.budget };
     vm.* = .{ .gpa = gpa, .heap = heap, .stack = &.{}, .frames = &.{}, .wasm = .{ .types = .{ .gpa = gpa } } };
+    @memset(&vm.lookups, .{});
     errdefer vm.release();
     vm.stack = try gpa.alloc(Value, options.stack_size);
     @memset(vm.stack, .undefined);
