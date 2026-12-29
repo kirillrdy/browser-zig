@@ -78,7 +78,7 @@ pub fn parseProgram(p: *Parser, options: Options) Error!*ast.Program {
     if (p.unresolved_default) |at| return p.failAt(at, "Invalid shorthand property initializer");
     const function = try p.arena.create(ast.Function);
     function.* = .{
-        .body = try p.finishBlock(body, &scope),
+        .body = finishBlock(body, &scope),
         .variables = context.variables.keys(),
         .strict = context.strict,
         .is_async = options.module,
@@ -180,8 +180,7 @@ fn leave(p: *Parser) void {
     p.depth -= 1;
 }
 
-fn finishBlock(p: *Parser, body: []const *Node, scope: *Scope) Error!ast.Block {
-    _ = p;
+fn finishBlock(body: []const *Node, scope: *const Scope) ast.Block {
     return .{ .body = body, .lexicals = scope.lexicals.values(), .functions = scope.functions.items };
 }
 
@@ -459,7 +458,7 @@ fn parseSubStatement(p: *Parser) Error!*Node {
     defer p.scope = scope.parent.?;
     const body = try p.arena.alloc(*Node, 1);
     body[0] = try p.parsePlainFunction();
-    return p.node(pos, .{ .block = try p.finishBlock(body, &scope) });
+    return p.node(pos, .{ .block = finishBlock(body, &scope) });
 }
 
 fn parseBlock(p: *Parser) Error!ast.Block {
@@ -474,7 +473,7 @@ fn parseBlockIn(p: *Parser, scope: *Scope) Error!ast.Block {
     var list: std.ArrayList(*Node) = .empty;
     while (p.tag() != .r_brace) try list.append(p.arena, try p.parseStatementListItem());
     try p.advance();
-    return p.finishBlock(list.items, scope);
+    return finishBlock(list.items, scope);
 }
 
 fn parseParenthesized(p: *Parser) Error!*Node {
@@ -595,7 +594,7 @@ fn parseSwitch(p: *Parser) Error!*Node {
         }
         try cases.append(p.arena, .{ .condition = condition, .body = body.items });
     }
-    return p.node(pos, .{ .switch_ = .{ .discriminant = discriminant, .cases = cases.items, .scope = try p.finishBlock(&.{}, &scope) } });
+    return p.node(pos, .{ .switch_ = .{ .discriminant = discriminant, .cases = cases.items, .scope = finishBlock(&.{}, &scope) } });
 }
 
 fn identifierAllowed(p: *Parser) bool {

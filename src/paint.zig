@@ -699,7 +699,7 @@ pub const Painter = struct {
             while (try it.next()) |glyph| {
                 const mask = try p.lib.mask(glyph.face, glyph.index, style.size, 0);
                 if (mask.width == 0 or @as(f32, @floatFromInt(mask.top + @as(i32, @intCast(mask.height)))) + glyph.y < below) continue;
-                const path = try p.lib.outline(arena_state.allocator(), glyph.face, glyph.index, style.size) orelse continue;
+                const path = try Library.outline(arena_state.allocator(), glyph.face, glyph.index, style.size) orelse continue;
                 if (path.asRect() != null and mask.width > mask.height) continue;
                 const span = try path.spanBetween(below - glyph.y, below - glyph.y + @floor(thickness)) orelse continue;
                 const start = (@round((x + glyph.x + span[0] - thickness) * p.scale + p.x) - p.x) / p.scale;
@@ -761,8 +761,7 @@ pub const Painter = struct {
         if (!s.anyRadius()) return p.canvas.fillShadow(area, hole, @max(0.01, deviation), ink);
         if (area[2] <= area[0] or area[3] <= area[1]) return;
         const reach = deviation * 3 + 1;
-        const touched: Canvas.Rect = .{ .left = Canvas.snap(area[0] - reach), .top = Canvas.snap(area[1] - reach), .right = Canvas.snap(area[2] + reach), .bottom = Canvas.snap(area[3] + reach) };
-        if (touched.intersect(p.canvas.clip).isEmpty()) return;
+        if (Canvas.Rect.around(area, reach).intersect(p.canvas.clip).isEmpty()) return;
         const gpa = p.lib.gpa;
         const kept = try p.canvas.keep(gpa, hole);
         defer gpa.free(kept.pixels);
@@ -772,13 +771,7 @@ pub const Painter = struct {
         const inset: f32 = if (s.background.a == 255) 1 else 0;
         var inner: [4]f32 = undefined;
         for (&inner, radii) |*to, r| to.* = @max(0, r - inset);
-        try outline.roundedRect(
-            @as(f32, @floatFromInt(hole.left)) + inset,
-            @as(f32, @floatFromInt(hole.top)) + inset,
-            @as(f32, @floatFromInt(hole.right)) - inset,
-            @as(f32, @floatFromInt(hole.bottom)) - inset,
-            inner,
-        );
+        try addInset(&outline, hole, inset, inner);
         const spread = shadow.spread * p.scale;
         for (&radii) |*r| if (r.* > 0) {
             const share = if (spread > 0 and r.* < spread) 1 - std.math.pow(f32, 1 - r.* / spread, 3) else 1;
@@ -1157,13 +1150,15 @@ pub const Painter = struct {
     fn addRounded(p: *Painter, path: *Path, s: *const css.Style, r: Canvas.Rect, w: f32, inset: f32) Allocator.Error!void {
         var radii: [4]f32 = undefined;
         for (&radii, s.radius) |*radius, l| radius.* = @max(0, l.resolve(w) * p.scale - inset);
-        try path.roundedRect(
-            @as(f32, @floatFromInt(r.left)) + inset,
-            @as(f32, @floatFromInt(r.top)) + inset,
-            @as(f32, @floatFromInt(r.right)) - inset,
-            @as(f32, @floatFromInt(r.bottom)) - inset,
-            radii,
-        );
+        try addInset(path, r, inset, radii);
+    }
+
+    fn addInset(path: *Path, r: Canvas.Rect, inset: f32, radii: [4]f32) Allocator.Error!void {
+        const left: f32 = @floatFromInt(r.left);
+        const top: f32 = @floatFromInt(r.top);
+        const right: f32 = @floatFromInt(r.right);
+        const bottom: f32 = @floatFromInt(r.bottom);
+        try path.roundedRect(left + inset, top + inset, right - inset, bottom - inset, radii);
     }
 
     fn borderWidths(s: *const css.Style) [4]f32 {

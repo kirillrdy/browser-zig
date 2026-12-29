@@ -20,10 +20,10 @@ fn openWith(h: *Harness, file: []const u8, html: []const u8) !void {
     try h.waitFor("done ? 'done' : ''");
 }
 
-fn inkOf(lib: *Library, face: *Library.Face, glyph: u16) ![4]f32 {
+fn inkOf(face: *Library.Face, glyph: u16) ![4]f32 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const path = (try lib.outline(arena.allocator(), face, glyph, 100)).?;
+    const path = (try Library.outline(arena.allocator(), face, glyph, 100)).?;
     var out: [4]f32 = .{ 1e9, 1e9, -1e9, -1e9 };
     for (path.points.items) |p| out = .{ @min(out[0], p[0]), @min(out[1], p[1]), @max(out[2], p[0]), @max(out[3], p[1]) };
     return out;
@@ -36,17 +36,17 @@ test "bold and italic are made up when a font lacks them" {
     const fonts = &h.engine.pages.items[h.engine.pages.items.len - 1].fonts;
     var request: Library.Request = .{ .families = "T", .weight = 400, .italic = false };
     const plain = (try fonts.select(request)).face;
-    try std.testing.expectEqual([4]f32{ 5, -70, 45, 0 }, try inkOf(h.lib, plain, 2));
+    try std.testing.expectEqual([4]f32{ 5, -70, 45, 0 }, try inkOf(plain, 2));
     request.weight = 500;
     try std.testing.expectEqual(plain, (try fonts.select(request)).face);
     request.weight = 600;
-    const bold = try inkOf(h.lib, (try fonts.select(request)).face, 2);
+    const bold = try inkOf((try fonts.select(request)).face, 2);
     try std.testing.expectApproxEqAbs(1.5625, bold[3], 0.01);
     try std.testing.expect(bold[0] < 3 and bold[1] < -71.5 and bold[2] > 47);
     request.allowed.weight = false;
     request.italic = true;
-    try std.testing.expectEqual([4]f32{ 5, -70, 45, 0 }, try inkOf(h.lib, plain, 2));
-    try std.testing.expectEqual(40, (try inkOf(h.lib, (try fonts.select(request)).face, 3))[2] - 0.25);
+    try std.testing.expectEqual([4]f32{ 5, -70, 45, 0 }, try inkOf(plain, 2));
+    try std.testing.expectEqual(40, (try inkOf((try fonts.select(request)).face, 3))[2] - 0.25);
     request.allowed.style = false;
     try std.testing.expectEqual(plain, (try fonts.select(request)).face);
     try h.expect("[...document.querySelectorAll('b, i')].map((e) => { const s = getComputedStyle(e); return s.fontSynthesisWeight + ' ' + s.fontSynthesisStyle; }).join()", "auto auto,none auto,auto none");

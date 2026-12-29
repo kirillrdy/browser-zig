@@ -156,7 +156,7 @@ pub fn addShape(s: *Sketch, target: *Canvas, lib: *Library, path: *const Path, r
     const a = b.arena.allocator();
     var kept = ink;
     if (kept == .gradient) kept.gradient.gradient.stops = try ink.gradient.gradient.stops.clone(a);
-    var own: Path = .{ .gpa = a, .transform = path.transform, .known_convex = path.known_convex };
+    var own: Path = .{ .gpa = a, .transform = path.transform };
     try own.verbs.appendSlice(a, path.verbs.items);
     try own.points.appendSlice(a, path.points.items);
     const box = path.bounds().intersect(target.clip);

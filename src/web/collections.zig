@@ -391,20 +391,19 @@ fn tokensSupports(vm: *Vm, c: *const Call) Error!Value {
     const token = try b.string(vm, c.arg(0));
     if (std.mem.eql(u8, t.attribute, "sandbox")) {
         for ([_][]const u8{
-            "allow-downloads", "allow-forms", "allow-modals", "allow-orientation-lock",
-            "allow-pointer-lock", "allow-popups", "allow-popups-to-escape-sandbox",
-            "allow-presentation", "allow-same-origin", "allow-scripts",
-            "allow-storage-access-by-user-activation", "allow-top-navigation",
+            "allow-downloads",                         "allow-forms",                              "allow-modals",                            "allow-orientation-lock",
+            "allow-pointer-lock",                      "allow-popups",                             "allow-popups-to-escape-sandbox",          "allow-presentation",
+            "allow-same-origin",                       "allow-scripts",                            "allow-storage-access-by-user-activation", "allow-top-navigation",
             "allow-top-navigation-by-user-activation", "allow-top-navigation-to-custom-protocols",
         }) |k| if (std.ascii.eqlIgnoreCase(token, k)) return .true;
         return .false;
     }
     if (std.mem.eql(u8, t.attribute, "rel")) {
         for ([_][]const u8{
-            "alternate", "author", "bookmark", "canonical", "dns-prefetch", "external", "help",
-            "icon", "license", "manifest", "modulepreload", "next", "nofollow", "noopener",
-            "noreferrer", "opener", "pingback", "preconnect", "prefetch", "preload", "prev",
-            "search", "stylesheet", "tag",
+            "alternate",  "author",     "bookmark", "canonical",     "dns-prefetch", "external", "help",
+            "icon",       "license",    "manifest", "modulepreload", "next",         "nofollow", "noopener",
+            "noreferrer", "opener",     "pingback", "preconnect",    "prefetch",     "preload",  "prev",
+            "search",     "stylesheet", "tag",
         }) |k| if (std.ascii.eqlIgnoreCase(token, k)) return .true;
         return .false;
     }

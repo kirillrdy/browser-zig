@@ -29,6 +29,18 @@ pub const Rect = struct {
         };
     }
 
+    /// What `area` covers with `reach` more on every side.
+    pub fn around(area: [4]f32, reach: f32) Rect {
+        return .{ .left = snap(area[0] - reach), .top = snap(area[1] - reach), .right = snap(area[2] + reach), .bottom = snap(area[3] + reach) };
+    }
+
+    /// Where the rectangle starts and ends in the row `y` that goes from `left` to `right`, or the end of the row twice.
+    fn cutIn(r: Rect, y: i32, left: i32, right: i32) [2]usize {
+        const end: usize = @intCast(right - left);
+        if (r.isEmpty() or y < r.top or y >= r.bottom or r.left >= right or r.right <= left) return .{ end, end };
+        return .{ @intCast(@max(r.left, left) - left), @intCast(@min(r.right, right) - left) };
+    }
+
     pub const empty: Rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
 
     pub fn unite(a: Rect, b: Rect) Rect {
@@ -445,15 +457,6 @@ fn drawBitmapPart(c: *Canvas, bitmap: Bitmap, area: [4]f32, r: Rect, origin: [2]
                     const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
                     if (pixel >> 24 == 255) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, false);
                 }
-            } else if (!invert) {
-                for (dst_row, across) |*p, u| {
-                    const wx: @Vector(4, u16) = @splat(u.weight);
-                    const top = channels(upper[u.first]) * (all - wx) + channels(upper[u.second]) * wx;
-                    const bottom = channels(lower[u.first]) * (all - wx) + channels(lower[u.second]) * wx;
-                    const sum = (top * wy_inv + bottom * wy) >> @splat(8);
-                    const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
-                    if (pixel >> 24 == 255) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, false);
-                }
             } else {
                 for (dst_row, across) |*p, u| {
                     const wx: @Vector(4, u16) = @splat(u.weight);
@@ -461,7 +464,7 @@ fn drawBitmapPart(c: *Canvas, bitmap: Bitmap, area: [4]f32, r: Rect, origin: [2]
                     const bottom = channels(lower[u.first]) * (all - wx) + channels(lower[u.second]) * wx;
                     const sum = (top * wy_inv + bottom * wy) >> @splat(8);
                     const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
-                    if (pixel != 0) p.* = over(p.*, pixel, true);
+                    if (!invert and pixel >> 24 == 255) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, invert);
                 }
             }
         }
@@ -606,7 +609,7 @@ pub fn drawTransformed(c: *Canvas, layer: Bitmap, inverse: Transform, bounds: Re
 
 pub fn roundShadow(c: *Canvas, area: [4]f32, hole: Rect, radius: f32, deviation: f32, color: Color) void {
     const reach = deviation * 3;
-    const r = (Rect{ .left = snap(area[0] - reach), .top = snap(area[1] - reach), .right = snap(area[2] + reach), .bottom = snap(area[3] + reach) }).intersect(c.clip);
+    const r = Rect.around(area, reach).intersect(c.clip);
     if (r.isEmpty()) return;
     const source = pack(color);
     const inv_dev = 1.0 / deviation;
@@ -625,39 +628,25 @@ pub fn roundShadow(c: *Canvas, area: [4]f32, hole: Rect, radius: f32, deviation:
     const inv_total = 1.0 / total;
     var across: [2048]f32 = undefined;
     const known = across[0..@intCast(@min(across.len, r.right - r.left))];
-    for (known, 0..) |*v, i| v.* = coveredInv(@as(f32, @floatFromInt(r.left + @as(i32, @intCast(i)))) + 0.5, area[0], area[2], inv_dev);
+    for (known, 0..) |*v, i| v.* = coveredInv(middleOf(r.left, i), area[0], area[2], inv_dev);
+    const straight: StraightShadow = .{ .known = known, .left = r.left, .ends = .{ area[0], area[2] }, .inv_dev = inv_dev, .source = source };
     const left_mid = area[0] + near;
     const right_mid = area[2] - near;
     const radius_sq = radius * radius;
-    const has_hole = !hole.isEmpty();
     var row_w: [64]f32 = undefined;
     var row_l: [64]f32 = undefined;
     var row_r: [64]f32 = undefined;
     for (@intCast(r.top)..@intCast(r.bottom)) |py| {
-        const iy: i32 = @intCast(py);
         const y = @as(f32, @floatFromInt(py)) + 0.5;
         const is_end = y < area[1] + near or y > area[3] - near;
         const down = coveredInv(y, area[1], area[3], inv_dev);
         const row = c.pixels[py * c.width ..][@intCast(r.left)..@intCast(r.right)];
-        const cut: [2]usize = if (has_hole and iy >= hole.top and iy < hole.bottom and hole.left < r.right and hole.right > r.left)
-            .{ @intCast(@max(hole.left, r.left) - r.left), @intCast(@min(hole.right, r.right) - r.left) }
-        else
-            .{ row.len, row.len };
+        const cut = hole.cutIn(@intCast(py), r.left, r.right);
         if (!is_end) {
             const down255 = down * 255;
             if (down255 < 0.5) continue;
-            for ([2][2]usize{ .{ 0, cut[0] }, .{ cut[1], row.len } }) |seg| {
-                const a0 = seg[0];
-                const b0 = seg[1];
-                if (a0 >= b0) continue;
-                const k_end = @min(b0, known.len);
-                if (a0 < k_end) blendShadowSpan(row[a0..k_end], known[a0..k_end], source, down255);
-                const tail_start = @max(a0, k_end);
-                if (tail_start < b0) for (tail_start..b0) |col| {
-                    const v = down255 * coveredInv(@as(f32, @floatFromInt(r.left + @as(i32, @intCast(col)))) + 0.5, area[0], area[2], inv_dev);
-                    if (v >= 0.5) blendShadow(&row[col], source, v);
-                };
-            }
+            straight.blend(row, 0, cut[0], down255);
+            straight.blend(row, cut[1], row.len, down255);
             continue;
         }
         var active: usize = 0;
@@ -681,51 +670,54 @@ pub fn roundShadow(c: *Canvas, area: [4]f32, hole: Rect, radius: f32, deviation:
             const s0 = seg[0];
             const s1 = seg[1];
             if (s0 >= s1) continue;
-            // Left corner: [s0, min(s1, mid_l))
-            const l_end = @min(s1, mid_l);
-            if (s0 < l_end) for (s0..l_end) |col| {
-                const x = @as(f32, @floatFromInt(r.left + @as(i32, @intCast(col)))) + 0.5;
-                var sum: f32 = 0;
-                if (wide_enough) {
-                    for (0..active) |k| sum += row_w[k] * normal((x - row_l[k]) * inv_dev);
-                } else {
-                    for (0..active) |k| sum += row_w[k] * coveredInv(x, row_l[k], row_r[k], inv_dev);
-                }
-                const amount = sum * 255;
-                if (amount >= 0.5) blendShadow(&row[col], source, amount);
-            };
             // Middle band: [max(s0, mid_l), min(s1, mid_r))
-            const m_start = @max(s0, mid_l);
-            const m_end = @min(s1, mid_r);
-            if (m_start < m_end and down255 >= 0.5) {
-                const k_end = @min(m_end, known.len);
-                if (m_start < k_end) blendShadowSpan(row[m_start..k_end], known[m_start..k_end], source, down255);
-                const tail_start = @max(m_start, k_end);
-                if (tail_start < m_end) for (tail_start..m_end) |col| {
-                    const v = down255 * coveredInv(@as(f32, @floatFromInt(r.left + @as(i32, @intCast(col)))) + 0.5, area[0], area[2], inv_dev);
-                    if (v >= 0.5) blendShadow(&row[col], source, v);
+            if (down255 >= 0.5) straight.blend(row, @max(s0, mid_l), @min(s1, mid_r), down255);
+            // Corners: [s0, min(s1, mid_l)) and [max(s0, mid_l, mid_r), s1)
+            inline for (.{ true, false }) |is_left| {
+                const from = if (is_left) s0 else @max(s0, mid_l, mid_r);
+                const to = if (is_left) @min(s1, mid_l) else s1;
+                if (from < to) for (from..to) |col| {
+                    const x = middleOf(r.left, col);
+                    var sum: f32 = 0;
+                    if (wide_enough) {
+                        for (0..active) |k| sum += row_w[k] * if (is_left) normal((x - row_l[k]) * inv_dev) else 1.0 - normal((x - row_r[k]) * inv_dev);
+                    } else {
+                        for (0..active) |k| sum += row_w[k] * coveredInv(x, row_l[k], row_r[k], inv_dev);
+                    }
+                    const amount = sum * 255;
+                    if (amount >= 0.5) blendShadow(&row[col], source, amount);
                 };
             }
-            // Right corner: [max(s0, mid_r), s1)
-            const r_start = @max(s0, @max(mid_l, mid_r));
-            if (r_start < s1) for (r_start..s1) |col| {
-                const x = @as(f32, @floatFromInt(r.left + @as(i32, @intCast(col)))) + 0.5;
-                var sum: f32 = 0;
-                if (wide_enough) {
-                    for (0..active) |k| sum += row_w[k] * (1.0 - normal((x - row_r[k]) * inv_dev));
-                } else {
-                    for (0..active) |k| sum += row_w[k] * coveredInv(x, row_l[k], row_r[k], inv_dev);
-                }
-                const amount = sum * 255;
-                if (amount >= 0.5) blendShadow(&row[col], source, amount);
-            };
         }
     }
 }
 
+/// The part of a shadow that is as strong as its row, times how much of the shadow is around each column.
+const StraightShadow = struct {
+    known: []const f32,
+    left: i32,
+    ends: [2]f32,
+    inv_dev: f32,
+    source: u32,
+
+    fn blend(s: *const StraightShadow, row: []u32, from: usize, to: usize, down: f32) void {
+        if (from >= to) return;
+        const split = std.math.clamp(s.known.len, from, to);
+        if (from < split) blendShadowSpan(row[from..split], s.known[from..split], s.source, down);
+        for (row[split..to], split..) |*p, i| {
+            const amount = down * coveredInv(middleOf(s.left, i), s.ends[0], s.ends[1], s.inv_dev);
+            if (amount >= 0.5) blendShadow(p, s.source, amount);
+        }
+    }
+};
+
+fn middleOf(left: i32, column: usize) f32 {
+    return @as(f32, @floatFromInt(left + @as(i32, @intCast(column)))) + 0.5;
+}
+
 pub fn fillShadow(c: *Canvas, area: [4]f32, hole: Rect, deviation: f32, color: Color) void {
     const reach = deviation * 3;
-    const r = (Rect{ .left = snap(area[0] - reach), .top = snap(area[1] - reach), .right = snap(area[2] + reach), .bottom = snap(area[3] + reach) }).intersect(c.clip);
+    const r = Rect.around(area, reach).intersect(c.clip);
     if (r.isEmpty()) return;
     const source = pack(color);
     const inv_dev = 1.0 / deviation;
@@ -734,16 +726,13 @@ pub fn fillShadow(c: *Canvas, area: [4]f32, hole: Rect, deviation: f32, color: C
         var across: [512]f32 = undefined;
         const right = @min(r.right, left + @as(i32, across.len));
         const columns = across[0..@intCast(right - left)];
-        for (columns, 0..) |*v, i| v.* = coveredInv(@as(f32, @floatFromInt(left + @as(i32, @intCast(i)))) + 0.5, area[0], area[2], inv_dev);
+        for (columns, 0..) |*v, i| v.* = coveredInv(middleOf(left, i), area[0], area[2], inv_dev);
         for (@intCast(r.top)..@intCast(r.bottom)) |py| {
             const y: i32 = @intCast(py);
             const down = coveredInv(@as(f32, @floatFromInt(y)) + 0.5, area[1], area[3], inv_dev) * 255;
             if (down < 0.5) continue;
             const row = c.pixels[py * c.width ..][@intCast(left)..@intCast(right)];
-            const cut: [2]usize = if (y >= hole.top and y < hole.bottom and hole.left < right and hole.right > left)
-                .{ @intCast(@max(hole.left, left) - left), @intCast(@min(hole.right, right) - left) }
-            else
-                .{ row.len, row.len };
+            const cut = hole.cutIn(y, left, right);
             blendShadowSpan(row[0..cut[0]], columns[0..cut[0]], source, down);
             blendShadowSpan(row[cut[1]..], columns[cut[1]..], source, down);
         }

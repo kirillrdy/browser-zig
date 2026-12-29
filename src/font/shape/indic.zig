@@ -154,11 +154,10 @@ pub fn reorderFirst(r: *Run) Error!bool {
         }
     }
     const inserted = try syllables.insertCircles(r, broken, category.circle, category.repha, place.end);
-    var start: usize = 0;
-    while (start < b.len()) {
-        const end = b.nextSyllable(start);
+    var it: Buffer.Syllables = .{ .buffer = b };
+    while (it.next()) |syllable| {
+        const start, const end = syllable;
         if (b.info.items[start].syllable & 15 != 3 and b.info.items[start].syllable & 15 < 5) try reorderSyllable(&s, start, end);
-        start = end;
     }
     return inserted;
 }
@@ -359,11 +358,10 @@ fn setMasks(s: *const State, start: usize, base: usize, end: usize) Error!void {
 pub fn reorderLast(r: *Run) void {
     const b = r.b;
     const virama = r.font.glyph(configOf(b.script).virama) orelse 0;
-    var start: usize = 0;
-    while (start < b.len()) {
-        const end = b.nextSyllable(start);
+    var it: Buffer.Syllables = .{ .buffer = b };
+    while (it.next()) |syllable| {
+        const start, const end = syllable;
         finishSyllable(r, start, end, virama);
-        start = end;
     }
 }
 

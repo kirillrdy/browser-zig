@@ -284,7 +284,7 @@ fn readPair(d: *Decoder, bits: *Bits, left: *Channel, right: *Channel) Error!voi
     try d.readChannel(bits, left, is_common);
     const seed = d.seed;
     try d.readChannel(bits, right, is_common);
-    if (is_common) d.combine(left, right, &together, seed);
+    if (is_common) combine(left, right, &together, seed);
     d.finishChannel(left);
     d.finishChannel(right);
 }
@@ -495,8 +495,7 @@ fn scale(d: *Decoder, c: *Channel, values: *const [size]i32) void {
     }
 }
 
-fn combine(d: *Decoder, left: *Channel, right: *Channel, together: *const [max_bands]bool, first_seed: u32) void {
-    _ = d;
+fn combine(left: *Channel, right: *Channel, together: *const [max_bands]bool, first_seed: u32) void {
     const l = &left.layout;
     var seed = first_seed;
     var window: usize = 0;

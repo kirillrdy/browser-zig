@@ -603,16 +603,9 @@ pub const Search = struct {
             },
             else => while (s.step()) |n| if (matchSimple(part, n, s.context)) return n,
         } else if (s.single) |c0| {
-            const tag = c0.tag;
-            const mask = c0.class_mask;
             while (s.step()) |n| {
                 const e = &n.data.element;
-                if (tag != .unknown and e.namespace == .html and e.tag != tag) continue;
-                if (mask != 0) {
-                    e.ensureClass();
-                    if ((e.class_bloom & mask) != mask) continue;
-                }
-                if (matchParts(c0, n, e, s.context)) return n;
+                if (mayMatchElement(c0, e) and matchParts(c0, n, e, s.context)) return n;
             }
         } else while (s.step()) |n| if (matchesAny(s.list, n, s.context)) return n;
         return null;
@@ -644,13 +637,16 @@ pub fn matchesRest(selector: *const Selector, node: *const Node, context: Contex
     return matchCombinator(selector.compounds[0].combinator, rest, node, context);
 }
 
-pub fn mayMatch(compound: *const Compound, node: *const Node) bool {
-    const e = &@constCast(node).data.element;
+/// Compares only what is quick to compare: the tag, and a filter of the classes.
+inline fn mayMatchElement(compound: *const Compound, e: *dom.Element) bool {
     if (compound.tag != .unknown and e.namespace == .html and e.tag != compound.tag) return false;
-    if (compound.class_mask != 0) {
-        e.ensureClass();
-        if ((e.class_bloom & compound.class_mask) != compound.class_mask) return false;
-    }
+    if (compound.class_mask == 0) return true;
+    e.ensureClass();
+    return e.class_bloom & compound.class_mask == compound.class_mask;
+}
+
+pub fn mayMatch(compound: *const Compound, node: *const Node) bool {
+    if (!mayMatchElement(compound, &@constCast(node).data.element)) return false;
     for (compound.parts) |*part| switch (part.*) {
         .type, .id, .class => if (!matchSimple(part, node, .{})) return false,
         else => {},
@@ -697,12 +693,7 @@ fn matchFrom(compounds: []const Compound, node: *const Node, context: Context) b
     const c0 = &compounds[0];
     if (context.scope) |s| if (node == s.host and !isHostCompound(c0)) return false;
     const e = &@constCast(node).data.element;
-    if (c0.tag != .unknown and e.namespace == .html and e.tag != c0.tag) return false;
-    if (c0.class_mask != 0) {
-        e.ensureClass();
-        if ((e.class_bloom & c0.class_mask) != c0.class_mask) return false;
-    }
-    if (!matchParts(c0, node, e, context)) return false;
+    if (!mayMatchElement(c0, e) or !matchParts(c0, node, e, context)) return false;
     const rest = compounds[1..];
     if (rest.len == 0) return true;
     return matchCombinator(c0.combinator, rest, node, context);

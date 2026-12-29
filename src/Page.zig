@@ -584,7 +584,7 @@ fn updateContainers(box: *layout.Box) bool {
 
 fn layOut(page: *Page) Allocator.Error!void {
     page.needs_layout = false;
-    if (page.engine.full_layout or page.rebuild or page.layout_arena.queryCapacity() > 3 * page.layout_size + (8 << 20)) {
+    if (page.rebuild or page.layout_arena.queryCapacity() > 3 * page.layout_size + (8 << 20)) {
         page.rebuild = false;
         _ = page.layout_arena.reset(.retain_capacity);
         page.generation += 1;
@@ -939,7 +939,6 @@ fn setUrl(page: *Page, url: []const u8) void {
         page.images.base_url = url;
     }
     page.url = url;
-    page.engine.address_changed = true;
 }
 
 pub fn traverse(page: *Page, delta: i32) Error!void {

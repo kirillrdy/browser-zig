@@ -491,7 +491,7 @@ pub fn hintedOutline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, s
     }
     const shape = try font.load(arena, glyph);
     if (face.added.style) {
-        const base = try lib.outline(arena, face, glyph, size) orelse return path;
+        const base = try outline(arena, face, glyph, size) orelse return path;
         for (base.points.items) |*p| p[0] += shift;
         return base;
     }
@@ -503,8 +503,7 @@ pub fn hintedOutline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, s
     return path;
 }
 
-pub fn outline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, size: f32) Allocator.Error!?Path {
-    _ = lib;
+pub fn outline(arena: Allocator, face: *Face, glyph: u16, size: f32) Allocator.Error!?Path {
     const font = face.font();
     var path: Path = .{ .gpa = arena };
     if (font.cff) |*cff| {

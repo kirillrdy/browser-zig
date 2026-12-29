@@ -347,8 +347,7 @@ const Generator = struct {
 
         const check_native = try a.label();
         a.bind(unknown);
-        try a.move(.qword, .r9, .rax);
-        try a.shift(.qword, .shr, .r9, 48);
+        try loadTag(a, .r9, .rax);
         try a.jumpIf(.not_equal, slow);
         try g.expectClass(.rax, .function, check_native);
         try a.load(.qword, .r9, at(.rax, g.cell));
@@ -867,8 +866,7 @@ const Generator = struct {
 
     fn unboxString(g: *Generator, pointer: Assembler.Reg, value: Assembler.Reg, otherwise: Assembler.Label) !void {
         const a = &g.a;
-        try a.move(.qword, pointer, value);
-        try a.shift(.qword, .shr, pointer, 48);
+        try loadTag(a, pointer, value);
         try a.aluImmediate(.dword, .cmp, pointer, string_tag);
         try a.jumpIf(.not_equal, otherwise);
         try a.move(.qword, pointer, value);
@@ -878,8 +876,7 @@ const Generator = struct {
     fn unboxObject(g: *Generator, value: Assembler.Reg, scratch: Assembler.Reg, otherwise: Assembler.Label) !void {
         const a = &g.a;
         try a.alu(.qword, .xor, value, object_bits);
-        try a.move(.qword, scratch, value);
-        try a.shift(.qword, .shr, scratch, 48);
+        try loadTag(a, scratch, value);
         try a.jumpIf(.not_equal, otherwise);
     }
 
@@ -1249,8 +1246,7 @@ const Generator = struct {
         try a.aluImmediate(.dword, .and_, .r10, 2);
         try a.jumpIf(.equal, loop);
         try a.load(.qword, .rax, at(.rcx, @offsetOf(Entry, "key")));
-        try a.move(.qword, .r10, .rax);
-        try a.shift(.qword, .shr, .r10, 48);
+        try loadTag(a, .r10, .rax);
         try a.aluImmediate(.dword, .cmp, .r10, string_tag);
         try a.jumpIf(.not_equal, loop);
         try a.store(.qword, at(.rsi, @offsetOf(ForIn, "index")), .r8);
@@ -1270,8 +1266,7 @@ const Generator = struct {
         const is_string = try a.label();
         const is_object = try a.label();
         const is_function = try a.label();
-        try a.move(.qword, .rdx, .rax);
-        try a.shift(.qword, .shr, .rdx, 48);
+        try loadTag(a, .rdx, .rax);
         try a.aluImmediate(.dword, .cmp, .rdx, string_tag);
         try a.jumpIf(.equal, is_string);
         try a.aluImmediate(.dword, .cmp, .rdx, object_tag);
@@ -1381,8 +1376,7 @@ const Generator = struct {
         const have_double = try a.label();
         const have_int = try a.label();
         try g.elementAddress(fail);
-        try a.move(.qword, .rdi, .rdx);
-        try a.shift(.qword, .shr, .rdi, 48);
+        try loadTag(a, .rdi, .rdx);
         try a.aluImmediate(.dword, .cmp, .rdi, int_tag);
         try a.jumpIf(.above, fail);
         try a.jumpIf(.equal, is_int);
@@ -1457,6 +1451,12 @@ pub fn truncate(a: *Assembler, d: Assembler.Reg, x: Assembler.Xmm, fail: Assembl
     try a.alu(.qword, .cmp, .rdi, d);
     try a.jumpIf(.equal, fail);
     try a.move(.dword, d, d);
+}
+
+/// Has in `to` the bits that say what kind of value is in `value`, and the flags say whether they are zero.
+pub fn loadTag(a: *Assembler, to: Assembler.Reg, value: Assembler.Reg) !void {
+    try a.move(.qword, to, value);
+    try a.shift(.qword, .shr, to, 48);
 }
 
 pub fn boxNumber(a: *Assembler) !void {

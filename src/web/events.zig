@@ -661,21 +661,19 @@ pub fn fire(page: *Page, target: Value, kind: []const u8, event_type: []const u8
     return dispatch(vm, target, event);
 }
 
-fn typeOfHandler(vm: *Vm, c: *const Call) Value {
-    _ = vm;
+fn typeOfHandler(c: *const Call) Value {
     return c.native().captures[0];
 }
 
-fn handlerTarget(vm: *Vm, c: *const Call) Value {
+fn handlerTarget(c: *const Call) Value {
     const node = b.nodeFrom(c.this) orelse return c.this;
     if (node.isTag(.body) and c.native().magic == 1) if (b.pageOfNode(node).window) |w| return .object(w);
-    _ = vm;
     return c.this;
 }
 
 fn getHandler(vm: *Vm, c: *const Call) Error!Value {
-    const list = (try listenersOf(vm, handlerTarget(vm, c), false)) orelse return .null;
-    const l = list.handler(typeOfHandler(vm, c)) orelse return .null;
+    const list = (try listenersOf(vm, handlerTarget(c), false)) orelse return .null;
+    const l = list.handler(typeOfHandler(c)) orelse return .null;
     if (l.callback == .undefined and l.source != null) {
         const node = b.nodeFrom(c.this);
         const s: Step = .{ .node = node, .page = b.pageOf(vm), .listeners = list, .is_target = true };
@@ -686,8 +684,8 @@ fn getHandler(vm: *Vm, c: *const Call) Error!Value {
 
 fn setHandler(vm: *Vm, c: *const Call) Error!Value {
     const v = c.arg(0);
-    const list = (try listenersOf(vm, handlerTarget(vm, c), v.isObject())) orelse return .undefined;
-    try list.add(vm.gpa, .{ .id = 0, .type = typeOfHandler(vm, c), .callback = if (v.isObject()) v else .null, .is_handler = true });
+    const list = (try listenersOf(vm, handlerTarget(c), v.isObject())) orelse return .undefined;
+    try list.add(vm.gpa, .{ .id = 0, .type = typeOfHandler(c), .callback = if (v.isObject()) v else .null, .is_handler = true });
     return .undefined;
 }
 

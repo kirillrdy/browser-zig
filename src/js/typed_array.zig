@@ -156,7 +156,7 @@ pub fn lengthOf(o: *const Object) usize {
     return o.cell(View).length();
 }
 
-pub fn isIndexKey(vm: *Vm, key: Value) bool {
+pub fn isIndexKey(key: Value) bool {
     if (key.isInt()) return true;
     if (!key.isString()) return false;
     const s = key.asString().flat();
@@ -164,7 +164,6 @@ pub fn isIndexKey(vm: *Vm, key: Value) bool {
     const c = s.at(0);
     if (!(c >= '0' and c <= '9') and c != '-' and c != 'N' and c != 'I') return false;
     if (s != .narrow) return false;
-    _ = vm;
     if (std.mem.eql(u8, s.narrow, "-0")) return true;
     var buffer: [128]u8 = undefined;
     return std.mem.eql(u8, number.format(&buffer, number.parse(s)), s.narrow);

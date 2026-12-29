@@ -248,7 +248,6 @@ pub const State = struct {
     checked: ?bool = null,
     indeterminate: bool = false,
     selection: [2]u32 = .{ 0, 0 },
-    selection_set: bool = false,
     selection_backward: bool = false,
     scroll: [2]f32 = .{ 0, 0 },
     frame: ?*anyopaque = null,

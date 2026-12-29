@@ -300,7 +300,7 @@ const Runs = struct {
 
     fn collect(r: *Runs, node: *const Node) Allocator.Error!void {
         try r.walk(node);
-        r.endChunk(node);
+        r.endChunk();
     }
 
     fn walk(r: *Runs, node: *const Node) Allocator.Error!void {
@@ -308,7 +308,7 @@ const Runs = struct {
         if (style.display == .none) return;
         const em = style.font_size;
         if (node.attr("x") != null or node.attr("y") != null) {
-            r.endChunk(node);
+            r.endChunk();
             if (node.attr("x") != null) r.x = coordinate(node, "x", em);
             if (node.attr("y") != null) r.y = coordinate(node, "y", em);
         }
@@ -331,11 +331,10 @@ const Runs = struct {
         };
     }
 
-    fn endChunk(r: *Runs, node: *const Node) void {
+    fn endChunk(r: *Runs) void {
         defer r.chunk = r.list.items.len;
         const runs = r.list.items[r.chunk..];
         if (runs.len == 0) return;
-        _ = node;
         const last = runs[runs.len - 1];
         const total = last.x + last.width - runs[0].x;
         const shift: f32 = switch (runs[0].style.text_anchor) {

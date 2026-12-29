@@ -2,10 +2,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const deflate = @import("deflate.zig");
+const acceptOf = @import("WebSocket.zig").acceptOf;
 
 const Server = @This();
-
-const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 gpa: Allocator,
 io: Io,
@@ -140,17 +139,6 @@ fn events(p: *Peer) !void {
     }
     try p.out.writeAll("0\r\n\r\n");
     try p.out.flush();
-}
-
-fn acceptOf(key: []const u8) [28]u8 {
-    var hash: std.crypto.hash.Sha1 = .init(.{});
-    hash.update(key);
-    hash.update(guid);
-    var digest: [20]u8 = undefined;
-    hash.final(&digest);
-    var out: [28]u8 = undefined;
-    _ = std.base64.standard.Encoder.encode(&out, &digest);
-    return out;
 }
 
 const Frame = struct { head: u8, payload: []u8 };

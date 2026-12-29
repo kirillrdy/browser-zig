@@ -580,7 +580,7 @@ fn shakeHands(s: *WebSocket, a: Allocator, c: *Connection, url: *const url_parse
     return checkHandshake(a, &head, &key, s.options.protocols);
 }
 
-fn acceptOf(key: []const u8) [28]u8 {
+pub fn acceptOf(key: []const u8) [28]u8 {
     var hash: std.crypto.hash.Sha1 = .init(.{});
     hash.update(key);
     hash.update(guid);

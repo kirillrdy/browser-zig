@@ -237,13 +237,8 @@ fn firstFrame(gpa: Allocator, data: []const u8) Error!?Bitmap {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = try animation(arena.allocator(), data) orelse return null;
-    const pixels = try a.source.png.decode(gpa, 0, a.frames[0].width, a.frames[0].height);
-    defer gpa.free(pixels);
-    const all = try gpa.alloc(u32, @as(usize, a.width) * a.height);
-    @memset(all, 0);
-    const bitmap: Bitmap = .{ .width = a.width, .height = a.height, .pixels = all };
-    a.frames[0].place(bitmap, pixels);
-    return bitmap;
+    const frame = a.frames[0];
+    return try frame.alone(gpa, a.width, a.height, try a.source.png.decode(gpa, 0, frame.width, frame.height));
 }
 
 fn inflate(gpa: Allocator, h: Header, colors: *const Colors, compressed: []const u8) Error!Bitmap {

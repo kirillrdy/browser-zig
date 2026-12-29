@@ -64,12 +64,23 @@ pub const Frame = struct {
         return to.pixels[(f.top + y) * to.width + f.left ..][0..f.visible(to)[0]];
     }
 
-    pub fn place(f: Frame, to: Bitmap, pixels: []const u32) void {
+    fn place(f: Frame, to: Bitmap, pixels: []const u32) void {
         for (0..f.visible(to)[1]) |y| {
             const row = f.rowOf(to, y);
             const from = pixels[y * f.width ..][0..row.len];
             if (f.blends) blend(row, from) else @memcpy(row, from);
         }
+    }
+
+    /// The whole picture with only this frame on it. Takes over the pixels.
+    pub fn alone(f: Frame, gpa: Allocator, width: u32, height: u32, pixels: []u32) Allocator.Error!Bitmap {
+        if (f.width == width and f.height == height) return .{ .width = width, .height = height, .pixels = pixels };
+        defer gpa.free(pixels);
+        const all = try gpa.alloc(u32, @as(usize, width) * height);
+        @memset(all, 0);
+        const bitmap: Bitmap = .{ .width = width, .height = height, .pixels = all };
+        f.place(bitmap, pixels);
+        return bitmap;
     }
 
     fn clear(f: Frame, to: Bitmap) void {

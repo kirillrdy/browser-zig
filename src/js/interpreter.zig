@@ -692,7 +692,7 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
             },
             .call_spread => {
                 frame.pc = @intCast(pc);
-                if (!Vm.isCallable(regs[i.b])) return throwNotCallable(vm, code, @intCast(pc - 1), regs[i.b]);
+                if (!Vm.isCallable(regs[i.b])) return throwNotCallable(vm, code, @intCast(pc - 1));
                 regs[i.a] = try vm.call(regs[i.b], regs[i.b + 1], try denseArguments(vm, regs[i.b + 2]));
             },
             .construct, .construct_spread => {
@@ -1131,7 +1131,7 @@ pub inline fn beginCall(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!bool {
             return true;
         }
     }
-    if (!Vm.isCallable(callee)) return throwNotCallable(vm, frame.code, frame.pc - 1, callee);
+    if (!Vm.isCallable(callee)) return throwNotCallable(vm, frame.code, frame.pc - 1);
     regs[i.a] = try vm.call(callee, this, args);
     return false;
 }
@@ -1139,7 +1139,7 @@ pub inline fn beginCall(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!bool {
 pub inline fn beginConstruct(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!bool {
     const regs = frame.registers;
     const callee = regs[i.b];
-    if (!Vm.isConstructor(callee)) return throwNotConstructor(vm, frame.code, frame.pc - 1, callee);
+    if (!Vm.isConstructor(callee)) return throwNotConstructor(vm, frame.code, frame.pc - 1);
     const args = if (i.op == .construct) regs[i.b + 2 ..][0..i.c] else try denseArguments(vm, regs[i.b + 2]);
     const o = callee.asObject();
     if (o.class == .function and !o.cell(Closure).code.is_derived) {
@@ -1217,13 +1217,11 @@ fn calleeText(code: *const Code, at: u32) []const u8 {
     return std.mem.trim(u8, text[start..end], " \t\r\n");
 }
 
-fn throwNotCallable(vm: *Vm, code: *const Code, at: u32, callee: Value) Error {
-    _ = callee;
+fn throwNotCallable(vm: *Vm, code: *const Code, at: u32) Error {
     return vm.throwType("{s} is not a function", .{calleeText(code, at)});
 }
 
-fn throwNotConstructor(vm: *Vm, code: *const Code, at: u32, callee: Value) Error {
-    _ = callee;
+fn throwNotConstructor(vm: *Vm, code: *const Code, at: u32) Error {
     const text = calleeText(code, at);
     return vm.throwType("{s} is not a constructor", .{std.mem.trimStart(u8, if (std.mem.startsWith(u8, text, "new")) text[3..] else text, " ")});
 }

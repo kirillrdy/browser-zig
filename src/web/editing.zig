@@ -22,6 +22,13 @@ fn fire(page: *Page, target: *Node, name: []const u8, input: Input, cancelable: 
     } });
 }
 
+/// Has the selection and the element that is edited, unless there is none or the page prevents the change.
+fn begin(page: *Page, input: Input) Error!?struct { *range.Range, *Node } {
+    const r = page.selection orelse return null;
+    const host = Page.editingHost(r.start.node) orelse return null;
+    return if (try fire(page, host, "beforeinput", input, true)) .{ r, host } else null;
+}
+
 pub fn command(page: *Page, name: []const u8, value: []const u8) Error!bool {
     const eql = std.ascii.eqlIgnoreCase;
     if (eql(name, "insertText")) return insertText(page, value);
@@ -84,9 +91,7 @@ pub fn insertText(page: *Page, text: []const u8) Error!bool {
         const s = (try n.ensureState()).selection;
         return replaceInField(page, n, s[0], s[1], text, input);
     }
-    const r = page.selection orelse return false;
-    const host = Page.editingHost(r.start.node) orelse return false;
-    if (!try fire(page, host, "beforeinput", input, true)) return false;
+    const r, const host = try begin(page, input) orelse return false;
     try range.deleteContents(vm, r);
     var p = descend(r.start);
     if (p.node.data != .text) {
@@ -157,9 +162,7 @@ pub fn delete(page: *Page, forward: bool) Error!bool {
         }
         return replaceInField(page, n, s[0], s[1], "", input);
     }
-    const r = page.selection orelse return false;
-    const host = Page.editingHost(r.start.node) orelse return false;
-    if (!try fire(page, host, "beforeinput", input, true)) return false;
+    const r, const host = try begin(page, input) orelse return false;
     if (r.isCollapsed()) {
         const other = step(page, r.start, forward) orelse return false;
         const from = blockOf(r.start.node, host);
@@ -198,9 +201,7 @@ pub fn insertBreak(page: *Page, paragraph: bool) Error!bool {
         const s = (try n.ensureState()).selection;
         return replaceInField(page, n, s[0], s[1], "\n", .{ .kind = "insertLineBreak" });
     }
-    const r = page.selection orelse return false;
-    const host = Page.editingHost(r.start.node) orelse return false;
-    if (!try fire(page, host, "beforeinput", input, true)) return false;
+    const r, const host = try begin(page, input) orelse return false;
     try range.deleteContents(vm, r);
     const block = blockOf(r.start.node, host);
     if (!paragraph or block == host) {

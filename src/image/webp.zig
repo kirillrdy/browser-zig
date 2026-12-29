@@ -144,14 +144,7 @@ fn firstFrame(gpa: Allocator, chunks: *Chunks, shape: Shape) Error!Bitmap {
     while (chunks.next()) |c| {
         if (!std.mem.eql(u8, &c.tag, "ANMF")) continue;
         const frame, const source = readFrame(c.body, shape) orelse return error.InvalidWebp;
-        const pixels = try source.decodeForPainting(gpa, frame.width, frame.height);
-        if (frame.width == shape.width and frame.height == shape.height) return .{ .width = shape.width, .height = shape.height, .pixels = pixels };
-        defer gpa.free(pixels);
-        const all = try gpa.alloc(u32, @as(usize, shape.width) * shape.height);
-        @memset(all, 0);
-        const bitmap: Bitmap = .{ .width = shape.width, .height = shape.height, .pixels = all };
-        frame.place(bitmap, pixels);
-        return bitmap;
+        return frame.alone(gpa, shape.width, shape.height, try source.decodeForPainting(gpa, frame.width, frame.height));
     }
     return error.InvalidWebp;
 }

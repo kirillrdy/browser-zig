@@ -160,14 +160,7 @@ pub fn decode(gpa: Allocator, data: []const u8) Error!Bitmap {
     var m: Movie = try .init(data);
     const frame, const source = try m.next();
     try m.widen(frame);
-    const pixels = try source.decode(gpa, frame.width, frame.height);
-    if (frame.width == m.width and frame.height == m.height) return .{ .width = m.width, .height = m.height, .pixels = pixels };
-    defer gpa.free(pixels);
-    const all = try gpa.alloc(u32, @as(usize, m.width) * m.height);
-    @memset(all, 0);
-    const bitmap: Bitmap = .{ .width = m.width, .height = m.height, .pixels = all };
-    frame.place(bitmap, pixels);
-    return bitmap;
+    return frame.alone(gpa, m.width, m.height, try source.decode(gpa, frame.width, frame.height));
 }
 
 pub fn animation(arena: Allocator, data: []const u8) Allocator.Error!?Animation {

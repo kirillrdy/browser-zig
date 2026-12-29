@@ -76,8 +76,6 @@ pub fn offsetAt(vm: *const Vm, t: f64) f64 {
     var adjusted = seconds;
     const last = zone.transitions[zone.transitions.len - 1].ts;
     if (seconds > last) {
-        const cycle: i64 = 12622780800;
-        _ = cycle;
         const year = split(t).year;
         const back = @divFloor(year - 2037 + 27, 28) * 28;
         const shifted = daysFromCivil(year - back, 1, 1) - daysFromCivil(year, 1, 1);

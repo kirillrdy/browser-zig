@@ -535,7 +535,6 @@ fn draw(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn append(p: *Path, m: Transform, other: *const Path) Allocator.Error!void {
-    p.known_convex = false;
     try p.verbs.appendSlice(p.gpa, other.verbs.items);
     for (other.points.items) |q| try p.points.append(p.gpa, m.apply(q));
     p.pen = m.apply(other.pen);
@@ -703,7 +702,7 @@ pub fn drawTextTransformed(canvas: *Canvas, lib: *Library, style: Library.TextSt
     var it: Library.GlyphIterator = .{ .lib = lib, .style = style, .text = string };
     while (try it.next()) |glyph| {
         _ = scratch.reset(.retain_capacity);
-        var path = (try lib.outline(scratch.allocator(), glyph.face, glyph.index, style.size)) orelse continue;
+        var path = (try Library.outline(scratch.allocator(), glyph.face, glyph.index, style.size)) orelse continue;
         path.transform = t.compose(.{ .e = x + glyph.x, .f = y + glyph.y });
         path.gpa = lib.gpa;
         try path.fill(canvas, .nonzero, ink, true);
@@ -1040,8 +1039,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try nodes.method(vm, page, .CanvasRenderingContext2D, "isPointInStroke", isPointInPath, 2, 0);
 }
 
-fn closeOwn(vm: *Vm, c: *const Call) Error!Value {
+fn closeOwn(_: *Vm, c: *const Call) Error!Value {
     if (pathFrom(c.this)) |p| try p.close();
-    _ = vm;
     return .undefined;
 }

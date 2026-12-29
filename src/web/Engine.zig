@@ -70,16 +70,13 @@ next_frame: f64 = 0,
 reporting: bool = false,
 notifying: bool = false,
 navigation: ?Navigation = null,
-address_changed: bool = false,
 quiet: bool = false,
 graph_mark: u32 = 0,
-last_error: f64 = 0,
 activated_at: ?f64 = null,
 notice: ?Notice = null,
 capture: @import("pointer.zig").Capture = .{},
 frames: u64 = 0,
 quit: bool = false,
-full_layout: bool = false,
 sound: ?*const Player.Sound = null,
 cookies: Cookies,
 next_page: u32 = 1,
@@ -584,7 +581,6 @@ pub fn report(e: *Engine, exception: Value) Error!void {
         if (page.context != null) try threading.fail(page, message);
     };
     e.print("error", try std.fmt.allocPrint(e.scratch.allocator(), "Uncaught {s}", .{text}));
-    e.last_error = e.now();
 }
 
 fn importModule(_: *anyopaque, vm: *Vm, closure: *js.bytecode.Closure, specifier: []const u8) Error!Value {

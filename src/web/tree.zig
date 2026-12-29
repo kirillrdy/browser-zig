@@ -469,7 +469,7 @@ fn disconnectTree(page: *Page, root: *Node) Error!void {
             try internals.refresh(page, n);
         };
         switch (e.tag) {
-            .style, .link, .iframe => try loading.elementDisconnected(page, n, root),
+            .style, .link, .iframe => try loading.elementDisconnected(page, n),
             else => {},
         }
         if (n.shadow) |s| try disconnectTree(page, s);

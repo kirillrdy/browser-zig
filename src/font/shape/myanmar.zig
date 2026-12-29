@@ -41,11 +41,10 @@ pub fn findSyllables(b: *Buffer) void {
 pub fn reorder(r: *Run) Error!bool {
     const inserted = try syllables.insertCircles(r, broken, category.circle, null, null);
     const b = r.b;
-    var start: usize = 0;
-    while (start < b.len()) {
-        const end = b.nextSyllable(start);
+    var it: Buffer.Syllables = .{ .buffer = b };
+    while (it.next()) |syllable| {
+        const start, const end = syllable;
         if (b.info.items[start].syllable & 15 <= broken) reorderSyllable(b, start, end);
-        start = end;
     }
     return inserted;
 }

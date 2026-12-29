@@ -726,13 +726,9 @@ fn into(c: *Compiler, n: *const Node, dst: Register) Error!void {
             const target = c.temp();
             try c.into(call.callee, base);
             try c.emit(.move, 0, target, base, 0);
-            if (try c.arguments(call.arguments)) |count| {
-                c.position = n.pos;
-                try c.emit(.construct, 0, dst, base, count);
-            } else {
-                c.position = n.pos;
-                try c.emit(.construct_spread, 0, dst, base, 0);
-            }
+            const count = try c.arguments(call.arguments);
+            c.position = n.pos;
+            try c.emit(if (count == null) .construct_spread else .construct, 0, dst, base, count orelse 0);
         },
         .member, .index, .private_member => _ = try c.member(n, dst, null),
         .private_in => |p| {
@@ -1338,17 +1334,9 @@ fn compileCall(c: *Compiler, n: *const Node, call: @FieldType(Node.Data, "call")
     if (call.callee.data == .super) {
         try c.loadSpecial("%callee", base);
         try c.loadSpecial("new.target", this);
-        const result = c.temp();
-        const mark = c.f.next_register;
-        _ = mark;
-        c.f.next_register = result;
-        if (try c.arguments(call.arguments)) |count| {
-            c.position = n.pos;
-            try c.emit(.super_call, 0, base, base, count);
-        } else {
-            c.position = n.pos;
-            try c.emit(.super_call_spread, 0, base, base, 0);
-        }
+        const count = try c.arguments(call.arguments);
+        c.position = n.pos;
+        try c.emit(if (count == null) .super_call_spread else .super_call, 0, base, base, count orelse 0);
         const reference = try c.resolve(c.f, "this", null);
         switch (reference.storage) {
             .register => |r| {
@@ -1867,7 +1855,6 @@ fn forIn(c: *Compiler, n: *const Node, l: @FieldType(Node.Data, "for_in"), label
     }
     const body_start = c.here();
     if (l.kind != .in) c.f.target = &closer;
-    var continues: Target = .{ .kind = .loop, .labels = labels, .register = target.register, .parent = c.f.target };
     var scope: Scope = undefined;
     c.pushScope(&scope);
     try c.declareLexicals(l.lexicals, false);
@@ -1876,7 +1863,6 @@ fn forIn(c: *Compiler, n: *const Node, l: @FieldType(Node.Data, "for_in"), label
         try c.destructure(v.declarators[0].target, value, if (v.kind == .var_) .assign else .initialize);
     } else try c.destructure(l.left, value, .assign);
     var inner: Target = .{ .kind = .loop, .labels = labels, .register = target.register, .parent = c.f.target };
-    _ = &continues;
     c.f.target = &inner;
     try c.statement(l.body);
     c.f.target = inner.parent;

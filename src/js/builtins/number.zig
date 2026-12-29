@@ -459,23 +459,12 @@ fn encode(vm: *Vm, c: *const Call) Error!Value {
     return try vm.newString(out.items);
 }
 
-fn hexByte(text: string.String.Slice, i: usize) ?u8 {
-    if (i + 2 >= text.len() or text.at(i) != '%') return null;
-    if (text.at(i + 1) > 0x7F or text.at(i + 2) > 0x7F) return null;
-    const a = std.fmt.charToDigit(@intCast(text.at(i + 1)), 16) catch return null;
-    const b = std.fmt.charToDigit(@intCast(text.at(i + 2)), 16) catch return null;
-    return a * 16 + b;
-}
-
 fn decode(vm: *Vm, c: *const Call) Error!Value {
     const s = try vm.toString(c.arg(0));
-    const source = try s.slice(&vm.heap);
-    const padded: std.ArrayList(u16) = .empty;
-    _ = padded;
+    const text = try s.slice(&vm.heap);
     var out: @import("../regexp.zig").Output = .{ .vm = vm };
     defer out.deinit();
     var i: usize = 0;
-    const text = source;
     while (i < text.len()) {
         if (text.at(i) != '%') {
             try out.append(text.sub(i, i + 1));
@@ -503,13 +492,10 @@ fn decode(vm: *Vm, c: *const Call) Error!Value {
 
 fn hexAt(text: string.String.Slice, i: usize) ?u8 {
     if (i + 3 > text.len() or text.at(i) != '%') return null;
-    if (i + 3 == text.len()) {
-        if (text.at(i + 1) > 0x7F or text.at(i + 2) > 0x7F) return null;
-        const a = std.fmt.charToDigit(@intCast(text.at(i + 1)), 16) catch return null;
-        const b = std.fmt.charToDigit(@intCast(text.at(i + 2)), 16) catch return null;
-        return a * 16 + b;
-    }
-    return hexByte(text, i);
+    if (text.at(i + 1) > 0x7F or text.at(i + 2) > 0x7F) return null;
+    const a = std.fmt.charToDigit(@intCast(text.at(i + 1)), 16) catch return null;
+    const b = std.fmt.charToDigit(@intCast(text.at(i + 2)), 16) catch return null;
+    return a * 16 + b;
 }
 
 fn escape(vm: *Vm, c: *const Call) Error!Value {

@@ -1004,8 +1004,7 @@ pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void 
     }
 }
 
-pub fn elementDisconnected(page: *Page, node: *Node, root: *Node) Error!void {
-    _ = root;
+pub fn elementDisconnected(page: *Page, node: *Node) Error!void {
     switch (node.tag().?) {
         .style, .link => {
             if (node.state) |s| s.sheet = null;

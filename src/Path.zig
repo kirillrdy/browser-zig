@@ -13,7 +13,6 @@ points: std.ArrayList(Point) = .empty,
 transform: Transform = .{},
 start: Point = .{ 0, 0 },
 pen: Point = .{ 0, 0 },
-known_convex: bool = false,
 
 pub const Point = [2]f32;
 
@@ -123,7 +122,6 @@ pub fn deinit(p: *Path) void {
 pub fn clear(p: *Path) void {
     p.verbs.clearRetainingCapacity();
     p.points.clearRetainingCapacity();
-    p.known_convex = false;
 }
 
 pub fn iterator(p: *const Path) Iterator {
@@ -166,7 +164,7 @@ pub fn signedArea(p: *const Path) f32 {
 }
 
 pub fn reverse(p: *Path) Allocator.Error!void {
-    var out: Path = .{ .gpa = p.gpa, .transform = p.transform, .known_convex = p.known_convex };
+    var out: Path = .{ .gpa = p.gpa, .transform = p.transform };
     errdefer out.deinit();
     var verb: usize = 0;
     var point: usize = 0;
@@ -242,7 +240,6 @@ fn conic(p: *Path, a: Point, b: Point, c: Point, w: f32, depth: u3) Allocator.Er
 
 pub fn ellipse(p: *Path, center: Point, rx: f32, ry: f32) Allocator.Error!void {
     const x, const y = center;
-    p.known_convex = p.verbs.items.len == 0;
     try p.moveTo(.{ x + rx, y });
     try p.quarter(.{ x + rx, y + ry }, .{ x, y + ry });
     try p.quarter(.{ x - rx, y + ry }, .{ x - rx, y });
@@ -272,45 +269,6 @@ pub fn asRect(p: *const Path) ?[4]f32 {
     const down = a[0] == b[0] and b[1] == c[1] and c[0] == d[0] and d[1] == a[1];
     if (!across and !down) return null;
     return .{ @min(a[0], c[0]), @min(a[1], c[1]), @max(a[0], c[0]), @max(a[1], c[1]) };
-}
-
-pub fn isConvex(p: *const Path) bool {
-    for (p.verbs.items, 0..) |verb, i| if (verb == .move and i != 0) return false;
-    if (p.known_convex) return true;
-    const points = p.points.items;
-    var first: ?Point = null;
-    var last: Point = undefined;
-    var turn: f32 = 0;
-    var flips: [2]u32 = @splat(0);
-    var signs: [2]f32 = @splat(0);
-    const n = points.len;
-    var from = points[0];
-    for (1..n + 2) |i| {
-        const to = if (i < n) points[i] else if (i == n) points[0] else blk: {
-            const v = first orelse return false;
-            break :blk Point{ from[0] + v[0], from[1] + v[1] };
-        };
-        const v: Point = .{ to[0] - from[0], to[1] - from[1] };
-        from = to;
-        if (v[0] == 0 and v[1] == 0) continue;
-        for (0..2) |k| if (v[k] != 0) {
-            if (signs[k] != 0 and (signs[k] < 0) != (v[k] < 0)) flips[k] += 1;
-            signs[k] = v[k];
-        };
-        if (first == null) {
-            first = v;
-        } else {
-            const cross = last[0] * v[1] - last[1] * v[0];
-            if (cross == 0) {
-                if (last[0] * v[0] + last[1] * v[1] < 0) return false;
-            } else {
-                if (turn != 0 and (turn < 0) != (cross < 0)) return false;
-                turn = cross;
-            }
-        }
-        last = v;
-    }
-    return turn != 0 and flips[0] <= 3 and flips[1] <= 3;
 }
 
 pub fn arcTo(p: *Path, radii: Point, rotation: f32, large: bool, sweep: bool, to: Point) Allocator.Error!void {
@@ -372,7 +330,6 @@ pub fn roundedRect(p: *Path, left: f32, top: f32, right: f32, bottom: f32, radii
 }
 
 pub fn ellipticRect(p: *Path, left: f32, top: f32, right: f32, bottom: f32, radii: [4]Point) Allocator.Error!void {
-    p.known_convex = p.verbs.items.len == 0;
     var shrink: f32 = 1;
     for ([_]struct { f32, f32 }{
         .{ radii[0][0] + radii[1][0], right - left }, .{ radii[2][0] + radii[3][0], right - left },
@@ -511,7 +468,7 @@ fn place(p: *const Path, origin: [2]i32) Allocator.Error!Path {
     t.f -= @floatFromInt(origin[1]);
     const points = try p.gpa.alloc(Point, p.points.items.len);
     for (points, p.points.items) |*to, from| to.* = t.apply(from);
-    return .{ .gpa = p.gpa, .verbs = p.verbs, .points = .fromOwnedSlice(points), .known_convex = p.known_convex };
+    return .{ .gpa = p.gpa, .verbs = p.verbs, .points = .fromOwnedSlice(points) };
 }
 
 pub fn bounds(p: *const Path) Canvas.Rect {
@@ -577,13 +534,9 @@ test "shape queries" {
     defer p.deinit();
     try p.roundedRect(1, 2, 5, 9, @splat(0));
     try std.testing.expectEqual([4]f32{ 1, 2, 5, 9 }, p.asRect().?);
-    try std.testing.expect(p.isConvex());
     p.clear();
     try p.ellipse(.{ 10, 10 }, 8, 5);
-    try std.testing.expect(p.isConvex());
     try std.testing.expectEqual(null, p.asRect());
-    try p.ellipse(.{ 10, 10 }, 2, 2);
-    try std.testing.expect(!p.isConvex());
 }
 
 pub fn contains(p: *const Path, at: Point) Allocator.Error!bool {

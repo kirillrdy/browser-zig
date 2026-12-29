@@ -24,6 +24,11 @@ fn give(vm: *Vm, result: Vm.Error!Value) u64 {
     return @backingInt(result catch |err| return fail(vm, err));
 }
 
+inline fn native(vm: *Vm, callee: *object.Object, this: Value, args: []const Value) Vm.Error!Value {
+    try vm.checkNative();
+    return vm.callNative(callee, &.{ .this = this, .args = args, .callee = callee });
+}
+
 pub fn step(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     frame.pc = index;
     return interpreter.step(vm) catch |err| fail(vm, err);
@@ -46,15 +51,7 @@ pub fn getProperty(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(
                 return entered_getter;
             }
         },
-        .native_function => {
-            vm.checkNative() catch |err| return fail(vm, err);
-            const n = getter.cell(function.Native);
-            const saved = vm.realm;
-            vm.realm = n.realm;
-            const v = n.function(vm, &.{ .this = base, .args = &.{}, .callee = getter });
-            vm.realm = saved;
-            return give(vm, v);
-        },
+        .native_function => return give(vm, native(vm, getter, base, &.{})),
         else => {},
     };
     return give(vm, vm.getCached(base, cache));
@@ -210,14 +207,7 @@ pub fn call(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(.c) u64
     if (callee.isObject() and callee.asObject().class == .native_function) {
         const n = callee.asObject().cell(function.Native);
         if (n.function != &object_builtins.call and n.function != &object_builtins.apply) {
-            vm.checkNative() catch |err| return fail(vm, err);
-            const saved = vm.realm;
-            vm.realm = n.realm;
-            const v = n.function(vm, &.{ .this = frame.registers[i.b + 1], .args = frame.registers[i.b + 2 ..][0..i.c], .callee = callee.asObject() }) catch |err| {
-                vm.realm = saved;
-                return fail(vm, err);
-            };
-            vm.realm = saved;
+            const v = native(vm, callee.asObject(), frame.registers[i.b + 1], frame.registers[i.b + 2 ..][0..i.c]) catch |err| return fail(vm, err);
             frame.return_address = back;
             frame.registers[i.a] = v;
             vm.jit.result = v;
@@ -233,13 +223,7 @@ pub fn call(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(.c) u64
 
 pub fn callNativeGetter(vm: *Vm, frame: *Vm.Frame, index: u32, getter: *object.Object, receiver: Value) callconv(.c) u64 {
     frame.pc = index + 1;
-    vm.checkNative() catch |err| return fail(vm, err);
-    const n = getter.cell(function.Native);
-    const saved = vm.realm;
-    vm.realm = n.realm;
-    const v = n.function(vm, &.{ .this = receiver, .args = &.{}, .callee = getter });
-    vm.realm = saved;
-    return give(vm, v);
+    return give(vm, native(vm, getter, receiver, &.{}));
 }
 
 pub fn callJsGetter(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize, getter: *object.Object, receiver: Value) callconv(.c) u64 {
@@ -257,43 +241,22 @@ pub fn callJsGetter(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize, getter: 
 
 pub fn callNativeSetter(vm: *Vm, frame: *Vm.Frame, index: u32, setter: *object.Object, receiver: Value, value: Value) callconv(.c) u64 {
     frame.pc = index + 1;
-    vm.checkNative() catch |err| return fail(vm, err);
-    const n = setter.cell(function.Native);
-    const saved = vm.realm;
-    vm.realm = n.realm;
-    const args = [1]Value{value};
-    _ = n.function(vm, &.{ .this = receiver, .args = &args, .callee = setter }) catch |err| {
-        vm.realm = saved;
-        return fail(vm, err);
-    };
-    vm.realm = saved;
+    _ = native(vm, setter, receiver, &.{value}) catch |err| return fail(vm, err);
     return 0;
 }
 
 pub fn callNative(vm: *Vm, frame: *Vm.Frame, index: u32, callee: *object.Object, args_base: [*]const Value, argc: usize) callconv(.c) u64 {
     frame.pc = index + 1;
-    vm.checkNative() catch |err| return fail(vm, err);
-    const n = callee.cell(function.Native);
-    const saved = vm.realm;
-    vm.realm = n.realm;
-    const v = n.function(vm, &.{ .this = args_base[0], .args = args_base[1..][0..argc], .callee = callee });
-    vm.realm = saved;
-    return give(vm, v);
+    return give(vm, native(vm, callee, args_base[0], args_base[1..][0..argc]));
 }
 
 pub fn callNativeApply(vm: *Vm, frame: *Vm.Frame, index: u32, callee: *object.Object, args_ptr: [*]const Value, argc: usize) callconv(.c) u64 {
     frame.pc = index + 1;
-    vm.checkNative() catch |err| return fail(vm, err);
     const i = frame.code.instructions[index];
     const this_val = if (i.c >= 1) frame.registers[i.b + 2] else Value.undefined;
     var buf: [16]Value = undefined;
     if (argc > 0) @memcpy(buf[0..argc], args_ptr[0..argc]);
-    const n = callee.cell(function.Native);
-    const saved = vm.realm;
-    vm.realm = n.realm;
-    const v = n.function(vm, &.{ .this = this_val, .args = buf[0..argc], .callee = callee });
-    vm.realm = saved;
-    return give(vm, v);
+    return give(vm, native(vm, callee, this_val, buf[0..argc]));
 }
 
 pub fn construct(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize, site_ptr: usize) callconv(.c) u64 {

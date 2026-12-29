@@ -207,20 +207,7 @@ fn localeDate(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn compare(vm: *Vm, c: *const Call) Error!Value {
-    const a = try vm.toString(c.arg(0));
-    const b = try vm.toString(c.arg(1));
-    var numeric = false;
-    var base = false;
-    if (c.arg(2).isObject()) {
-        numeric = (try vm.getNamed(c.arg(2), "numeric")).truthy();
-        const s = try vm.getNamed(c.arg(2), "sensitivity");
-        if (s.isString()) base = s.asString().flat().eql(.{ .narrow = "base" });
-    }
-    return .int(switch (try strings.compareLocale(vm, try a.slice(&vm.heap), try b.slice(&vm.heap), numeric, base)) {
-        .lt => -1,
-        .eq => 0,
-        .gt => 1,
-    });
+    return strings.compareWith(vm, try vm.toString(c.arg(0)), try vm.toString(c.arg(1)), c.arg(2));
 }
 
 const source =

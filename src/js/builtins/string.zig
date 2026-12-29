@@ -360,7 +360,7 @@ fn collationKey(c: u21) struct { u32, u32 } {
     return .{ group << 24 | lower, @intFromBool(lower != c) };
 }
 
-pub fn compareLocale(vm: *Vm, a: String.Slice, b: String.Slice, numeric: bool, base_only: bool) Error!std.math.Order {
+fn compareLocale(vm: *Vm, a: String.Slice, b: String.Slice, numeric: bool, base_only: bool) Error!std.math.Order {
     var x = try unicode.normalize(vm.gpa, a, .NFD);
     defer x.deinit(vm.gpa);
     var y = try unicode.normalize(vm.gpa, b, .NFD);
@@ -411,16 +411,19 @@ fn digits(text: []const u16, i: *usize) []const u16 {
 }
 
 fn localeCompare(vm: *Vm, c: *const Call) Error!Value {
-    const s = try thisString(vm, c);
-    const other = try vm.toString(c.arg(0));
+    return compareWith(vm, try thisString(vm, c), try vm.toString(c.arg(0)), c.arg(2));
+}
+
+/// Compares like `Intl.Collator` with the given options.
+pub fn compareWith(vm: *Vm, a: *String, b: *String, options: Value) Error!Value {
     var numeric = false;
     var base_only = false;
-    if (c.arg(2).isObject()) {
-        numeric = (try vm.getNamed(c.arg(2), "numeric")).truthy();
-        const sensitivity = try vm.getNamed(c.arg(2), "sensitivity");
+    if (options.isObject()) {
+        numeric = (try vm.getNamed(options, "numeric")).truthy();
+        const sensitivity = try vm.getNamed(options, "sensitivity");
         if (sensitivity.isString()) base_only = sensitivity.asString().flat().eql(.{ .narrow = "base" });
     }
-    return .int(switch (try compareLocale(vm, try s.slice(&vm.heap), try other.slice(&vm.heap), numeric, base_only)) {
+    return .int(switch (try compareLocale(vm, try a.slice(&vm.heap), try b.slice(&vm.heap), numeric, base_only)) {
         .lt => -1,
         .eq => 0,
         .gt => 1,

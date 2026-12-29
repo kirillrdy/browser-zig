@@ -633,7 +633,6 @@ fn setSelection(vm: *Vm, c: *const Call) Error!Value {
         },
     }
     if (c.native().magic == 0) s.selection[1] = @max(s.selection[0], s.selection[1]) else s.selection[0] = @min(s.selection[0], s.selection[1]);
-    s.selection_set = true;
     b.pageOfNode(n).needs_paint = true;
     return .undefined;
 }

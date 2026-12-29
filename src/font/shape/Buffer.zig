@@ -418,7 +418,20 @@ pub fn sort(b: *Buffer, start: usize, end: usize, comptime less: fn (*const Info
     }
 }
 
-pub fn nextSyllable(b: *const Buffer, start: usize) usize {
+/// Goes through the places where syllables start and end.
+pub const Syllables = struct {
+    buffer: *const Buffer,
+    at: usize = 0,
+
+    pub fn next(s: *Syllables) ?[2]usize {
+        if (s.at >= s.buffer.len()) return null;
+        const start = s.at;
+        s.at = s.buffer.nextSyllable(start);
+        return .{ start, s.at };
+    }
+};
+
+fn nextSyllable(b: *const Buffer, start: usize) usize {
     const info = b.info.items;
     if (start >= info.len) return start;
     var end = start + 1;

@@ -672,7 +672,7 @@ pub fn getOwn(vm: *Vm, o: *Object, key: Value) Error!?Property {
             if (key == vm.name(.length)) return .{ .value = .from(s.len), .flags = .constant };
             if (key.isInt() and key.asInt() < s.len) return .{ .value = try vm.characterAt(s, @intCast(key.asInt())), .flags = .{ .enumerable = true } };
         },
-        .typed_array => if (typed_array.isIndexKey(vm, key)) {
+        .typed_array => if (typed_array.isIndexKey(key)) {
             const v = typed_array.getIndex(vm, o, key) orelse return null;
             return .{ .value = try v, .flags = .data };
         },
@@ -816,7 +816,7 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
             },
             .typed_array => {
                 cachable = false;
-                if (typed_array.isIndexKey(vm, key)) return if (typed_array.getIndex(vm, o, key)) |v| v else .undefined;
+                if (typed_array.isIndexKey(key)) return if (typed_array.getIndex(vm, o, key)) |v| v else .undefined;
             },
             .proxy => return proxy.get(vm, o, key, receiver),
             else => {},
@@ -1071,7 +1071,7 @@ pub fn setOn(vm: *Vm, start: *Object, key: Value, value: Value, receiver: Value)
         const own = receiver.isObject() and receiver.asObject() == o;
         switch (o.class) {
             .proxy => return proxy.set(vm, o, key, value, receiver),
-            .typed_array => if (typed_array.isIndexKey(vm, key)) {
+            .typed_array => if (typed_array.isIndexKey(key)) {
                 if (own) {
                     try typed_array.setIndex(vm, o, key, value);
                     return true;
@@ -1186,7 +1186,7 @@ pub fn setArrayLength(vm: *Vm, o: *Object, value: Value) Error!bool {
 pub fn defineOwn(vm: *Vm, o: *Object, key: Value, d: Descriptor) Error!bool {
     switch (o.class) {
         .proxy => return proxy.defineOwn(vm, o, key, d),
-        .typed_array => if (typed_array.isIndexKey(vm, key)) {
+        .typed_array => if (typed_array.isIndexKey(key)) {
             if (typed_array.getIndex(vm, o, key) == null) return false;
             if (d.configurable == false or d.enumerable == false or d.isAccessor() or d.writable == false) return false;
             if (d.value) |v| try typed_array.setIndex(vm, o, key, v);
@@ -1294,7 +1294,7 @@ pub fn defineAccessor(vm: *Vm, o: *Object, key: Value, getter: ?*Object, setter:
 pub fn deleteOwn(vm: *Vm, o: *Object, key: Value) Error!bool {
     switch (o.class) {
         .proxy => return proxy.delete(vm, o, key),
-        .typed_array => if (typed_array.isIndexKey(vm, key)) return typed_array.getIndex(vm, o, key) == null,
+        .typed_array => if (typed_array.isIndexKey(key)) return typed_array.getIndex(vm, o, key) == null,
         .host => if (o.data.host.class.delete) |f| if (try f(vm, o, key)) return true,
         else => {},
     }
@@ -1336,7 +1336,7 @@ pub fn hasProperty(vm: *Vm, start: *Object, key: Value) Error!bool {
     while (it) |o| : (it = o.shape.prototype) {
         if (o.class == .proxy) return proxy.has(vm, o, key);
         if (try vm.hasOwn(o, key)) return true;
-        if (o.class == .typed_array and typed_array.isIndexKey(vm, key)) return false;
+        if (o.class == .typed_array and typed_array.isIndexKey(key)) return false;
     }
     return false;
 }
@@ -1616,6 +1616,15 @@ pub fn checkNative(vm: *Vm) Error!void {
     if (@frameAddress() < vm.native_limit or vm.depth >= max_depth) return vm.throwRange("Maximum call stack size exceeded", .{});
 }
 
+/// Calls the native function `f` in its own realm.
+pub inline fn callNative(vm: *Vm, f: *Object, c: *const Call) Error!Value {
+    const n = f.cell(function.Native);
+    const saved = vm.realm;
+    vm.realm = n.realm;
+    defer vm.realm = saved;
+    return n.function(vm, c);
+}
+
 pub fn call(vm: *Vm, f: Value, this: Value, args: []const Value) Error!Value {
     if (!isCallable(f)) return vm.throwType("{s} is not a function", .{@tagName(f.typeOf())});
     const o = f.asObject();
@@ -1628,13 +1637,7 @@ pub fn call(vm: *Vm, f: Value, this: Value, args: []const Value) Error!Value {
             try vm.pushFrame(o, this, .undefined, args, true);
             return try interpreter.run(vm, null);
         },
-        .native_function => {
-            const n = o.cell(function.Native);
-            const saved = vm.realm;
-            vm.realm = n.realm;
-            defer vm.realm = saved;
-            return try n.function(vm, &.{ .this = this, .args = args, .callee = o });
-        },
+        .native_function => return vm.callNative(o, &.{ .this = this, .args = args, .callee = o }),
         .bound_function => {
             const b = o.cell(function.Bound);
             if (b.args.len == 0) return try vm.call(.object(b.target), b.this, args);
@@ -1665,13 +1668,7 @@ pub fn construct(vm: *Vm, f: Value, args: []const Value, new_target: Value) Erro
             vm.frames[vm.depth - 1].is_construct = true;
             return try interpreter.run(vm, null);
         },
-        .native_function => {
-            const n = o.cell(function.Native);
-            const saved = vm.realm;
-            vm.realm = n.realm;
-            defer vm.realm = saved;
-            return try n.function(vm, &.{ .this = .undefined, .args = args, .new_target = new_target, .callee = o });
-        },
+        .native_function => return vm.callNative(o, &.{ .this = .undefined, .args = args, .new_target = new_target, .callee = o }),
         .bound_function => {
             const b = o.cell(function.Bound);
             const all = try std.mem.concat(vm.gpa, Value, &.{ b.args, args });

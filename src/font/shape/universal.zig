@@ -61,13 +61,12 @@ pub fn findSyllables(r: *Run) void {
     syllables.find(b, .universal, broken);
     const mask = r.plan.own.masks[rphf];
     const info = b.info.items;
-    var start: usize = 0;
-    while (start < b.len() and mask != 0) {
-        const end = b.nextSyllable(start);
+    var it: Buffer.Syllables = .{ .buffer = b };
+    if (mask != 0) while (it.next()) |syllable| {
+        const start, const end = syllable;
         const limit = if (info[start].category == repha) 1 else @min(3, end - start);
         for (info[start..][0..limit]) |*i| i.mask |= mask;
-        start = end;
-    }
+    };
     if (!arabic.joins(r.plan.script)) setForms(r);
 }
 
@@ -77,11 +76,11 @@ fn setForms(r: *Run) void {
     const all = masks[isolated] | masks[initial] | masks[medial] | masks[final];
     if (all == 0) return;
     const info = b.info.items;
-    var start: usize = 0;
+    var it: Buffer.Syllables = .{ .buffer = b };
     var last_start: usize = 0;
     var last: ?usize = null;
-    while (start < b.len()) {
-        const end = b.nextSyllable(start);
+    while (it.next()) |syllable| {
+        const start, const end = syllable;
         const kind = info[start].syllable & 15;
         if (kind == hieroglyph or kind >= other) {
             last = null;
@@ -94,7 +93,6 @@ fn setForms(r: *Run) void {
             for (info[start..end]) |*i| i.mask = i.mask & ~all | masks[last.?];
         }
         last_start = start;
-        start = end;
     }
 }
 
@@ -112,30 +110,28 @@ pub fn recordPrebase(r: *Run) void {
 }
 
 fn recordFirst(b: *Buffer, mask: ?u32, category: u8) void {
-    var start: usize = 0;
-    while (start < b.len()) {
-        const end = b.nextSyllable(start);
+    var it: Buffer.Syllables = .{ .buffer = b };
+    while (it.next()) |syllable| {
+        const start, const end = syllable;
         for (b.info.items[start..end]) |*i| {
             if (mask) |m| if (i.mask & m == 0) break;
             if (i.props & Buffer.substituted == 0) continue;
             i.category = category;
             break;
         }
-        start = end;
     }
 }
 
 pub fn reorder(r: *Run) Error!bool {
     const inserted = try syllables.insertCircles(r, broken, syllables.universal.base, repha, null);
     const b = r.b;
-    var start: usize = 0;
-    while (start < b.len()) {
-        const end = b.nextSyllable(start);
+    var it: Buffer.Syllables = .{ .buffer = b };
+    while (it.next()) |syllable| {
+        const start, const end = syllable;
         switch (b.info.items[start].syllable & 15) {
             0, 1, 2, 5, broken => reorderSyllable(b, start, end),
             else => {},
         }
-        start = end;
     }
     return inserted;
 }
