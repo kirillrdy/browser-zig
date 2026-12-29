@@ -123,8 +123,7 @@ fn selectors(r: *Run, end: usize) Error!void {
             try b.replace(2, &.{b.cur().code});
         } else {
             try next(r, nominal(r));
-            b.seen.selectors = true;
-            b.cur().setSelector(true);
+            b.cur().setCategory(.Cf);
             b.cur().character.ignorable = true;
             try next(r, nominal(r));
         }

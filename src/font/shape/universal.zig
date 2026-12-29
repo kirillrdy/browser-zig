@@ -123,7 +123,7 @@ fn recordFirst(b: *Buffer, mask: ?u32, category: u8) void {
 }
 
 pub fn reorder(r: *Run) Error!bool {
-    const inserted = try syllables.insertCircles(r, broken, syllables.universal.base, repha, null);
+    const inserted = try syllables.insertCircles(r, broken, syllables.universal.base, repha, 0);
     const b = r.b;
     var it: Buffer.Syllables = .{ .buffer = b };
     while (it.next()) |syllable| {

@@ -133,7 +133,7 @@ fn isTrue(v: V) Mask {
     return v != @as(V, @splat(0));
 }
 
-fn both(a: Mask, b: Mask) Mask {
+pub fn both(a: Mask, b: Mask) Mask {
     return @select(bool, a, b, @as(Mask, @splat(false)));
 }
 
@@ -141,7 +141,7 @@ fn not(a: Mask) Mask {
     return @select(bool, a, @as(Mask, @splat(false)), @as(Mask, @splat(true)));
 }
 
-fn each(comptime f: fn (f32) f32, v: V) V {
+fn each(comptime f: anytype, v: V) V {
     var out: [lanes]f32 = v;
     for (&out) |*x| x.* = f(x.*);
     return out;
@@ -153,34 +153,6 @@ fn asin(x: f32) f32 {
 
 fn acos(x: f32) f32 {
     return std.math.acos(std.math.clamp(x, -1, 1));
-}
-
-fn atan(x: f32) f32 {
-    return std.math.atan(x);
-}
-
-fn sinh(x: f32) f32 {
-    return std.math.sinh(x);
-}
-
-fn cosh(x: f32) f32 {
-    return std.math.cosh(x);
-}
-
-fn tanh(x: f32) f32 {
-    return std.math.tanh(x);
-}
-
-fn asinh(x: f32) f32 {
-    return std.math.asinh(x);
-}
-
-fn acosh(x: f32) f32 {
-    return std.math.acosh(x);
-}
-
-fn atanh(x: f32) f32 {
-    return std.math.atanh(x);
 }
 
 fn roundEven(x: f32) f32 {
@@ -290,7 +262,7 @@ pub fn compute(op: Op, a: V, b: V, c: V) V {
         .tan => @sin(a) / @cos(a),
         .asin => each(asin, a),
         .acos => each(acos, a),
-        .atan => each(atan, a),
+        .atan => each(std.math.atan, a),
         .atan2 => blk: {
             var out: [lanes]f32 = undefined;
             const y: [lanes]f32 = a;
@@ -309,12 +281,12 @@ pub fn compute(op: Op, a: V, b: V, c: V) V {
         .select => @select(f32, isTrue(a), b, c),
         .round => @round(a),
         .round_even => each(roundEven, a),
-        .sinh => each(sinh, a),
-        .cosh => each(cosh, a),
-        .tanh => each(tanh, a),
-        .asinh => each(asinh, a),
-        .acosh => each(acosh, a),
-        .atanh => each(atanh, a),
+        .sinh => each(std.math.sinh, a),
+        .cosh => each(std.math.cosh, a),
+        .tanh => each(std.math.tanh, a),
+        .asinh => each(std.math.asinh, a),
+        .acosh => each(std.math.acosh, a),
+        .atanh => each(std.math.atanh, a),
         .to_half => each(toHalf, a),
         .from_half => each(fromHalf, a),
         .int_from_float => each(intFromFloat, a),

@@ -126,11 +126,14 @@ pub fn send(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
 }
 
 pub fn isSimple(options: Request) bool {
-    for ([_][]const u8{ "GET", "HEAD", "POST" }) |m| {
-        if (std.mem.eql(u8, m, options.method)) break;
-    } else return false;
+    if (!isSimpleMethod(options.method)) return false;
     for (options.headers) |h| if (!isSafe(h)) return false;
     return true;
+}
+
+fn isSimpleMethod(method: []const u8) bool {
+    for ([_][]const u8{ "GET", "HEAD", "POST" }) |m| if (std.mem.eql(u8, m, method)) return true;
+    return false;
 }
 
 fn isSafe(h: std.http.Header) bool {
@@ -160,7 +163,7 @@ pub fn headerOf(headers: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn listAllows(list: ?[]const u8, name: []const u8, wildcard: bool) bool {
+pub fn listAllows(list: ?[]const u8, name: []const u8, wildcard: bool) bool {
     var it = std.mem.splitScalar(u8, list orelse return false, ',');
     while (it.next()) |x| {
         const item = std.mem.trim(u8, x, " \t");
@@ -187,10 +190,7 @@ fn preflight(arena: Allocator, client: *Pool, hop: Request, url: Url, own: *cons
     const origin = headerOf(response.headers, "access-control-allow-origin") orelse return error.CorsRefused;
     if (!std.mem.eql(u8, origin, try own.origin(arena)) and !(everyone and std.mem.eql(u8, origin, "*"))) return error.CorsRefused;
     if (!everyone and !std.mem.eql(u8, headerOf(response.headers, "access-control-allow-credentials") orelse "", "true")) return error.CorsRefused;
-    const is_plain = for ([_][]const u8{ "GET", "HEAD", "POST" }) |m| {
-        if (std.mem.eql(u8, m, hop.method)) break true;
-    } else false;
-    if (!is_plain and !listAllows(headerOf(response.headers, "access-control-allow-methods"), hop.method, everyone)) return error.CorsRefused;
+    if (!isSimpleMethod(hop.method) and !listAllows(headerOf(response.headers, "access-control-allow-methods"), hop.method, everyone)) return error.CorsRefused;
     const allowed = headerOf(response.headers, "access-control-allow-headers");
     for (names.items) |name| if (!listAllows(allowed, name, everyone and !std.mem.eql(u8, name, "authorization"))) return error.CorsRefused;
 }
@@ -237,12 +237,7 @@ fn exchange(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Reques
     const is_safe = method == .GET or method == .HEAD;
 
     var headers: std.ArrayList(std.http.Header) = .empty;
-    var has_accept = false;
-    for (options.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "accept")) {
-        has_accept = true;
-        break;
-    };
-    if (!has_accept) try headers.append(arena, .{ .name = "accept", .value = acceptOf(options.destination) });
+    if (Cache.valueOf(options.headers, "accept") == null) try headers.append(arena, .{ .name = "accept", .value = acceptOf(options.destination) });
     try headers.append(arena, .{ .name = "accept-language", .value = "en-US,en;q=0.9" });
     try headers.appendSlice(arena, options.headers);
     const own_origin = if (own) |o| try o.origin(arena) else null;

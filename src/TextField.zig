@@ -28,7 +28,7 @@ pub fn clear(f: *TextField) void {
     f.all_selected = false;
 }
 
-pub fn neighbour(f: *TextField, direction: Direction) usize {
+fn neighbour(f: *TextField, direction: Direction) usize {
     const t = f.text.items;
     var i = f.cursor;
     switch (direction) {

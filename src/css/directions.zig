@@ -27,12 +27,6 @@ pub fn of(node: *const Node) ?bool {
     return firstStrong(node) == 1;
 }
 
-pub fn isRightToLeft(node: *const Node) bool {
-    var it: ?*const Node = node;
-    while (it) |n| : (it = n.flatParent()) if (n.data == .element) if (of(n)) |is_rtl| return is_rtl;
-    return false;
-}
-
 fn firstStrong(node: *const Node) ?u1 {
     if (node.isTag(.input) or node.isTag(.textarea)) {
         if (node.state) |s| if (s.value) |v| return bidi.firstStrong(v);

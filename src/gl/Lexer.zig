@@ -230,9 +230,10 @@ pub fn run(l: *Lexer, source: []const u8) Error![]const Token {
             continue;
         }
         var line: std.ArrayList(Token) = .empty;
-        const word_end = std.mem.findAny(u8, std.mem.trimStart(u8, trimmed[1..], " \t"), " \t(") orelse std.mem.trimStart(u8, trimmed[1..], " \t").len;
-        const directive = std.mem.trimStart(u8, trimmed[1..], " \t")[0..word_end];
-        const rest = std.mem.trimStart(u8, trimmed[1..], " \t")[word_end..];
+        const after = std.mem.trimStart(u8, trimmed[1..], " \t");
+        const word_end = std.mem.findAny(u8, after, " \t(") orelse after.len;
+        const directive = after[0..word_end];
+        const rest = after[word_end..];
         const eql = std.mem.eql;
         if (eql(u8, directive, "if") or eql(u8, directive, "ifdef") or eql(u8, directive, "ifndef")) {
             var yes = false;
@@ -289,7 +290,7 @@ pub fn run(l: *Lexer, source: []const u8) Error![]const Token {
                 l.version = 300;
                 try l.define("__VERSION__", "300");
                 for ([_][]const u8{ "GL_OES_standard_derivatives", "GL_EXT_shader_texture_lod" }) |n| _ = l.macros.remove(n);
-            } else if (!eql(u8, wanted, "100")) return l.fail(number, "'{s}' : version number not supported", .{std.mem.trim(u8, rest, " \t")});
+            } else if (!eql(u8, wanted, "100")) return l.fail(number, "'{s}' : version number not supported", .{wanted});
         } else if (!eql(u8, directive, "extension") and !eql(u8, directive, "pragma") and !eql(u8, directive, "line") and directive.len > 0) {
             return l.fail(number, "'{s}' : invalid directive name", .{directive});
         }

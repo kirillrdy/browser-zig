@@ -434,12 +434,13 @@ pub fn decode(gpa: Allocator, arena: Allocator, io: Io, data: []const u8) Error!
     var main = try f.decodeItem(id);
     defer main.deinit(gpa);
     const p = &main.picture;
-    var alpha: ?Decoded = if (try f.alphaOf(id)) |alpha_id| try f.decodeItem(alpha_id) else null;
+    const alpha_id = try f.alphaOf(id);
+    var alpha: ?Decoded = if (alpha_id) |a| try f.decodeItem(a) else null;
     defer if (alpha) |*a| a.deinit(gpa);
     var mask: ?color.Alpha = null;
     if (alpha) |*a| {
         if (a.picture.width != p.width or a.picture.height != p.height) return error.UnsupportedAvif;
-        mask = .{ .picture = &a.picture, .is_full = a.color.is_full, .is_premultiplied = try f.refersTo(id, "prem", (try f.alphaOf(id)).?) };
+        mask = .{ .picture = &a.picture, .is_full = a.color.is_full, .is_premultiplied = try f.refersTo(id, "prem", alpha_id.?) };
     }
     const area = cropOf(properties.clean, p.width, p.height);
     const is_plain = area.width == p.width and area.height == p.height and properties.turns == 0 and properties.mirror == null;

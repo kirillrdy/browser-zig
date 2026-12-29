@@ -92,6 +92,11 @@ pub const Harness = struct {
         }
     }
 
+    /// Waits for a script to end its `log` with "done".
+    fn waitForLog(h: *Harness) !void {
+        try h.waitFor("String(log.at(-1))");
+    }
+
     pub fn eval(h: *Harness, code: []const u8) ![]const u8 {
         h.engine.vm.enterNative();
         h.engine.enter(h.engine.top.?);
@@ -102,6 +107,12 @@ pub const Harness = struct {
     pub fn expect(h: *Harness, code: []const u8, wanted: []const u8) !void {
         errdefer std.debug.print("in {s}\n", .{code});
         try std.testing.expectEqualStrings(wanted, try h.eval(code));
+    }
+
+    fn expectFile(h: *Harness, code: []const u8, path: []const u8) !void {
+        const wanted = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 18));
+        defer gpa.free(wanted);
+        try h.expect(code, wanted);
     }
 
     fn at(h: *Harness, id: []const u8) !void {
@@ -600,6 +611,10 @@ test "a video plays from a file" {
     try h.expect("[v.videoWidth, v.videoHeight, v.paused, v.currentTime === v.duration, v.duration > 0.9 && v.duration < 1.1, v.played.start(0)].join()", "96,64,true,true,true,0.65");
     try h.expect("rect('v')", "0,0,96,64");
 
+    try expectPlayed(h, page);
+}
+
+fn expectPlayed(h: *Harness, page: *Page) !void {
     try page.ensureLayout();
     const pixels = try gpa.alloc(u32, 96 * 64);
     defer gpa.free(pixels);
@@ -667,13 +682,7 @@ test "a video plays from an MP4 file" {
         try h.expect("[v.videoWidth, v.videoHeight, v.paused, v.currentTime === v.duration, v.duration > 0.9 && v.duration < 1.1, v.played.start(0)].join()", "96,64,true,true,true,0.65");
         try h.expect("rect('v')", "0,0,96,64");
 
-        try page.ensureLayout();
-        const pixels = try gpa.alloc(u32, 96 * 64);
-        defer gpa.free(pixels);
-        var canvas: Canvas = .init(pixels, 96, 64);
-        var painter: Painter = .{ .canvas = &canvas, .lib = h.lib, .scale = 1 };
-        try painter.document(page.tree);
-        try std.testing.expect(pixels[60 * 96 + 4] & 0xF0F0F0 == 0);
+        try expectPlayed(h, page);
     }
 }
 
@@ -1009,21 +1018,7 @@ test "history methods act on the history they are called on" {
     try h.expect("log.join()", "#b,1,,0,TypeError");
 }
 
-fn serveSignIn(server: *std.Io.net.Server) void {
-    while (true) {
-        const stream = server.accept(io) catch return;
-        defer stream.close(io);
-        var in_buffer: [4096]u8 = undefined;
-        var out_buffer: [4096]u8 = undefined;
-        var in = stream.reader(io, &in_buffer);
-        var out = stream.writer(io, &out_buffer);
-        var http: std.http.Server = .init(&in.interface, &out.interface);
-        answerSignIn(&http) catch {};
-    }
-}
-
-fn answerSignIn(http: *std.http.Server) !void {
-    var request = try http.receiveHead();
+fn answerSignIn(request: *std.http.Server.Request, _: *u32) !void {
     var target_buffer: [100]u8 = undefined;
     const target = try std.fmt.bufPrint(&target_buffer, "{s}", .{request.head.target});
     var seen_buffer: [1000]u8 = undefined;
@@ -1079,13 +1074,10 @@ fn answerSignIn(http: *std.http.Server) !void {
 test "forms that are posted sign in with cookies set by redirects" {
     const h = try Harness.init();
     defer h.deinit();
-    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
-    var serving = try io.concurrent(serveSignIn, .{&server});
-    defer {
-        serving.cancel(io);
-        server.deinit(io);
-    }
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
+    var site: Site = undefined;
+    try site.listen(answerSignIn);
+    defer site.stop();
+    const url = try site.url("/");
     defer gpa.free(url);
     try h.load(.{ .url = url });
     try h.expect("document.cookie", "script=1");
@@ -1105,11 +1097,7 @@ test "forms that are posted sign in with cookies set by redirects" {
         \\  const r = await fetch("/echo", { method: "POST", body: "x", headers: { "content-type": "a/b", cookie: "fake=1" }, credentials });
         \\  log.push(await r.text(), r.headers.get("set-cookie")); } log.push("done"); })()
     );
-    for (0..500) |_| {
-        try h.settle();
-        if (std.mem.eql(u8, try h.eval("log.at(-1)"), "done")) break;
-        try io.sleep(.fromMilliseconds(2), .awake);
-    }
+    try h.waitForLog();
     try h.expect("log.join()", "POST|a/b|from page|x,,POST|a/b|from page|script=1; session=2; form=; late=3|x,,done");
 }
 
@@ -1131,13 +1119,10 @@ test "joining numbers" {
 test "requests say what they are for" {
     const h = try Harness.init();
     defer h.deinit();
-    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
-    var serving = try io.concurrent(serveSignIn, .{&server});
-    defer {
-        serving.cancel(io);
-        server.deinit(io);
-    }
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/sec", .{server.socket.address.getPort()});
+    var site: Site = undefined;
+    try site.listen(answerSignIn);
+    defer site.stop();
+    const url = try site.url("/sec");
     defer gpa.free(url);
     try h.load(.{ .url = url });
     try h.expect("document.body.textContent", "none navigate document ?1");
@@ -1148,11 +1133,7 @@ test "requests say what they are for" {
         \\  await add("script", { src: "/sec1.js" }); await add("script", { src: "/sec2.js", type: "module" });
         \\  log.push((await add("iframe", { src: "/sec" })).contentDocument.body.textContent, "done"); })()
     );
-    for (0..500) |_| {
-        try h.settle();
-        if (std.mem.eql(u8, try h.eval("log.at(-1)"), "done")) break;
-        try io.sleep(.fromMilliseconds(2), .awake);
-    }
+    try h.waitForLog();
     try h.expect("log.join()", "same-origin cors empty,same-origin no-cors empty,same-origin no-cors script,same-origin cors script,same-origin navigate iframe,done");
     for ([_][]const u8{ "same-origin navigate document", "same-origin navigate document ?1" }, 0..) |wanted, i| {
         if (i == 1) h.engine.activated_at = h.engine.now();
@@ -1167,10 +1148,8 @@ test "requests say what they are for" {
 test "Web Crypto and interfaces that pages cannot construct" {
     const h = try Harness.init();
     defer h.deinit();
-    const code = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/crypto.js", gpa, .limited(1 << 20));
-    defer gpa.free(code);
     _ = try h.open("<p>x", 100, 100);
-    _ = try h.eval(code);
+    try evalFile(h, "testdata/crypto.js");
     try h.engine.checkpoint();
     try h.expect("log.join()", "a9993e364706816a,ba7816bf8f01cfea,cb00753f45a35e8b,ddaf35a193617aba,5bdcc146bf60754e,false,0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf,00000000000000000000000000000000,altered OperationError,64,true,false,export InvalidAccessError,wrong use InvalidAccessError,key TypeError,true,64,true,navigator TypeError,getter TypeError,screen TypeError,permission TypeError,[object Screen],0,geolocation,done");
 }
@@ -1178,26 +1157,9 @@ test "Web Crypto and interfaces that pages cannot construct" {
 test "WebGL draws like other browsers" {
     const h = try Harness.init();
     defer h.deinit();
-    const code = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/webgl.js", gpa, .limited(1 << 20));
-    defer gpa.free(code);
     _ = try h.open("<p>x", 100, 100);
-    _ = try h.eval(code);
+    try evalFile(h, "testdata/webgl.js");
     try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("webgl.txt"));
-}
-
-fn serveFiles(server: *std.Io.net.Server) void {
-    var count: u32 = 0;
-    while (true) {
-        const stream = server.accept(io) catch return;
-        defer stream.close(io);
-        var in: [4096]u8 = undefined;
-        var out: [4096]u8 = undefined;
-        var reader = stream.reader(io, &in);
-        var writer = stream.writer(io, &out);
-        var http: std.http.Server = .init(&reader.interface, &writer.interface);
-        var request = http.receiveHead() catch continue;
-        answerFile(&request, &count) catch continue;
-    }
 }
 
 fn answerFile(request: *std.http.Server.Request, count: *u32) !void {
@@ -1240,8 +1202,29 @@ pub const Site = struct {
     serving: std.Io.Future(void),
 
     pub fn start(s: *Site) !void {
+        return s.listen(answerFile);
+    }
+
+    /// Has each request answered by `answer`, which can count in the number that it is given.
+    fn listen(s: *Site, comptime answer: anytype) !void {
+        const serve = struct {
+            fn serve(server: *std.Io.net.Server) void {
+                var count: u32 = 0;
+                while (true) {
+                    const stream = server.accept(io) catch return;
+                    defer stream.close(io);
+                    var in: [4096]u8 = undefined;
+                    var out: [4096]u8 = undefined;
+                    var reader = stream.reader(io, &in);
+                    var writer = stream.writer(io, &out);
+                    var http: std.http.Server = .init(&reader.interface, &writer.interface);
+                    var request = http.receiveHead() catch continue;
+                    answer(&request, &count) catch continue;
+                }
+            }
+        }.serve;
         s.server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
-        s.serving = try io.concurrent(serveFiles, .{&s.server});
+        s.serving = try io.concurrent(serve, .{&s.server});
     }
 
     pub fn stop(s: *Site) void {
@@ -1254,11 +1237,15 @@ pub const Site = struct {
     }
 };
 
-fn runFile(h: *Harness, path: []const u8) !void {
+fn evalFile(h: *Harness, path: []const u8) !void {
     const code = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(code);
     _ = try h.eval(code);
-    try h.waitFor("String(log.at(-1))");
+}
+
+fn runFile(h: *Harness, path: []const u8) !void {
+    try evalFile(h, path);
+    try h.waitForLog();
 }
 
 test "site data is there after a restart" {
@@ -1288,9 +1275,7 @@ test "site data is there after a restart" {
         try h.engine.data.store.start(profile);
         try h.load(.{ .url = url });
         try runFile(h, "testdata/storage/read.js");
-        const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/storage/expected.txt", gpa, .limited(1 << 16));
-        defer gpa.free(wanted);
-        try h.expect("log.join(String.fromCharCode(10))", wanted);
+        try h.expectFile("log.join(String.fromCharCode(10))", "testdata/storage/expected.txt");
     }
     site.stop();
     is_serving = false;
@@ -1305,7 +1290,7 @@ fn readBody(h: *Harness, code: []const u8) ![]const u8 {
     const script = try std.fmt.allocPrint(gpa, "log = []; ({s}).then((r) => r.text()).then((t) => log.push(/seen = (\\d+)/.exec(t)[1]), (e) => log.push(e.name)).then(() => log.push('done'))", .{code});
     defer gpa.free(script);
     _ = try h.eval(script);
-    try h.waitFor("String(log.at(-1))");
+    try h.waitForLog();
     return h.eval("log[0]");
 }
 
@@ -1377,7 +1362,7 @@ test "Clear-Site-Data removes what it names" {
         try h.expect("localStorage.length + sessionStorage.length + document.cookie", "0");
         try std.testing.expectEqualStrings("3", try readBody(h, "fetch('/count/fresh')"));
         _ = try h.eval("setTimeout(() => {}); log = []; (async () => { log.push((await caches.keys()).length, (await indexedDB.databases()).length, (await navigator.serviceWorker.getRegistrations()).length); localStorage.after = 1; await caches.open('after'); })().catch((e) => log.push(e.stack)).then(() => log.push('done'))");
-        try h.waitFor("String(log.at(-1))");
+        try h.waitForLog();
         try h.expect("log.join()", "0,0,0,done");
     }
     const h = try Harness.init();
@@ -1385,7 +1370,7 @@ test "Clear-Site-Data removes what it names" {
     try h.engine.data.store.start(profile);
     try h.load(.{ .url = url });
     _ = try h.eval("setTimeout(() => {}); var log = []; (async () => { log.push(Object.keys(localStorage), await caches.keys(), (await indexedDB.databases()).length, (await navigator.serviceWorker.getRegistrations()).length, 'done'); })()");
-    try h.waitFor("String(log.at(-1))");
+    try h.waitForLog();
     try h.expect("log.join()", "after,after,0,0,done");
 }
 
@@ -1432,24 +1417,15 @@ test "stored values survive, in order, and damage to them is harmless" {
 test "service workers behave like in other browsers" {
     const h = try Harness.init();
     defer h.deinit();
-    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
-    var serving = try io.concurrent(serveFiles, .{&server});
+    var site: Site = undefined;
+    try site.start();
     var is_serving = true;
-    defer if (is_serving) {
-        serving.cancel(io);
-        server.deinit(io);
-    };
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/app/index.html", .{server.socket.address.getPort()});
+    defer if (is_serving) site.stop();
+    const url = try site.url("/app/index.html");
     defer gpa.free(url);
     try h.load(.{ .url = url });
-    for (0..4000) |_| {
-        try h.settle();
-        if (std.mem.eql(u8, try h.eval("String(log.at(-1))"), "done")) break;
-        try io.sleep(.fromMilliseconds(2), .awake);
-    }
-    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/workers/app/expected.txt", gpa, .limited(1 << 16));
-    defer gpa.free(wanted);
-    try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
+    try h.waitForLog();
+    try h.expectFile("log.map(String).join(String.fromCharCode(10))", "testdata/workers/app/expected.txt");
 
     _ = try h.eval(
         \\var tried = []; (async () => {
@@ -1463,15 +1439,10 @@ test "service workers behave like in other browsers" {
         \\  for (const u of ["file", "forged", "headers"]) { const x = await frame("../hostile/" + u); await wait(); try { tried.push(u + " " + x.contentDocument?.title); } catch (e) { tried.push(e.name); } }
         \\})().catch((e) => tried.push(e.stack)).then(() => tried.push("done"))
     );
-    for (0..2000) |_| {
-        try h.settle();
-        if (std.mem.eql(u8, try h.eval("String(tried.at(-1))"), "done")) break;
-        try io.sleep(.fromMilliseconds(2), .awake);
-    }
+    try h.waitFor("String(tried.at(-1))");
     try h.expect("tried.join()", "nothing seen,TypeError,file Cannot load page,forged Cannot load page,headers TypeError,headers ,done");
 
-    serving.cancel(io);
-    server.deinit(io);
+    site.stop();
     is_serving = false;
     const offline = try std.mem.replaceOwned(u8, gpa, url, "index.html", "offline");
     defer gpa.free(offline);
@@ -1484,21 +1455,14 @@ test "service workers behave like in other browsers" {
 test "workers behave like in other browsers" {
     const h = try Harness.init();
     defer h.deinit();
-    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
-    defer server.deinit(io);
-    var serving = try io.concurrent(serveFiles, .{&server});
-    defer serving.cancel(io);
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/own/index.html", .{server.socket.address.getPort()});
+    var site: Site = undefined;
+    try site.start();
+    defer site.stop();
+    const url = try site.url("/own/index.html");
     defer gpa.free(url);
     try h.load(.{ .url = url });
-    for (0..4000) |_| {
-        try h.settle();
-        if (std.mem.eql(u8, try h.eval("String(log.at(-1))"), "done")) break;
-        try io.sleep(.fromMilliseconds(2), .awake);
-    }
-    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/workers/own/expected.txt", gpa, .limited(1 << 16));
-    defer gpa.free(wanted);
-    try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
+    try h.waitForLog();
+    try h.expectFile("log.map(String).join(String.fromCharCode(10))", "testdata/workers/own/expected.txt");
 
     try std.testing.expect(h.engine.threads.children.items.len > 0);
     try h.load(.{ .url = "data:text/html,<p>x" });
@@ -1514,20 +1478,17 @@ test "workers behave like in other browsers" {
 test "web fonts load and behave like in other browsers" {
     const h = try Harness.init();
     defer h.deinit();
-    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
-    defer server.deinit(io);
-    var serving = try io.concurrent(serveFiles, .{&server});
-    defer serving.cancel(io);
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/fonts/", .{server.socket.address.getPort()});
+    var site: Site = undefined;
+    try site.start();
+    defer site.stop();
+    const url = try site.url("/fonts/");
     defer gpa.free(url);
     try h.load(.{ .url = url });
-    try h.waitFor("String(log.at(-1))");
-    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/fonts/expected.txt", gpa, .limited(1 << 16));
-    defer gpa.free(wanted);
-    try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
+    try h.waitForLog();
+    try h.expectFile("log.map(String).join(String.fromCharCode(10))", "testdata/fonts/expected.txt");
 
     _ = try h.eval("log = []; new FontFace('Far', `url(http://localhost:${location.port}/fonts/inter.woff2)`).load().then(() => 'read', (e) => e.name).then((x) => log.push(x, 'done'))");
-    try h.waitFor("String(log.at(-1))");
+    try h.waitForLog();
     try h.expect("log.join()", "NetworkError,done");
 }
 
@@ -1563,43 +1524,22 @@ test "WebGL draws the same on many threads as on one" {
 test "WebGL 2 draws like other browsers" {
     const h = try Harness.init();
     defer h.deinit();
-    const code = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/webgl2.js", gpa, .limited(1 << 20));
-    defer gpa.free(code);
     _ = try h.open("<p>x", 100, 100);
-    _ = try h.eval(code);
+    try evalFile(h, "testdata/webgl2.js");
     try h.expect("log.map(String).join(String.fromCharCode(10))", @embedFile("webgl2.txt"));
 }
 
 test "IndexedDB" {
     const h = try Harness.init();
     defer h.deinit();
-    const code = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/indexeddb.js", gpa, .limited(1 << 20));
-    defer gpa.free(code);
     try h.load(.{ .url = "file:///dev/null" });
-    _ = try h.eval(code);
+    try evalFile(h, "testdata/indexeddb.js");
     try h.engine.checkpoint();
-    for (0..2000) |_| {
-        try h.settle();
-        if (std.mem.eql(u8, try h.eval("String(log.at(-1))"), "done")) break;
-    }
+    try h.waitForLog();
     try h.expect("log.join()", "upgrade 0 2,2,people+plain,1,2,10,11,duplicate ConstraintError,unique ConstraintError,no key DataError,function DataCloneError,-1|7|date or bytes|a|b|date or bytes|date or bytes|1,a,complete,5,4,2,1+2,,readonly ReadOnlyError,Al:2 Bo:1 Bo:10 Cy:11,Al:2 Bo:1 Cy:11,Cy:11 Bo:10 Bo:1 Al:2,Cy:11 Bo:1 Al:2,1:1 10:10,2:2 10:10,finished TransactionInactiveError,abort,4,abort,ConstraintError,1Bo!+10Bo!+11Cy!,wrote+read 2,old version VersionError,asked 2 3,aborted upgrade AbortError,2,true,1,1,done");
 }
 
-fn serveCors(server: *std.Io.net.Server) void {
-    while (true) {
-        const stream = server.accept(io) catch return;
-        defer stream.close(io);
-        var in_buffer: [4096]u8 = undefined;
-        var out_buffer: [4096]u8 = undefined;
-        var in = stream.reader(io, &in_buffer);
-        var out = stream.writer(io, &out_buffer);
-        var http: std.http.Server = .init(&in.interface, &out.interface);
-        answerCors(&http) catch {};
-    }
-}
-
-fn answerCors(http: *std.http.Server) !void {
-    var request = try http.receiveHead();
+fn answerCors(request: *std.http.Server.Request, _: *u32) !void {
     var target_buffer: [100]u8 = undefined;
     const target = try std.fmt.bufPrint(&target_buffer, "{s}", .{request.head.target});
     const method = request.head.method;
@@ -1643,17 +1583,10 @@ fn answerCors(http: *std.http.Server) !void {
 test "requests to other origins ask first" {
     const h = try Harness.init();
     defer h.deinit();
-    var servers: [2]std.Io.net.Server = undefined;
-    var serving: [2]std.Io.Future(void) = undefined;
-    for (&servers, &serving) |*server, *future| {
-        server.* = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
-        future.* = try io.concurrent(serveCors, .{server});
-    }
-    defer for (&servers, &serving) |*server, *future| {
-        future.cancel(io);
-        server.deinit(io);
-    };
-    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/", .{servers[0].socket.address.getPort()});
+    var sites: [2]Site = undefined;
+    for (&sites) |*site| try site.listen(answerCors);
+    defer for (&sites) |*site| site.stop();
+    const url = try sites[0].url("/");
     defer gpa.free(url);
     try h.load(.{ .url = url });
     const code = try std.fmt.allocPrint(gpa,
@@ -1663,14 +1596,10 @@ test "requests to other origins ask first" {
         \\  await ask("/sorted", {{ headers: {{ "X-B": "1", "x-a": "2" }} }}); await ask("/", {{ headers: {{ "x-c": "1" }} }}); await ask("/", {{ headers: {{ "content-type": "application/json" }} }});
         \\  await ask("/", {{ method: "PUT", credentials: "include" }}); await ask("/named", {{ method: "PUT", credentials: "include" }}); await ask("/", {{ mode: "same-origin" }});
         \\  log.push("done"); }})()
-    , .{servers[1].socket.address.getPort()});
+    , .{sites[1].server.socket.address.getPort()});
     defer gpa.free(code);
     _ = try h.eval(code);
-    for (0..1000) |_| {
-        try h.settle();
-        if (std.mem.eql(u8, try h.eval("log.at(-1)"), "done")) break;
-        try io.sleep(.fromMilliseconds(2), .awake);
-    }
+    try h.waitForLog();
     try h.expect("log.join()", "GET,TypeError,PUT,TypeError,GET,TypeError,TypeError,TypeError,PUT,TypeError,done");
 }
 
@@ -1729,10 +1658,8 @@ test "web sockets and event streams behave like in other browsers" {
     const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/index.html", .{server.port()});
     defer gpa.free(url);
     try h.load(.{ .url = url });
-    try h.waitFor("String(log.at(-1))");
-    const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/sockets/expected.txt", gpa, .limited(1 << 18));
-    defer gpa.free(wanted);
-    try h.expect("log.map(String).join(String.fromCharCode(10))", wanted);
+    try h.waitForLog();
+    try h.expectFile("log.map(String).join(String.fromCharCode(10))", "testdata/sockets/expected.txt");
 }
 
 fn waitForSocketServer(h: ?*Harness, server: *SocketServer, wanted: []const u8) !void {
@@ -1768,7 +1695,7 @@ test "web sockets are limited, and close when their page goes away" {
         \\var log = [], watch = (s) => new Promise((r) => { s.onerror = () => log.push("error"); s.onclose = (e) => { log.push(e.code, e.wasClean); r(); }; });
         \\const huge = new WebSocket("/huge"); watch(huge).then(() => log.push("done"));
     );
-    try h.waitFor("String(log.at(-1))");
+    try h.waitForLog();
     try h.expect("log.join()", "error,1006,false,done");
     try waitForSocketServer(h, &server, "88:03f1 end");
 
@@ -1776,7 +1703,7 @@ test "web sockets are limited, and close when their page goes away" {
         \\log = []; const many = Array.from({ length: 300 }, () => new WebSocket("/raw")); let refused = 0, opened = 0;
         \\for (const x of many) { x.onclose = () => refused++; x.onopen = () => { if (++opened === 254) log.push("done"); }; }
     );
-    try h.waitFor("String(log.at(-1))");
+    try h.waitForLog();
     try h.expect("[opened, refused].join()", "254,46");
     _ = try h.eval("for (const x of many) x.close(); s.close(3000)");
     try h.waitFor("s.readyState === 3 && many.every((x) => x.readyState === 3) ? 'done' : ''");
@@ -1885,7 +1812,7 @@ test "a frame from another site cannot reach into the page, nor the page into it
     const url = try site.url("/frames/");
     defer gpa.free(url);
     try h.load(.{ .url = url });
-    try h.waitFor("String(log.at(-1))");
+    try h.waitForLog();
     const wanted = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/workers/frames/expected.txt", gpa, .limited(1 << 16));
     defer gpa.free(wanted);
     try h.expect("log.join('\\n')", std.mem.trimEnd(u8, wanted, "\n"));

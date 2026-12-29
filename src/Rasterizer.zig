@@ -11,7 +11,6 @@ pub const Mask = struct {
     width: u32 = 0,
     height: u32 = 0,
     coverage: []const u8 = "",
-    paired: []const bool = &.{},
 
     pub fn at(m: Mask, x: i32, y: i32) u8 {
         const column = x - m.left;
@@ -22,7 +21,6 @@ pub const Mask = struct {
 
     pub fn deinit(m: Mask, gpa: Allocator) void {
         gpa.free(m.coverage);
-        gpa.free(m.paired);
     }
 };
 
@@ -30,7 +28,7 @@ pub const Bounds = @import("Canvas.zig").Rect;
 
 const limit = 16000;
 
-pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Bounds, _: ?Bounds) Allocator.Error!Mask {
+pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Bounds) Allocator.Error!Mask {
     if (path.points.items.len < 2) return .{};
     var min: Path.Point = @splat(std.math.inf(f32));
     var max: Path.Point = @splat(-std.math.inf(f32));
@@ -41,17 +39,13 @@ pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Boun
         max[0] = @max(max[0], p[0]);
         max[1] = @max(max[1], p[1]);
     }
-    const left: i32 = @intFromFloat(@floor(min[0]));
-    const top: i32 = @intFromFloat(@floor(min[1]));
-    const right: i32 = @intFromFloat(@ceil(max[0]));
-    const bottom: i32 = @intFromFloat(@ceil(max[1]));
-    const out: Bounds = .{
-        .left = @max(left, clip.left),
-        .top = @max(top, clip.top),
-        .right = @min(right, clip.right),
-        .bottom = @min(bottom, clip.bottom),
-    };
-    if (out.left >= out.right or out.top >= out.bottom) return .{};
+    const out = clip.intersect(.{
+        .left = @intFromFloat(@floor(min[0])),
+        .top = @intFromFloat(@floor(min[1])),
+        .right = @intFromFloat(@ceil(max[0])),
+        .bottom = @intFromFloat(@ceil(max[1])),
+    });
+    if (out.isEmpty()) return .{};
 
     const width: usize = @intCast(out.right - out.left);
     const height: usize = @intCast(out.bottom - out.top);
@@ -411,7 +405,7 @@ test "coverage equals area" {
     try p.moveTo(.{ 0, 0 });
     try p.lineTo(.{ 4, 0 });
     try p.lineTo(.{ 0, 4 });
-    const m = try render(gpa, &p, .nonzero, everything, null);
+    const m = try render(gpa, &p, .nonzero, everything);
     defer m.deinit(gpa);
     try std.testing.expectEqual([2]u32{ 4, 4 }, .{ m.width, m.height });
     for (0..4) |y| for (0..4) |x| {
@@ -441,7 +435,7 @@ test "random shapes stay within bounds" {
                 else => try p.cubicTo(point(random, size), point(random, size), point(random, size)),
             };
         }
-        const m = try render(gpa, &p, if (round % 3 == 0) .evenodd else .nonzero, .{ .left = 0, .top = 0, .right = 300, .bottom = 300 }, null);
+        const m = try render(gpa, &p, if (round % 3 == 0) .evenodd else .nonzero, .{ .left = 0, .top = 0, .right = 300, .bottom = 300 });
         m.deinit(gpa);
     }
 }

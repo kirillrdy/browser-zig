@@ -47,7 +47,6 @@ reader: Reader,
 output: *Writer,
 writer: Writer,
 
-alert: ?tls.Alert = null,
 read_err: ?ReadError = null,
 tls_version: tls.ProtocolVersion,
 read_seq: u64,
@@ -56,8 +55,6 @@ received_close_notify: bool,
 allow_truncation_attacks: bool,
 is_http2: bool,
 application_cipher: tls.ApplicationCipher,
-
-ssl_key_log: ?*SslKeyLog,
 
 pub const ReadError = error{
     TlsAlert,
@@ -71,49 +68,22 @@ pub const ReadError = error{
     TlsSequenceOverflow,
 };
 
-pub const SslKeyLog = struct {
-    client_key_seq: u64,
-    server_key_seq: u64,
-    client_random: [32]u8,
-    writer: *Writer,
-
-    fn clientCounter(key_log: *@This()) u64 {
-        defer key_log.client_key_seq += 1;
-        return key_log.client_key_seq;
-    }
-
-    fn serverCounter(key_log: *@This()) u64 {
-        defer key_log.server_key_seq += 1;
-        return key_log.server_key_seq;
-    }
-};
-
 pub const min_buffer_len = tls.max_ciphertext_record_len;
 
 pub const Options = struct {
-    host: union(enum) {
-        no_verification,
-        explicit: []const u8,
-    },
-    ca: union(enum) {
-        no_verification,
-        self_signed,
-        bundle: struct {
-            gpa: std.mem.Allocator,
-            io: std.Io,
-            lock: *std.Io.RwLock,
-            bundle: *Certificate.Bundle,
-        },
+    host: []const u8,
+    ca: struct {
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        lock: *std.Io.RwLock,
+        bundle: *Certificate.Bundle,
     },
     write_buffer: []u8,
     read_buffer: []u8,
     entropy: *const [entropy_len]u8,
     realtime_now: std.Io.Timestamp,
     offers_http2: bool = true,
-
-    ssl_key_log: ?*SslKeyLog = null,
     allow_truncation_attacks: bool = false,
-    alert: ?*tls.Alert = null,
 
     pub const entropy_len = 240;
 };
@@ -167,14 +137,10 @@ pub const InitError = error{
 
 pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client {
     assert(input.buffer.len >= min_buffer_len);
-    const host = switch (options.host) {
-        .no_verification => "",
-        .explicit => |host| host,
-    };
+    const host = options.host;
     const host_len: u16 = @intCast(host.len);
 
     const client_hello_rand = options.entropy[0..32].*;
-    var key_seq: u64 = 0;
     var server_hello_rand: [32]u8 = undefined;
     const legacy_session_id = options.entropy[32..64].*;
 
@@ -223,13 +189,9 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         int(u16, 1 + 2 + host_len) ++ // server_name_list byte count
         .{0x00} ++ // name_type
         int(u16, host_len);
-    const server_name_extension_len = switch (options.host) {
-        .no_verification => 0,
-        .explicit => server_name_extension.len + host_len,
-    };
 
     const extensions_header =
-        int(u16, @intCast(extensions_payload.len + server_name_extension_len)) ++
+        int(u16, @intCast(extensions_payload.len + server_name_extension.len + host_len)) ++
         extensions_payload ++
         server_name_extension;
 
@@ -242,20 +204,16 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         extensions_header;
 
     const out_handshake = .{@backingInt(tls.HandshakeType.client_hello)} ++
-        int(u24, @intCast(client_hello.len - server_name_extension.len + server_name_extension_len)) ++
+        int(u24, @intCast(client_hello.len + host_len)) ++
         client_hello;
 
-    const cleartext_header_buf = .{@backingInt(tls.ContentType.handshake)} ++
+    const cleartext_header = .{@backingInt(tls.ContentType.handshake)} ++
         int(u16, @backingInt(tls.ProtocolVersion.tls_1_0)) ++
-        int(u16, @intCast(out_handshake.len - server_name_extension.len + server_name_extension_len)) ++
+        int(u16, @intCast(out_handshake.len + host_len)) ++
         out_handshake;
-    const cleartext_header = switch (options.host) {
-        .no_verification => cleartext_header_buf[0 .. cleartext_header_buf.len - server_name_extension.len],
-        .explicit => &cleartext_header_buf,
-    };
 
     {
-        var iovecs: [2][]const u8 = .{ cleartext_header, host };
+        var iovecs: [2][]const u8 = .{ &cleartext_header, host };
         try output.writeVecAll(iovecs[0..if (host.len == 0) 1 else 2]);
         try output.flush();
     }
@@ -381,10 +339,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         switch (ct) {
             .alert => {
                 ctd.ensure(2) catch continue :fragment;
-                if (options.alert) |a| a.* = .{
-                    .level = ctd.decode(tls.Alert.Level),
-                    .description = ctd.decode(tls.Alert.Description),
-                };
                 return error.TlsAlert;
             },
             .change_cipher_spec => {
@@ -498,12 +452,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                         pv.master_secret = P.Hkdf.extract(&ap_derived_secret, &zeroes);
                                         const client_secret = hkdfExpandLabel(P.Hkdf, pv.handshake_secret, "c hs traffic", &hello_hash, P.Hash.digest_length);
                                         const server_secret = hkdfExpandLabel(P.Hkdf, pv.handshake_secret, "s hs traffic", &hello_hash, P.Hash.digest_length);
-                                        if (options.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
-                                            .client_random = &client_hello_rand,
-                                        }, .{
-                                            .SERVER_HANDSHAKE_TRAFFIC_SECRET = &server_secret,
-                                            .CLIENT_HANDSHAKE_TRAFFIC_SECRET = &client_secret,
-                                        });
                                         pv.client_finished_key = hkdfExpandLabel(P.Hkdf, client_secret, "finished", "", P.Hmac.key_length);
                                         pv.server_finished_key = hkdfExpandLabel(P.Hkdf, server_secret, "finished", "", P.Hmac.key_length);
                                         pv.client_handshake_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length);
@@ -587,37 +535,23 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             };
                             const subject = try subject_cert.parse();
                             if (cert_index == 0) {
-                                switch (options.host) {
-                                    .no_verification => {},
-                                    .explicit => try subject.verifyHostName(host),
-                                }
-
+                                try subject.verifyHostName(host);
                                 try main_cert_pub_key.init(subject.pub_key_algo, subject.pubKey());
                             } else {
                                 try prev_cert.verify(subject, now_sec);
                             }
 
-                            switch (options.ca) {
-                                .no_verification => {
-                                    handshake_state = .trust_chain_established;
-                                    break :cert;
-                                },
-                                .self_signed => {
-                                    try subject.verify(subject, now_sec);
-                                    handshake_state = .trust_chain_established;
-                                    break :cert;
-                                },
-                                .bundle => |ca| if (verify: {
-                                    try ca.lock.lockShared(ca.io);
-                                    defer ca.lock.unlockShared(ca.io);
-                                    break :verify ca.bundle.verify(subject, now_sec);
-                                }) {
-                                    handshake_state = .trust_chain_established;
-                                    break :cert;
-                                } else |err| switch (err) {
-                                    error.CertificateIssuerNotFound => {},
-                                    else => |e| return e,
-                                },
+                            const ca = options.ca;
+                            if (verify: {
+                                try ca.lock.lockShared(ca.io);
+                                defer ca.lock.unlockShared(ca.io);
+                                break :verify ca.bundle.verify(subject, now_sec);
+                            }) {
+                                handshake_state = .trust_chain_established;
+                                break :cert;
+                            } else |err| switch (err) {
+                                error.CertificateIssuerNotFound => {},
+                                else => |e| return e,
                             }
 
                             prev_cert = subject;
@@ -701,11 +635,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                     &client_hello_rand,
                                     &server_hello_rand,
                                 }, 48);
-                                if (options.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
-                                    .client_random = &client_hello_rand,
-                                }, .{
-                                    .CLIENT_RANDOM = &master_secret,
-                                });
                                 const key_block = hmacExpandLabel(
                                     P.Hmac,
                                     &master_secret,
@@ -826,14 +755,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
 
                                     const client_secret = hkdfExpandLabel(P.Hkdf, pv.master_secret, "c ap traffic", &handshake_hash, P.Hash.digest_length);
                                     const server_secret = hkdfExpandLabel(P.Hkdf, pv.master_secret, "s ap traffic", &handshake_hash, P.Hash.digest_length);
-                                    if (options.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
-                                        .counter = key_seq,
-                                        .client_random = &client_hello_rand,
-                                    }, .{
-                                        .SERVER_TRAFFIC_SECRET = &server_secret,
-                                        .CLIENT_TRAFFIC_SECRET = &client_secret,
-                                    });
-                                    key_seq += 1;
                                     break :app_cipher @unionInit(tls.ApplicationCipher, @tagName(tag), .{ .tls_1_3 = .{
                                         .client_secret = client_secret,
                                         .server_secret = server_secret,
@@ -852,12 +773,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 },
                                 else => unreachable,
                             },
-                        };
-                        if (options.ssl_key_log) |ssl_key_log| ssl_key_log.* = .{
-                            .client_key_seq = key_seq,
-                            .server_key_seq = key_seq,
-                            .client_random = client_hello_rand,
-                            .writer = ssl_key_log.writer,
                         };
                         return .{
                             .input = input,
@@ -893,7 +808,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             .allow_truncation_attacks = options.allow_truncation_attacks,
                             .is_http2 = is_http2,
                             .application_cipher = app_cipher,
-                            .ssl_key_log = options.ssl_key_log,
                         };
                     },
                     else => return error.TlsUnexpectedMessage,
@@ -925,20 +839,20 @@ fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize 
     done: {
         {
             const buf = w.buffered();
-            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
+            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf);
             total_clear += prepared.cleartext_len;
             ciphertext_end += prepared.ciphertext_end;
             if (prepared.cleartext_len < buf.len) break :done;
         }
         for (data[0 .. data.len - 1]) |buf| {
-            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
+            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf);
             total_clear += prepared.cleartext_len;
             ciphertext_end += prepared.ciphertext_end;
             if (prepared.cleartext_len < buf.len) break :done;
         }
         const buf = data[data.len - 1];
         for (0..splat) |_| {
-            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf, .application_data);
+            const prepared = prepareCiphertextRecord(c, ciphertext_buf[ciphertext_end..], buf);
             total_clear += prepared.cleartext_len;
             ciphertext_end += prepared.ciphertext_end;
             if (prepared.cleartext_len < buf.len) break :done;
@@ -952,24 +866,15 @@ fn flush(w: *Writer) Writer.Error!void {
     const c: *Client = @alignCast(@fieldParentPtr("writer", w));
     const output = c.output;
     const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
-    const prepared = prepareCiphertextRecord(c, ciphertext_buf, w.buffered(), .application_data);
+    const prepared = prepareCiphertextRecord(c, ciphertext_buf, w.buffered());
     output.advance(prepared.ciphertext_end);
     w.end = 0;
-}
-
-pub fn end(c: *Client) Writer.Error!void {
-    try flush(&c.writer);
-    const output = c.output;
-    const ciphertext_buf = try output.writableSliceGreedy(min_buffer_len);
-    const prepared = prepareCiphertextRecord(c, ciphertext_buf, &tls.close_notify_alert, .alert);
-    output.advance(prepared.ciphertext_end);
 }
 
 fn prepareCiphertextRecord(
     c: *Client,
     ciphertext_buf: []u8,
     bytes: []const u8,
-    inner_content_type: tls.ContentType,
 ) struct {
     ciphertext_end: usize,
     cleartext_len: usize,
@@ -995,7 +900,7 @@ fn prepareCiphertextRecord(
                     };
 
                     @memcpy(cleartext_buf[0..encrypted_content_len], bytes[bytes_i..][0..encrypted_content_len]);
-                    cleartext_buf[encrypted_content_len] = @backingInt(inner_content_type);
+                    cleartext_buf[encrypted_content_len] = @backingInt(tls.ContentType.application_data);
                     bytes_i += encrypted_content_len;
                     const ciphertext_len = encrypted_content_len + 1;
                     const cleartext = cleartext_buf[0..ciphertext_len];
@@ -1040,7 +945,7 @@ fn prepareCiphertextRecord(
 
                     const record_header = ciphertext_buf[ciphertext_end..][0..tls.record_header_len];
                     ciphertext_end += tls.record_header_len;
-                    record_header.* = .{@backingInt(inner_content_type)} ++
+                    record_header.* = .{@backingInt(tls.ContentType.application_data)} ++
                         int(u16, @backingInt(tls.ProtocolVersion.tls_1_2)) ++
                         int(u16, P.record_iv_length + message_len + P.mac_length);
                     const ad = mem.toBytes(big(c.write_seq)) ++ record_header[0 .. 1 + 2] ++ int(u16, message_len);
@@ -1170,11 +1075,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
     switch (inner_ct) {
         .alert => {
             if (cleartext.len != 2) return failRead(c, error.TlsDecodeError);
-            const alert: tls.Alert = .{
-                .level = @fromBackingInt(@intCast(cleartext[0])),
-                .description = @fromBackingInt(@intCast(cleartext[1])),
-            };
-            switch (alert.description) {
+            switch (@as(tls.Alert.Description, @fromBackingInt(@intCast(cleartext[1])))) {
                 .close_notify => {
                     c.received_close_notify = true;
                     return 0;
@@ -1182,10 +1083,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                 .user_canceled => {
                     return failRead(c, error.TlsUnexpectedMessage);
                 },
-                else => {
-                    c.alert = alert;
-                    return failRead(c, error.TlsAlert);
-                },
+                else => return failRead(c, error.TlsAlert),
             }
         },
         .handshake => {
@@ -1209,12 +1107,6 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                                 const pv = &p.tls_1_3;
                                 const P = @TypeOf(p.*);
                                 const server_secret = hkdfExpandLabel(P.Hkdf, pv.server_secret, "traffic upd", "", P.Hash.digest_length);
-                                if (c.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
-                                    .counter = key_log.serverCounter(),
-                                    .client_random = &key_log.client_random,
-                                }, .{
-                                    .SERVER_TRAFFIC_SECRET = &server_secret,
-                                });
                                 pv.server_secret = server_secret;
                                 pv.server_key = hkdfExpandLabel(P.Hkdf, server_secret, "key", "", P.AEAD.key_length);
                                 pv.server_iv = hkdfExpandLabel(P.Hkdf, server_secret, "iv", "", P.AEAD.nonce_length);
@@ -1255,15 +1147,6 @@ fn rebase(r: *Reader, capacity: usize) void {
 fn failRead(c: *Client, err: ReadError) error{ReadFailed} {
     c.read_err = err;
     return error.ReadFailed;
-}
-
-fn logSecrets(w: *Writer, context: anytype, secrets: anytype) void {
-    inline for (@typeInfo(@TypeOf(secrets)).@"struct".field_names) |field_name| w.print("{s}" ++
-        (if (@hasField(@TypeOf(context), "counter")) "_{d}" else "") ++ " {x} {x}\n", .{field_name} ++
-        (if (@hasField(@TypeOf(context), "counter")) .{context.counter} else .{}) ++ .{
-        context.client_random,
-        @field(secrets, field_name),
-    }) catch {};
 }
 
 fn big(x: anytype) @TypeOf(x) {
@@ -1524,26 +1407,24 @@ const CertificatePublicKey = struct {
 };
 
 fn tryDownloadRootCert(chain: *Certificate.Chain, options: *const Options) !void {
-    if (Certificate.Chain != void) switch (options.ca) {
-        else => {},
-        .bundle => |ca| {
-            chain.verify(options.realtime_now) catch |err| switch (err) {
-                error.Unexpected => return error.TlsCertificateNotVerified,
-                else => |e| return e,
-            };
-            var bundle: Certificate.Bundle = .empty;
-            defer bundle.deinit(ca.gpa);
-            if (bundle.rescan(ca.gpa, ca.io, options.realtime_now)) {
-                try ca.lock.lock(ca.io);
-                defer ca.lock.unlock(ca.io);
-                std.mem.swap(Certificate.Bundle, ca.bundle, &bundle);
-            } else |err| switch (err) {
-                error.Canceled => |e| return e,
-                else => {},
-            }
-            return; // the os has verified the certificate for us
-        },
-    };
+    if (Certificate.Chain != void) {
+        const ca = options.ca;
+        chain.verify(options.realtime_now) catch |err| switch (err) {
+            error.Unexpected => return error.TlsCertificateNotVerified,
+            else => |e| return e,
+        };
+        var bundle: Certificate.Bundle = .empty;
+        defer bundle.deinit(ca.gpa);
+        if (bundle.rescan(ca.gpa, ca.io, options.realtime_now)) {
+            try ca.lock.lock(ca.io);
+            defer ca.lock.unlock(ca.io);
+            std.mem.swap(Certificate.Bundle, ca.bundle, &bundle);
+        } else |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => {},
+        }
+        return; // the os has verified the certificate for us
+    }
     return error.TlsCertificateNotVerified;
 }
 
@@ -1590,7 +1471,6 @@ fn testReadError(input_buf: []const u8, tls_version: tls.ProtocolVersion, cipher
         .allow_truncation_attacks = false,
         .is_http2 = false,
         .application_cipher = cipher,
-        .ssl_key_log = null,
     };
     var w: Writer = .failing;
     std.testing.expectError(error.ReadFailed, c.reader.stream(&w, .unlimited)) catch

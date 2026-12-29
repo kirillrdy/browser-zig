@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const number = @import("number.zig");
 
 const Lexer = @This();
 
@@ -222,10 +223,7 @@ fn scanIdentifier(l: *Lexer) Error!void {
 fn spaceHere(l: *Lexer) bool {
     const len = std.unicode.utf8ByteSequenceLength(l.source[l.pos]) catch return false;
     if (l.pos + len > l.source.len) return false;
-    return switch (std.unicode.utf8Decode(l.source[l.pos..][0..len]) catch return false) {
-        0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
-        else => false,
-    };
+    return number.isSpace(std.unicode.utf8Decode(l.source[l.pos..][0..len]) catch return false);
 }
 
 fn scanEscapedIdentifier(l: *Lexer, start: usize) Error!void {
@@ -292,13 +290,7 @@ fn scanNumber(l: *Lexer) Error!void {
     l.token.tag = .number;
     const start = l.pos;
     if (l.source[l.pos] == '0') {
-        const base: u8 = switch (l.peek(1)) {
-            'x', 'X' => 16,
-            'o', 'O' => 8,
-            'b', 'B' => 2,
-            else => 10,
-        };
-        if (base != 10) {
+        if (radixOf(l.peek(1))) |base| {
             l.pos += 2;
             const digits = l.pos;
             var value: f64 = 0;
@@ -343,6 +335,16 @@ fn scanNumber(l: *Lexer) Error!void {
     const text = try l.withoutSeparators(l.source[start..l.pos]);
     l.token.number = std.fmt.parseFloat(f64, text) catch return l.fail("Invalid number");
     return l.checkAfterNumber();
+}
+
+/// The base that a `0` followed by `letter` stands for.
+pub fn radixOf(letter: u8) ?u8 {
+    return switch (letter) {
+        'x', 'X' => 16,
+        'o', 'O' => 8,
+        'b', 'B' => 2,
+        else => null,
+    };
 }
 
 pub fn parseRadix(digits: []const u8, base: u8) f64 {

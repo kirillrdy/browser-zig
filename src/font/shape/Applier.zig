@@ -3,6 +3,7 @@ const std = @import("std");
 const Table = @import("../TrueType.zig").Table;
 const Buffer = @import("Buffer.zig");
 const Tables = @import("Tables.zig");
+const Plan = @import("Plan.zig");
 const Info = Buffer.Info;
 const Lookup = Tables.Lookup;
 const coverage = Tables.coverage;
@@ -29,27 +30,19 @@ places: [most]usize = undefined,
 const most = 64;
 const Error = Buffer.Error;
 
-pub const Options = struct {
-    mask: u32,
-    joins_non_joiner: bool = true,
-    joins_joiner: bool = true,
-    per_syllable: bool = false,
-    random: bool = false,
-};
-
 pub fn refresh(a: *Applier) void {
     a.digest = .{};
     for (a.b.info.items) |i| a.digest.add(i.code);
 }
 
-pub fn run(a: *Applier, index: usize, options: Options) Error!void {
-    const lookup = try a.lookupAt(index) orelse return;
+pub fn run(a: *Applier, l: *const Plan.Lookup) Error!void {
+    const lookup = try a.lookupAt(l.index) orelse return;
     if (!lookup.digest.mayMeet(&a.digest)) return;
-    a.mask = options.mask;
-    a.joins_non_joiner = options.joins_non_joiner;
-    a.joins_joiner = options.joins_joiner;
-    a.per_syllable = options.per_syllable;
-    a.random = options.random;
+    a.mask = l.mask;
+    a.joins_non_joiner = l.joins_non_joiner;
+    a.joins_joiner = l.joins_joiner;
+    a.per_syllable = l.per_syllable;
+    a.random = l.random;
     a.last_base = null;
     a.base_until = 0;
     try a.runLookup(lookup);

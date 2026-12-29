@@ -7,8 +7,7 @@ const tables = @import("tables.zig");
 
 pub fn run(in: *const Picture, out: *const Picture, columns: usize, from: usize, to: usize) void {
     for (in.planes[0..in.count], out.planes[0..in.count], 0..) |*source, *target, i| {
-        const half_x: u1 = if (i > 0) in.half_x else 0;
-        const half_y: u1 = if (i > 0) in.half_y else 0;
+        const half_x, const half_y = in.halves(i);
         const limit = (columns * 4 >> half_x) - 1;
         const end = @min(target.height, to >> half_y);
         for (from >> half_y..@max(end, from >> half_y)) |y| scaleRow(source.at(0, y), source.width, target.row(y), limit, (@as(i32, 1) << in.depth) - 1);

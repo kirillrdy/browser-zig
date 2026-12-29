@@ -5,7 +5,6 @@ const Page = @import("../Page.zig");
 const css = @import("../css/style.zig");
 const js = @import("../js/js.zig");
 const woff = @import("../font/woff.zig");
-const Library = @import("../font/Library.zig");
 const WebFonts = @import("../font/WebFonts.zig");
 const Engine = @import("Engine.zig");
 const loading = @import("loading.zig");
@@ -108,16 +107,13 @@ fn entryAt(vm: *Vm, c: *const Call) Error!?*Entry {
     return b.pageOf(vm).fonts.find(try vm.toUint32(c.arg(0)));
 }
 
+const descriptor_names = .{ "family", "style", "weight", "stretch", "range", "display" };
+
 fn create(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOf(vm);
     const a = page.arena.allocator();
     var d: WebFonts.Descriptors = .{};
-    d.family = try page.keep(try b.string(vm, c.arg(0)));
-    d.style = try page.keep(try b.string(vm, c.arg(1)));
-    d.weight = try page.keep(try b.string(vm, c.arg(2)));
-    d.stretch = try page.keep(try b.string(vm, c.arg(3)));
-    d.range = try page.keep(try b.string(vm, c.arg(4)));
-    d.display = try page.keep(try b.string(vm, c.arg(5)));
+    inline for (descriptor_names, 0..) |name, i| @field(d, name) = try page.keep(try b.string(vm, c.arg(i)));
     const bytes = js.typed_array.bytesOf(c.arg(6));
     const sources: []const WebFonts.Source = if (bytes == null) try WebFonts.parseSources(a, try b.string(vm, c.arg(6))) else &.{};
     if (bytes == null and sources.len == 0) return .int(-1);
@@ -165,7 +161,7 @@ fn list(vm: *Vm, _: *const Call) Error!Value {
     const out = try vm.newArray(&.{});
     for (page.fonts.entries.items) |e| {
         const fields = try vm.newArray(&.{ .int(@intCast(e.id)), .boolean(e.key != null) });
-        for ([_][]const u8{ e.text.family, e.text.style, e.text.weight, e.text.stretch, e.text.range, e.text.display }) |t| try fields.push(&vm.heap, try b.text(vm, t));
+        inline for (descriptor_names) |name| try fields.push(&vm.heap, try b.text(vm, @field(e.text, name)));
         try out.push(&vm.heap, .object(fields));
     }
     return .object(out);

@@ -43,7 +43,7 @@ fn setBox(b: *Builder, node: *Node, box: ?*Box) void {
     node.box_generation = b.generation;
 }
 
-fn computedOf(node: *const Node) ?*const Computed {
+pub fn computedOf(node: *const Node) ?*const Computed {
     return @ptrCast(@alignCast(node.computed orelse return null));
 }
 
@@ -74,15 +74,25 @@ fn usesHeight(s: *const Style) bool {
 fn finish(b: *Builder, box: *Box, contents: *Contents) Allocator.Error!void {
     if (contents.blocks.items.len > 0 or layout.isFlexible(box.style)) {
         try b.flushRun(contents);
-        box.children = contents.blocks.items;
-        for (box.children) |c| adopt(box, c);
-        return;
+        return setChildren(box, contents.blocks.items);
     }
     const absolutes = try b.absolutesOf(contents.run.items);
     box.inlines = try b.finishRun(contents);
-    if (box.inlines.len == 0) box.children = absolutes;
-    for (box.children) |c| adopt(box, c);
+    if (box.inlines.len == 0) setChildren(box, absolutes);
     adoptInlines(box);
+}
+
+fn setChildren(box: *Box, list: []const *Box) void {
+    box.children = list;
+    for (list) |c| adopt(box, c);
+}
+
+/// A style for a box that no element stands for.
+fn anonymousStyle(b: *Builder, parent: *const Style, display: css.Display) Allocator.Error!*Style {
+    const style = try b.arena.create(Style);
+    style.* = .inherit(parent);
+    style.display = display;
+    return style;
 }
 
 fn adoptInlines(box: *Box) void {
@@ -127,12 +137,7 @@ fn children(b: *Builder, out: *Contents, node: *Node, style: *const Style) Alloc
     var it = node.flatChildren();
     while (it.next()) |c| {
         if (isTablePart(c)) {
-            if (parts == null) {
-                const table_style = try b.arena.create(Style);
-                table_style.* = .inherit(style);
-                table_style.display = .table;
-                parts = .{ .b = b, .style = table_style };
-            }
+            if (parts == null) parts = .{ .b = b, .style = try b.anonymousStyle(style, .table) };
             try parts.?.part(c, null);
             continue;
         }
@@ -164,42 +169,44 @@ fn children(b: *Builder, out: *Contents, node: *Node, style: *const Style) Alloc
                     try out.run.append(b.arena, .{ .line_break = .{ .node = c, .style = s } });
                     continue;
                 }
-                if (s.position == .absolute or s.position == .fixed) {
-                    const box = try b.block(c, s);
-                    if (layout.isFlexible(out.style)) try out.blocks.append(b.arena, box) else try out.run.append(b.arena, .{ .absolute = box });
+                const in_flow = isInFlow(s);
+                if (in_flow and s.display == .@"inline" and try b.replaced(c, s) == null) {
+                    c.dirty.layout = false;
+                    b.setBox(c, null);
+                    try b.inlineElement(out, c, s);
                     continue;
                 }
-                if (s.float != .none) {
-                    try out.run.append(b.arena, .{ .float = try b.block(c, s) });
-                    continue;
+                const box = try b.block(c, s);
+                if (in_flow and s.display == .list_item) {
+                    if (c.attr("value")) |v| ordinal = std.fmt.parseInt(i32, v, 10) catch ordinal;
+                    box.marker = try listMarker(b.arena, s.list_style, ordinal);
+                    ordinal +|= 1;
                 }
-                switch (s.display) {
-                    .none, .contents => unreachable,
-                    .@"inline" => if (try b.replaced(c, s) != null) {
-                        try out.run.append(b.arena, .{ .box = try b.block(c, s) });
-                    } else {
-                        c.dirty.layout = false;
-                        b.setBox(c, null);
-                        try b.inlineElement(out, c, s);
-                    },
-                    .inline_block, .inline_flex, .inline_grid, .inline_table => try out.run.append(b.arena, .{ .box = try b.block(c, s) }),
-                    else => {
-                        try b.flushRun(out);
-                        const box = try b.block(c, s);
-                        if (s.display == .list_item) {
-                            if (c.attr("value")) |v| ordinal = std.fmt.parseInt(i32, v, 10) catch ordinal;
-                            box.marker = try listMarker(b.arena, s.list_style, ordinal);
-                            ordinal +|= 1;
-                        }
-                        try out.blocks.append(b.arena, box);
-                    },
-                }
+                try b.addBox(out, box);
             },
             else => {},
         }
     }
     try b.endParts(out, &parts);
     if (computed.after) |s| try b.pseudoElement(out, node, s);
+}
+
+fn isInFlow(s: *const Style) bool {
+    return s.float == .none and s.position != .absolute and s.position != .fixed;
+}
+
+fn addBox(b: *Builder, out: *Contents, box: *Box) Allocator.Error!void {
+    if (box.isOut()) {
+        return if (layout.isFlexible(out.style)) out.blocks.append(b.arena, box) else out.run.append(b.arena, .{ .absolute = box });
+    }
+    if (box.style.float != .none) return out.run.append(b.arena, .{ .float = box });
+    switch (box.style.display) {
+        .@"inline", .inline_block, .inline_flex, .inline_grid, .inline_table => try out.run.append(b.arena, .{ .box = box }),
+        else => {
+            try b.flushRun(out);
+            try out.blocks.append(b.arena, box);
+        },
+    }
 }
 
 fn endParts(b: *Builder, out: *Contents, parts: *?TableBuilder) Allocator.Error!void {
@@ -213,8 +220,7 @@ fn endParts(b: *Builder, out: *Contents, parts: *?TableBuilder) Allocator.Error!
 
 fn pseudoElement(b: *Builder, out: *Contents, node: *Node, style: *const Style) Allocator.Error!void {
     const text = [_]Inline{.{ .text = .{ .text = style.content.?, .origin = .{ .node = node, .style = style } } }};
-    const is_out = style.position == .absolute or style.position == .fixed;
-    if (style.display == .@"inline" and !is_out and style.float == .none) {
+    if (style.display == .@"inline" and isInFlow(style)) {
         const origin: Origin = .{ .node = node, .style = style };
         try b.edge(out, origin, true);
         try out.run.appendSlice(b.arena, &text);
@@ -226,18 +232,7 @@ fn pseudoElement(b: *Builder, out: *Contents, node: *Node, style: *const Style) 
     const box = try b.newBox(node, style);
     box.is_pseudo = true;
     try b.finish(box, &contents);
-    if (is_out) {
-        if (layout.isFlexible(out.style)) try out.blocks.append(b.arena, box) else try out.run.append(b.arena, .{ .absolute = box });
-        return;
-    }
-    if (style.float != .none) return out.run.append(b.arena, .{ .float = box });
-    switch (style.display) {
-        .inline_block, .inline_flex, .inline_grid, .inline_table => try out.run.append(b.arena, .{ .box = box }),
-        else => {
-            try b.flushRun(out);
-            try out.blocks.append(b.arena, box);
-        },
-    }
+    try b.addBox(out, box);
 }
 
 fn inlineElement(b: *Builder, out: *Contents, node: *Node, style: *const Style) Allocator.Error!void {
@@ -264,8 +259,10 @@ fn replaced(b: *Builder, node: *Node, style: *const Style) Allocator.Error!?Repl
     const eql = std.ascii.eqlIgnoreCase;
     switch (node.tag() orelse .unknown) {
         .img => {
-            const url = Image.sourceOf(node, b.viewport) orelse return if (node.attr("alt") == null) .{ .natural = .{ .width = 0, .height = 0 }, .content = .missing } else null;
-            const image = try b.images.find(b.arena, url) orelse return if (node.attr("alt") == null or node.attr("width") != null) .{ .natural = .{ .width = 0, .height = 0 }, .content = .missing } else null;
+            const missing: Replaced = .{ .natural = .{ .width = 0, .height = 0 }, .content = .missing };
+            const has_alt = node.attr("alt") != null;
+            const url = Image.sourceOf(node, b.viewport) orelse return if (has_alt) null else missing;
+            const image = try b.images.find(b.arena, url) orelse return if (has_alt and node.attr("width") == null) null else missing;
             return .{ .natural = image.natural, .content = .{ .image = image } };
         },
         .svg => return .{ .natural = svg.naturalSize(node), .content = .{ .svg = .{ .root = node } } },
@@ -348,11 +345,8 @@ fn flushRun(b: *Builder, out: *Contents) Allocator.Error!void {
         try out.run.append(b.arena, .{ .edge = .{ .margin = 0, .painted = 0, .before = true, .cut = true, .origin = origin } });
     }
     if (items.len == 0) return out.blocks.appendSlice(b.arena, absolutes);
-    const style = try b.arena.create(Style);
-    style.* = .inherit(out.style);
-    style.display = .block;
-    const box = try b.arena.create(Box);
-    box.* = .{ .node = null, .style = style, .inlines = items };
+    const box = try b.newBox(null, try b.anonymousStyle(out.style, .block));
+    box.inlines = items;
     adoptInlines(box);
     try out.blocks.append(b.arena, box);
 }
@@ -503,8 +497,7 @@ const TableBuilder = struct {
                 t.endLoose();
                 var list: std.ArrayList(*Box) = .empty;
                 for (t.rows.items[first..]) |r| if (r.group == box) try list.append(t.b.arena, r.box);
-                box.children = list.items;
-                for (box.children) |r| adopt(box, r);
+                setChildren(box, list.items);
                 try t.groups.append(t.b.arena, .{ .box = box, .first = first, .end = t.rows.items.len });
             },
             .table_row => {
@@ -514,16 +507,12 @@ const TableBuilder = struct {
                 try t.rows.append(t.b.arena, .{ .box = box, .group = group });
                 var list: std.ArrayList(*Box) = .empty;
                 try t.row(c, &list);
-                box.children = list.items;
-                for (box.children) |x| adopt(box, x);
+                setChildren(box, list.items);
             },
             else => {
                 c.dirty.layout = true;
                 if (t.loose == null) {
-                    const style = try t.b.arena.create(Style);
-                    style.* = .inherit(t.style);
-                    style.display = .table_row;
-                    const box = try t.b.newBox(null, style);
+                    const box = try t.b.newBox(null, try t.b.anonymousStyle(t.style, .table_row));
                     try t.rows.append(t.b.arena, .{ .box = box, .group = group });
                     t.loose = box;
                     t.loose_cells = .empty;
@@ -537,8 +526,7 @@ const TableBuilder = struct {
 
     fn endLoose(t: *TableBuilder) void {
         const box = t.loose orelse return;
-        box.children = t.loose_cells.items;
-        for (box.children) |c| adopt(box, c);
+        setChildren(box, t.loose_cells.items);
         t.loose = null;
     }
 
@@ -595,7 +583,7 @@ fn table(b: *Builder, box: *Box, node: *Node, style: *const Style) Allocator.Err
 fn isTablePart(node: *const Node) bool {
     if (node.data != .element) return false;
     const s = (computedOf(node) orelse return false).style;
-    if (s.float != .none or s.position == .absolute or s.position == .fixed) return false;
+    if (!isInFlow(s)) return false;
     return switch (s.display) {
         .table_row, .table_cell, .table_row_group, .table_header_group, .table_footer_group, .table_caption, .table_column, .table_column_group => true,
         else => false,
@@ -633,6 +621,5 @@ fn finishTable(t: *TableBuilder, box: *Box) Allocator.Error!void {
     for (t.groups.items) |g| try dropBorders(b.arena, g.box);
     for (t.rows.items) |r| try dropBorders(b.arena, r.box);
     box.table = result;
-    box.children = list.items;
-    for (box.children) |c| adopt(box, c);
+    setChildren(box, list.items);
 }

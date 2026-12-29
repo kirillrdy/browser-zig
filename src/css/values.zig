@@ -38,6 +38,21 @@ pub fn isWideKeyword(value: []const u8) bool {
     return false;
 }
 
+/// Gives `name` in lower case and with underscores, as the fields of enumerations are written.
+pub fn fieldName(buf: []u8, name: []const u8) ?[]const u8 {
+    if (name.len > buf.len) return null;
+    for (name, 0..) |c, i| {
+        if (c == '_') return null;
+        buf[i] = if (c == '-') '_' else std.ascii.toLower(c);
+    }
+    return buf[0..name.len];
+}
+
+pub fn keyword(comptime T: type, value: []const u8) ?T {
+    var buf: [32]u8 = undefined;
+    return std.meta.stringToEnum(T, fieldName(&buf, value) orelse return null);
+}
+
 pub fn parseLength(text: []const u8, units: Units) ?Length {
     var e: Evaluator = .{ .text = parser.trim(text), .units = units };
     const v = e.unary(0) orelse return null;

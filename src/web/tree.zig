@@ -73,14 +73,14 @@ pub const Observer = struct {
     };
 
     fn trace(o: *Object, h: *Heap) void {
-        const x: *Observer = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const x = b.hostData(Observer, o);
         h.mark(x.callback);
         h.markAll(x.records.items);
         if (x.page.window) |w| h.markCell(w);
     }
 
     fn finalize(o: *Object, gpa: Allocator) void {
-        const x: *Observer = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const x = b.hostData(Observer, o);
         for (x.page.observers.items, 0..) |other, i| if (other == x) {
             _ = x.page.observers.swapRemove(i);
             break;
@@ -200,18 +200,18 @@ pub fn constructElement(vm: *Vm, c: *const Call) Error!Value {
         if (e.value_ptr.*.constructor == c.new_target) break e.value_ptr.*;
     } else return vm.throwType("Illegal constructor", .{});
     const prototype = try vm.get(c.new_target, vm.name(.prototype));
-    if (d.constructing.pop()) |node| {
+    const node = if (d.constructing.pop()) |node| blk: {
         node.state.?.custom_state = .constructing;
-        const w = try b.wrap(node);
-        if (prototype.isObject()) try w.asObject().setPrototypeRaw(&vm.heap, prototype.asObject());
-        return w;
-    }
-    const node = try page.document.createElement(d.name);
-    const state = try node.ensureState();
-    state.custom = d;
-    state.custom_state = .upgraded;
-    state.is_form_associated = d.is_form_associated;
-    if (d.is_form_associated) page.has_custom_controls = true;
+        break :blk node;
+    } else blk: {
+        const node = try page.document.createElement(d.name);
+        const state = try node.ensureState();
+        state.custom = d;
+        state.custom_state = .upgraded;
+        state.is_form_associated = d.is_form_associated;
+        if (d.is_form_associated) page.has_custom_controls = true;
+        break :blk node;
+    };
     const w = try b.wrap(node);
     if (prototype.isObject()) try w.asObject().setPrototypeRaw(&vm.heap, prototype.asObject());
     return w;
@@ -349,21 +349,15 @@ pub fn insert(vm: *Vm, parent: *Node, child: *Node, before: ?*Node) Error!void {
         if (added.len > 0) {
             try record(parent, .{ .added = added, .previous = previous, .next = reference });
             try changed(page, parent);
-            if (!is_connected) {
-                for (added) |n| {
-                    n.dirty.style = true;
-                    n.dirty.subtree = true;
-                    try internals.refreshTree(page, n);
-                }
-            } else {
-                for (added) |n| {
-                    n.dirty.style = true;
-                    n.dirty.subtree = true;
+            for (added) |n| {
+                n.dirty.style = true;
+                n.dirty.subtree = true;
+                if (is_connected) {
                     try internals.refreshLinked(page, n);
                     try connectTree(page, n);
-                }
-                if (page.cascade.uses_validity) try page.cascade.stateChanged(parent, .validity);
+                } else try internals.refreshTree(page, n);
             }
+            if (is_connected and page.cascade.uses_validity) try page.cascade.stateChanged(parent, .validity);
         }
     } else {
         if (child.parent != null) try detach(child);
@@ -476,6 +470,14 @@ fn disconnectTree(page: *Page, root: *Node) Error!void {
     }
 }
 
+/// Nothing within `top` stays focused, hovered or active, unless it is `kept`.
+fn forgetWithin(top: *const Node, kept: ?*const Node) void {
+    const doc = top.document;
+    for ([_]*?*Node{ &doc.focused, &doc.hovered, &doc.active }) |slot| if (slot.*) |n| if (n != kept and top.contains(n)) {
+        slot.* = null;
+    };
+}
+
 fn detach(node: *Node) Error!void {
     const parent = node.parent.?;
     const page = b.pageOfNode(node);
@@ -483,16 +485,7 @@ fn detach(node: *Node) Error!void {
     const previous = node.prev;
     const next = node.next;
     if (page.ranges.items.len > 0) @import("range.zig").removing(page, node);
-    const doc = node.document;
-    if (doc.focused) |f| if (node.contains(f)) {
-        doc.focused = null;
-    };
-    if (doc.hovered) |f| if (node.contains(f)) {
-        doc.hovered = null;
-    };
-    if (doc.active) |f| if (node.contains(f)) {
-        doc.active = null;
-    };
+    forgetWithin(node, null);
     const slotted = if (parent.shadow != null) node.flatParent() else null;
     node.remove();
     if (slotted) |s| s.dirty.subtree = true;
@@ -517,15 +510,7 @@ pub fn removeAll(parent: *Node) Error!void {
     if (page.observers.items.len == 0 and page.ranges.items.len == 0 and parent.shadow == null) {
         const doc = parent.document;
         const was_connected = parent.isConnected() and doc.has_view;
-        if (doc.focused) |f| if (f != parent and parent.contains(f)) {
-            doc.focused = null;
-        };
-        if (doc.hovered) |f| if (f != parent and parent.contains(f)) {
-            doc.hovered = null;
-        };
-        if (doc.active) |f| if (f != parent and parent.contains(f)) {
-            doc.active = null;
-        };
+        forgetWithin(parent, parent);
         const index_active = parent.scope == .document and doc.index.is_active;
         var it = parent.first_child;
         parent.first_child = null;
@@ -708,14 +693,13 @@ fn constructObserver(vm: *Vm, c: *const Call) Error!Value {
     if (!c.isConstruct() or !Vm.isCallable(c.arg(0))) return vm.throwType("Failed to construct 'MutationObserver'", .{});
     const page = b.pageOf(vm);
     const o = try vm.gpa.create(Observer);
-    const object = try vm.newObjectWith(page.prototype(.MutationObserver), .platform);
+    const object = try b.newHost(vm, page.prototype(.MutationObserver), .platform, &observer_class, o);
     o.* = .{ .page = page, .callback = c.arg(0), .object = object };
-    object.data = .{ .host = .{ .class = &observer_class, .ptr = o } };
     return .object(object);
 }
 
 fn thisObserver(vm: *Vm, c: *const Call) Error!*Observer {
-    return @ptrCast(@alignCast(b.hostPointer(c.this, &observer_class) orelse return vm.throwType("Illegal invocation", .{})));
+    return b.thisHost(Observer, vm, c.this, &observer_class);
 }
 
 fn observe(vm: *Vm, c: *const Call) Error!Value {

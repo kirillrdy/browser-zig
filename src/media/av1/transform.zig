@@ -3,6 +3,7 @@
 //! Use of this source code is governed by a BSD 2-clause license.
 const std = @import("std");
 const tables = @import("tables.zig");
+const transpose = @import("../transpose.zig").transpose;
 const TxType = tables.TxType;
 
 const cosines = [65]i32{
@@ -27,7 +28,14 @@ fn reversed(comptime bits: u8, x: usize) i32 {
     return out;
 }
 
-const Range = struct { min: i32, max: i32 };
+const Range = struct {
+    min: i32,
+    max: i32,
+
+    fn ofBits(bits: u5) Range {
+        return .{ .min = -(@as(i32, 1) << bits), .max = (@as(i32, 1) << bits) - 1 };
+    }
+};
 
 fn Kernel(comptime lanes: comptime_int) type {
     return struct {
@@ -175,7 +183,7 @@ fn Kernel(comptime lanes: comptime_int) type {
                 v.* = input[x * height ..][0..lanes].*;
                 if (is_oblong) v.* = round(v.* *% all(181), 8);
             }
-            run(kind, n, &t, .{ .min = r.min, .max = r.max });
+            run(kind, n, &t, r);
             const wide = @as(@Vector(lanes, u5), @splat(shift));
             const half = all((@as(i32, 1) << shift) >> 1);
             for (&t, 0..) |v, x| out[x * height ..][0..lanes].* = (v +% half) >> wide;
@@ -187,9 +195,9 @@ fn Kernel(comptime lanes: comptime_int) type {
             var t: [height]V = @splat(all(0));
             var y: usize = 0;
             while (y < coded) : (y += lanes) {
-                var block: [lanes][lanes]i32 = undefined;
+                var block: [lanes]V = undefined;
                 for (&block, 0..) |*line, x| line.* = input[x * pitch + y ..][0..lanes].*;
-                transpose(&block, t[y..][0..lanes]);
+                t[y..][0..lanes].* = transpose(i32, lanes, block);
             }
             for (t[0..coded]) |*v| v.* = clamp(v.*, r);
             run(kind, n, &t, r);
@@ -199,33 +207,6 @@ fn Kernel(comptime lanes: comptime_int) type {
                 const old: V = @as(Pixels, line.*);
                 line.* = @as(Pixels, @intCast(clamp(old +% round(v, 4), .{ .min = 0, .max = max })));
             }
-        }
-
-        inline fn transpose(in: *const [lanes][lanes]i32, out: *[lanes]V) void {
-            var v: [lanes]V = undefined;
-            for (&v, in) |*a, line| a.* = line;
-            comptime var span = lanes / 2;
-            inline while (span > 0) : (span /= 2) {
-                var next: [lanes]V = undefined;
-                inline for (0..lanes / 2) |i| {
-                    next[2 * i] = @shuffle(i32, v[i], v[i + lanes / 2], low());
-                    next[2 * i + 1] = @shuffle(i32, v[i], v[i + lanes / 2], high());
-                }
-                v = next;
-            }
-            out.* = v;
-        }
-
-        fn low() @Vector(lanes, i32) {
-            var mask: [lanes]i32 = undefined;
-            for (&mask, 0..) |*m, i| m.* = if (i & 1 == 0) i / 2 else ~@as(i32, i / 2);
-            return mask;
-        }
-
-        fn high() @Vector(lanes, i32) {
-            var mask: [lanes]i32 = undefined;
-            for (&mask, 0..) |*m, i| m.* = if (i & 1 == 0) lanes / 2 + i / 2 else ~@as(i32, lanes / 2 + i / 2);
-            return mask;
         }
     };
 }
@@ -271,9 +252,8 @@ pub fn add(dst: [*]u16, stride: usize, coefficients: *[1024]i32, end: usize, las
     const coded_width: usize = @min(width, 32);
     const rows: usize = @min(coded_height, last_row + 1);
     const across, const down = kinds(kind);
-    const row_range: Range = .{ .min = -(@as(i32, 1) << (@as(u5, depth) + 7)), .max = (@as(i32, 1) << (@as(u5, depth) + 7)) - 1 };
-    const column_bits: u5 = @max(@as(u5, depth) + 5, 15);
-    const column_range: Range = .{ .min = -(@as(i32, 1) << column_bits), .max = (@as(i32, 1) << column_bits) - 1 };
+    const row_range: Range = .ofBits(@as(u5, depth) + 7);
+    const column_range: Range = .ofBits(@max(@as(u5, depth) + 5, 15));
 
     var middle: [64 * 32]i32 align(32) = undefined;
     const lanes_down: usize = if (coded_height == 4) 4 else 8;

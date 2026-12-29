@@ -289,7 +289,7 @@ pub fn toIndex(vm: *Vm, v: Value) Error!usize {
 }
 
 fn bufferOf(vm: *Vm, c: *const Call, shared: bool) Error!*Buffer {
-    if (c.this.isObject() and c.this.asObject().class == .array_buffer) {
+    if (c.this.hasClass(.array_buffer)) {
         const b = c.this.asObject().cell(Buffer);
         if (b.shared == shared) return b;
     }
@@ -312,7 +312,7 @@ fn bufferConstructor(vm: *Vm, c: *const Call) Error!Value {
 
 fn isView(_: *Vm, c: *const Call) Error!Value {
     const v = c.arg(0);
-    return .boolean(v.isObject() and (v.asObject().class == .typed_array or v.asObject().class == .data_view));
+    return .boolean(v.hasClass(.typed_array) or v.hasClass(.data_view));
 }
 
 fn bufferGetter(vm: *Vm, c: *const Call) Error!Value {
@@ -336,7 +336,7 @@ fn bufferSlice(vm: *Vm, c: *const Call) Error!Value {
     const fallback = try vm.get(.object(vm.realm.global), try vm.keyFrom(if (shared) "SharedArrayBuffer" else "ArrayBuffer"));
     const constructor = try helpers.speciesConstructor(vm, c.this, fallback);
     const r = try vm.construct(constructor, &.{.from(to - from)}, constructor);
-    if (!r.isObject() or r.asObject().class != .array_buffer or r.asObject() == c.this.asObject()) return vm.throwType("Species constructor did not return an ArrayBuffer", .{});
+    if (!r.hasClass(.array_buffer) or r.asObject() == c.this.asObject()) return vm.throwType("Species constructor did not return an ArrayBuffer", .{});
     const other = r.asObject().cell(Buffer);
     if (other.shared != shared or other.detached or other.length < to - from) return vm.throwType("Species constructor returned an invalid ArrayBuffer", .{});
     if (b.detached) return vm.throwType("Cannot perform slice on a detached ArrayBuffer", .{});
@@ -376,9 +376,14 @@ pub fn detach(gpa: Allocator, b: *Buffer) void {
     b.detached = true;
 }
 
+/// The view of a typed array, which can be out of bounds.
+fn anyViewOf(vm: *Vm, v: Value) Error!*View {
+    if (!v.hasClass(.typed_array)) return vm.throwType("this is not a typed array.", .{});
+    return v.asObject().cell(View);
+}
+
 pub fn viewOf(vm: *Vm, v: Value) Error!*View {
-    if (!v.isObject() or v.asObject().class != .typed_array) return vm.throwType("this is not a typed array.", .{});
-    const view = v.asObject().cell(View);
+    const view = try anyViewOf(vm, v);
     if (view.outOfBounds()) return vm.throwType("Cannot perform the operation on a detached ArrayBuffer", .{});
     return view;
 }
@@ -449,16 +454,8 @@ fn copyElements(vm: *Vm, to: *View, at: usize, from: *View) Error!void {
 }
 
 fn collect(vm: *Vm, v: Value) Error!*Object {
+    if (try vm.getMethod(v, vm.wellKnown(.iterator)) != null) return helpers.listFromIterable(vm, v);
     const list = try vm.newArray(&.{});
-    if (try vm.getMethod(v, vm.wellKnown(.iterator)) != null) {
-        const Context = struct { vm: *Vm, list: *Object };
-        try vm.iterate(v, Context{ .vm = vm, .list = list }, struct {
-            fn each(x: Context, e: Value) Error!void {
-                try x.list.push(&x.vm.heap, e);
-            }
-        }.each);
-        return list;
-    }
     const o = try vm.toObject(v);
     const n = try vm.lengthOf(o);
     if (n > 1 << 30) return vm.throwRange("Invalid typed array length: {d}", .{n});
@@ -508,11 +505,10 @@ fn fromStatic(vm: *Vm, c: *const Call) Error!Value {
 fn viewGetter(vm: *Vm, c: *const Call) Error!Value {
     const m = c.native().magic;
     if (m == 4) {
-        if (!c.this.isObject() or c.this.asObject().class != .typed_array) return .undefined;
+        if (!c.this.hasClass(.typed_array)) return .undefined;
         return .string(try vm.internLatin1(c.this.asObject().cell(View).kind.title()));
     }
-    if (!c.this.isObject() or c.this.asObject().class != .typed_array) return vm.throwType("this is not a typed array.", .{});
-    const v = c.this.asObject().cell(View);
+    const v = try anyViewOf(vm, c.this);
     return switch (m) {
         0 => .object(v.buffer),
         1 => .from(if (v.outOfBounds()) 0 else v.length() * v.kind.size()),
@@ -522,14 +518,12 @@ fn viewGetter(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn set(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .typed_array) return vm.throwType("this is not a typed array.", .{});
-    const o = c.this.asObject();
-    const v = o.cell(View);
+    const v = try anyViewOf(vm, c.this);
     const at = try vm.toInteger(c.arg(1));
     if (at < 0) return vm.throwRange("offset is out of bounds", .{});
     if (v.outOfBounds()) return vm.throwType("Cannot perform set on a detached ArrayBuffer", .{});
     const n: f64 = @floatFromInt(v.length());
-    if (c.arg(0).isObject() and c.arg(0).asObject().class == .typed_array) {
+    if (c.arg(0).hasClass(.typed_array)) {
         const from = try viewOf(vm, c.arg(0));
         if (from.kind.isBig() != v.kind.isBig()) return vm.throwType("Cannot mix BigInt and other types, use explicit conversions", .{});
         if (at + @as(f64, @floatFromInt(from.length())) > n) return vm.throwRange("offset is out of bounds", .{});
@@ -540,13 +534,12 @@ fn set(vm: *Vm, c: *const Call) Error!Value {
     const count = try vm.lengthOf(source);
     if (at + @as(f64, @floatFromInt(count)) > n) return vm.throwRange("offset is out of bounds", .{});
     const start: usize = @trunc(at);
-    for (0..count) |i| try setIndex(vm, o, .int(@intCast(start + i)), try vm.get(.object(source), .int(@intCast(i))));
+    for (0..count) |i| try setIndex(vm, c.this.asObject(), .int(@intCast(start + i)), try vm.get(.object(source), .int(@intCast(i))));
     return .undefined;
 }
 
 fn subarray(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .typed_array) return vm.throwType("this is not a typed array.", .{});
-    const v = c.this.asObject().cell(View);
+    const v = try anyViewOf(vm, c.this);
     const len: u53 = @intCast(if (v.outOfBounds()) 0 else v.length());
     const from = try vm.relativeIndex(c.arg(0), len, 0);
     const to = @max(from, try vm.relativeIndex(c.arg(1), len, len));
@@ -615,8 +608,12 @@ fn sortInto(vm: *Vm, target: *Object, compare: Value) Error!void {
     for (list.items(), 0..) |x, i| try setIndex(vm, target, .int(@intCast(i)), x);
 }
 
+fn checkComparison(vm: *Vm, compare: Value) Error!void {
+    if (compare != .undefined and !Vm.isCallable(compare)) return vm.throwType("The comparison function must be either a function or undefined", .{});
+}
+
 fn sort(vm: *Vm, c: *const Call) Error!Value {
-    if (c.arg(0) != .undefined and !Vm.isCallable(c.arg(0))) return vm.throwType("The comparison function must be either a function or undefined", .{});
+    try checkComparison(vm, c.arg(0));
     _ = try viewOf(vm, c.this);
     try sortInto(vm, c.this.asObject(), c.arg(0));
     return c.this;
@@ -629,7 +626,7 @@ fn copyOf(vm: *Vm, v: *View) Error!*Object {
 }
 
 fn toSorted(vm: *Vm, c: *const Call) Error!Value {
-    if (c.arg(0) != .undefined and !Vm.isCallable(c.arg(0))) return vm.throwType("The comparison function must be either a function or undefined", .{});
+    try checkComparison(vm, c.arg(0));
     const r = try copyOf(vm, try viewOf(vm, c.this));
     try sortInto(vm, r, c.arg(0));
     return .object(r);
@@ -701,7 +698,7 @@ fn filter(vm: *Vm, c: *const Call) Error!Value {
 
 fn dataViewConstructor(vm: *Vm, c: *const Call) Error!Value {
     if (!c.isConstruct()) return vm.throwType("Constructor DataView requires 'new'", .{});
-    if (!c.arg(0).isObject() or c.arg(0).asObject().class != .array_buffer) return vm.throwType("First argument to DataView constructor must be an ArrayBuffer", .{});
+    if (!c.arg(0).hasClass(.array_buffer)) return vm.throwType("First argument to DataView constructor must be an ArrayBuffer", .{});
     const o = c.arg(0).asObject();
     const offset = try toIndex(vm, c.arg(1));
     const b = o.cell(Buffer);
@@ -719,7 +716,7 @@ fn dataViewConstructor(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn dataViewOf(vm: *Vm, c: *const Call) Error!*View {
-    if (!c.this.isObject() or c.this.asObject().class != .data_view) return vm.throwType("Method DataView.prototype called on incompatible receiver", .{});
+    if (!c.this.hasClass(.data_view)) return vm.throwType("Method DataView.prototype called on incompatible receiver", .{});
     return c.this.asObject().cell(View);
 }
 
@@ -768,17 +765,12 @@ pub fn install(vm: *Vm) Error!void {
         try helpers.accessor(vm, p, "byteLength", bufferGetter, null, shared * 8);
         try helpers.accessor(vm, p, "maxByteLength", bufferGetter, null, shared * 8 + 1);
         try helpers.accessor(vm, p, if (shared == 1) "growable" else "resizable", bufferGetter, null, shared * 8 + 2);
-        const s = try vm.newNative(try vm.keyFrom("slice"), bufferSlice, .{ .length = 2, .magic = shared });
-        try vm.define(p, try vm.keyFrom("slice"), .object(s), .method);
-        const key = try vm.keyFrom(if (shared == 1) "grow" else "resize");
-        try vm.define(p, key, .object(try vm.newNative(key, bufferResize, .{ .length = 1, .magic = shared })), .method);
+        _ = try vm.defineNative(p, try vm.keyFrom("slice"), bufferSlice, .{ .length = 2, .magic = shared });
+        _ = try vm.defineNative(p, try vm.keyFrom(if (shared == 1) "grow" else "resize"), bufferResize, .{ .length = 1, .magic = shared });
         if (shared == 0) {
             try helpers.accessor(vm, p, "detached", bufferGetter, null, 3);
             try helpers.methods(vm, f, &.{.{ "isView", isView, 1 }});
-            inline for (.{ "transfer", "transferToFixedLength" }, 0..) |name, i| {
-                const k = try vm.keyFrom(name);
-                try vm.define(p, k, .object(try vm.newNative(k, bufferTransfer, .{ .magic = i })), .method);
-            }
+            inline for (.{ "transfer", "transferToFixedLength" }, 0..) |name, i| _ = try vm.defineNative(p, try vm.keyFrom(name), bufferTransfer, .{ .magic = i });
         }
     }
     const p = vm.realm.get(.typed_array_prototype);
@@ -794,8 +786,7 @@ pub fn install(vm: *Vm) Error!void {
         .{ "sort", sort, 1 },     .{ "toSorted", toSorted, 1 }, .{ "with", with, 2 },       .{ "copyWithin", copyWithin, 2 },
         .{ "map", mapMethod, 1 }, .{ "filter", filter, 1 },     .{ "reverse", reverse, 0 },
     });
-    const reversed = try vm.keyFrom("toReversed");
-    try vm.define(p, reversed, .object(try vm.newNative(reversed, reverse, .{ .magic = 1 })), .method);
+    _ = try vm.defineNative(p, try vm.keyFrom("toReversed"), reverse, .{ .magic = 1 });
     try array.installShared(vm, p);
     inline for (@typeInfo(Kind).@"enum".field_names) |field| {
         const kind = @field(Kind, field);
@@ -815,8 +806,7 @@ pub fn install(vm: *Vm) Error!void {
         if (kind == .uint8_clamped) continue;
         const suffix = comptime kind.title()[0 .. kind.title().len - 5];
         inline for (.{ "get", "set" }, 0..) |verb, w| {
-            const k = try vm.keyFrom(verb ++ suffix);
-            try vm.define(d, k, .object(try vm.newNative(k, dataViewAccess, .{ .length = 1 + w, .magic = @as(u32, @backingInt(kind)) | w << 4 })), .method);
+            _ = try vm.defineNative(d, try vm.keyFrom(verb ++ suffix), dataViewAccess, .{ .length = 1 + w, .magic = @as(u32, @backingInt(kind)) | w << 4 });
         }
     }
 }

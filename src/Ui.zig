@@ -23,6 +23,12 @@ pub fn fill(ui: Ui, x: f32, y: f32, w: f32, h: f32, color: Color) void {
     ui.canvas.fill(ui.rect(x, y, w, h), color);
 }
 
+/// A rectangle with a border that is one pixel wide.
+pub fn box(ui: Ui, x: f32, y: f32, w: f32, h: f32, border: Color, inside: Color) void {
+    ui.fill(x, y, w, h, border);
+    ui.fill(x + 1, y + 1, w - 2, h - 2, inside);
+}
+
 pub fn style(ui: Ui, size: f32) !Library.TextStyle {
     const face = try ui.lib.select(.{ .families = "sans-serif", .weight = 400, .italic = false });
     return .{ .face = face, .size = size * ui.scale };

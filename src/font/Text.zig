@@ -452,16 +452,21 @@ pub const GlyphIterator = struct {
     at: usize = 0,
     tail: u21 = 0,
 
+    fn prepare(it: *GlyphIterator) Error!void {
+        it.latin = try .of(it.lib, &it.style);
+        it.scale = it.style.face.advanceScale(it.style.size);
+    }
+
+    fn isPlain(it: *const GlyphIterator) bool {
+        return !it.style.is_rtl and if (it.style.web) |w| w.is_plain else true;
+    }
+
     pub fn advancePlain(it: *GlyphIterator, limit: usize) Error!?f32 {
         if (it.at < it.run.len or it.pos >= limit) return null;
-        if (it.latin == null) {
-            it.latin = try .of(it.lib, &it.style);
-            it.scale = it.style.face.advanceScale(it.style.size);
-        }
+        if (it.latin == null) try it.prepare();
         if (it.pos >= it.plain_end) {
             if (it.text[it.pos] < 0x20) return null;
-            const is_plain = !it.style.is_rtl and if (it.style.web) |w| w.is_plain else true;
-            if (!is_plain) return null;
+            if (!it.isPlain()) return null;
             it.plain_end = it.plainEnd();
         }
         const end = @min(limit, it.plain_end);
@@ -496,16 +501,13 @@ pub const GlyphIterator = struct {
             if (it.at < it.run.len) return try it.nextShaped();
             if (it.pos >= it.text.len) return null;
             if (it.pos < it.plain_end) return try it.nextPlain();
-            if (it.latin == null) {
-                it.latin = try .of(it.lib, &it.style);
-                it.scale = it.style.face.advanceScale(it.style.size);
-            }
+            if (it.latin == null) try it.prepare();
             if (it.text[it.pos] < 0x20) {
                 it.pos += 1;
                 it.letter = 0;
                 continue;
             }
-            const is_plain = !it.style.is_rtl and if (it.style.web) |w| w.is_plain else true;
+            const is_plain = it.isPlain();
             if (is_plain) it.plain_end = it.plainEnd();
             if (it.pos >= it.plain_end) try it.startRun(is_plain);
         }

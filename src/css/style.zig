@@ -258,12 +258,7 @@ pub const Property = enum {
         var buf: [32]u8 = undefined;
         const prefix = "-webkit-";
         const plain = if (std.mem.startsWith(u8, name, prefix)) name[prefix.len..] else name;
-        if (plain.len > buf.len) return null;
-        for (plain, 0..) |c, i| {
-            if (c == '_') return null;
-            buf[i] = if (c == '-') '_' else std.ascii.toLower(c);
-        }
-        const key = buf[0..plain.len];
+        const key = values.fieldName(&buf, plain) orelse return null;
         const p = std.meta.stringToEnum(Property, key) orelse return aliases.get(key);
         return switch (p) {
             .custom, .language => null,
@@ -587,6 +582,8 @@ pub const Style = struct {
     }
 };
 
+const initial: Style = .{};
+
 pub const CustomProperties = struct {
     parent: ?*const CustomProperties,
     map: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -607,13 +604,6 @@ pub const Computed = struct {
     before: ?*const Style = null,
     after: ?*const Style = null,
     placeholder: ?*const Style = null,
-};
-
-pub const StyleMap = struct {
-    pub fn get(_: StyleMap, node: *const Node) ?Computed {
-        const c: *const Computed = @ptrCast(@alignCast(node.computed orelse return null));
-        return c.*;
-    }
 };
 
 pub const Sheets = @import("cascade.zig").Sheets;
@@ -663,7 +653,6 @@ pub const Applier = struct {
 
     pub fn apply(a: *Applier, wanted: Property, value: []const u8) Allocator.Error!void {
         const property = wanted.physical(a.style.is_rtl);
-        const eql = std.ascii.eqlIgnoreCase;
         switch (property) {
             .custom => {},
             .margin => try a.sides(.{ .margin_top, .margin_right, .margin_bottom, .margin_left }, value),
@@ -708,11 +697,7 @@ pub const Applier = struct {
             .inset => try a.sides(.{ .top, .right, .bottom, .left }, value),
             .overflow => try a.pair(.overflow_x, .overflow_y, value),
             .gap, .grid_gap => try a.pair(.row_gap, .column_gap, value),
-            .grid_column => {
-                const slash = std.mem.findScalar(u8, value, '/');
-                try a.apply(.grid_column_start, parser.trim(value[0 .. slash orelse value.len]));
-                try a.apply(.grid_column_end, if (slash) |at| parser.trim(value[at + 1 ..]) else "auto");
-            },
+            .grid_column => try a.slashed(.grid_column_start, .grid_column_end, value, "auto"),
             .flex_flow => {
                 if (values.isWideKeyword(value)) return a.pair(.flex_direction, .flex_wrap, value);
                 var it: parser.ValueIterator = .{ .text = value };
@@ -740,11 +725,7 @@ pub const Applier = struct {
             .place_content => try a.pair(.align_content, .justify_content, value),
             .inset_block => try a.pair(.top, .bottom, value),
             .inset_inline => try a.pair(.inset_inline_start, .inset_inline_end, value),
-            .grid_row => {
-                const slash = std.mem.findScalar(u8, value, '/');
-                try a.apply(.grid_row_start, parser.trim(value[0 .. slash orelse value.len]));
-                try a.apply(.grid_row_end, if (slash) |at| parser.trim(value[at + 1 ..]) else "auto");
-            },
+            .grid_row => try a.slashed(.grid_row_start, .grid_row_end, value, "auto"),
             .grid_area => {
                 if (a.font_pass) return;
                 if (std.mem.findScalar(u8, value, '/') == null and parseGridLine(value) == null) {
@@ -754,11 +735,7 @@ pub const Applier = struct {
                 var it = std.mem.splitScalar(u8, value, '/');
                 for ([_]Property{ .grid_row_start, .grid_column_start, .grid_row_end, .grid_column_end }) |p| try a.apply(p, parser.trim(it.next() orelse "auto"));
             },
-            .container => {
-                const slash = std.mem.findScalar(u8, value, '/');
-                try a.apply(.container_name, parser.trim(value[0 .. slash orelse value.len]));
-                try a.apply(.container_type, if (slash) |at| parser.trim(value[at + 1 ..]) else "normal");
-            },
+            .container => try a.slashed(.container_name, .container_type, value, "normal"),
             .text_decoration => try a.apply(.text_decoration_line, value),
             .page_break_before, .page_break_after, .page_break_inside, .column_break_before, .column_break_after, .column_break_inside => {
                 if (a.font_pass) return;
@@ -766,15 +743,12 @@ pub const Applier = struct {
             },
             else => {
                 if (a.font_pass and property != .font_size) return;
-                if (!eql(value, "inherit") and !eql(value, "initial") and !eql(value, "unset") and
-                    !eql(value, "revert") and !eql(value, "revert-layer")) return a.longhand(property, value);
-                _ = a.wide(property, value);
+                if (!a.wide(property, value)) try a.longhand(property, value);
             },
         }
     }
 
     fn wide(a: *Applier, property: Property, value: []const u8) bool {
-        const initial: Style = .{};
         const eql = std.ascii.eqlIgnoreCase;
         const source: *const Style = if (eql(value, "inherit"))
             a.parent
@@ -804,6 +778,12 @@ pub const Applier = struct {
         const start = it.next() orelse return;
         try a.apply(first, start);
         try a.apply(second, it.next() orelse start);
+    }
+
+    fn slashed(a: *Applier, first: Property, second: Property, value: []const u8, missing: []const u8) Allocator.Error!void {
+        const before, const after = std.mem.cutScalar(u8, value, '/') orelse .{ value, missing };
+        try a.apply(first, parser.trim(before));
+        try a.apply(second, parser.trim(after));
     }
 
     fn border(a: *Applier, side: Side, value: []const u8) void {
@@ -844,7 +824,6 @@ pub const Applier = struct {
             if (end >= value.len) break;
             start = end + 1;
         }
-        const initial: Style = .{};
         for ([_]Property{ .background_image, .background_size, .background_repeat, .background_position }) |p| copy(a.style, &initial, p);
         var result: Color = .transparent;
         var position: std.ArrayList(u8) = .empty;
@@ -941,7 +920,7 @@ pub const Applier = struct {
             try a.apply(.font_style, slant);
             a.style.font_family = family;
             a.style.variant.reset();
-            _ = a.style.variant.setCaps(caps);
+            _ = a.style.variant.set(.caps, caps);
             a.style.feature_settings = "";
             return;
         }
@@ -976,13 +955,15 @@ pub const Applier = struct {
                     if (color_mod.parse(part)) |c| s.line_color = c else if (plainPx(part, a.units)) |w| s.line_thickness = w;
                 }
             },
-            .text_decoration_color => s.line_color = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) null else color_mod.parse(value) orelse return,
+            .text_decoration_color => s.line_color = parseColorOrCurrent(value) orelse return,
             .text_decoration_thickness => s.line_thickness = if (std.ascii.eqlIgnoreCase(value, "auto")) null else plainPx(value, a.units) orelse return,
             .text_decoration_skip_ink => s.skip_ink = !std.ascii.eqlIgnoreCase(value, "none"),
             .text_underline_offset => s.underline_offset = if (std.ascii.eqlIgnoreCase(value, "auto")) null else plainPx(value, a.units) orelse return,
-            .text_transform => s.text_transform = keyword(TextTransform, value) orelse return,
+            inline .text_transform, .white_space, .position, .object_fit, .flex_direction, .flex_wrap, .text_anchor, .dominant_baseline, .unicode_bidi => |p| {
+                const field = &@field(s, @tagName(p));
+                field.* = keyword(@TypeOf(field.*), value) orelse return;
+            },
             .text_indent => s.text_indent = values.parseLength(value, a.units) orelse return,
-            .white_space => s.white_space = keyword(WhiteSpace, value) orelse return,
             .letter_spacing => s.letter_spacing = if (std.ascii.eqlIgnoreCase(value, "normal")) 0 else plainPx(value, a.units) orelse return,
             .vertical_align => {
                 s.raise = null;
@@ -994,14 +975,10 @@ pub const Applier = struct {
             .visibility => s.visible = std.ascii.eqlIgnoreCase(value, "visible"),
             .list_style_type => s.list_style = parseListStyle(value) orelse return,
             .box_sizing => s.border_box = std.ascii.eqlIgnoreCase(value, "border-box"),
-            .width => s.width = parseSize(value, a.units) orelse return,
-            .height => s.height = parseSize(value, a.units) orelse return,
-            .min_width => s.min_width = parseSize(value, a.units) orelse return,
-            .max_width => s.max_width = parseSize(value, a.units) orelse return,
-            .min_height => s.min_height = parseSize(value, a.units) orelse return,
+            inline .width, .height, .min_width, .max_width, .min_height, .max_height, .flex_basis => |p| @field(s, @tagName(p)) = parseSize(value, a.units) orelse return,
             .margin_top, .margin_right, .margin_bottom, .margin_left => {
                 const i = @backingInt(property) - @backingInt(Property.margin_top);
-                s.margin[i] = if (std.ascii.eqlIgnoreCase(value, "auto")) .auto else values.parseLength(value, a.units) orelse return;
+                s.margin[i] = parseLengthOr("auto", value, a.units) orelse return;
             },
             .padding_top, .padding_right, .padding_bottom, .padding_left => {
                 const i = @backingInt(property) - @backingInt(Property.padding_top);
@@ -1019,9 +996,8 @@ pub const Applier = struct {
             },
             .border_top_color, .border_right_color, .border_bottom_color, .border_left_color => {
                 const i = @backingInt(property) - @backingInt(Property.border_top_color);
-                s.border[i].color = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) null else color_mod.parse(value) orelse return;
+                s.border[i].color = parseColorOrCurrent(value) orelse return;
             },
-            .max_height => s.max_height = parseSize(value, a.units) orelse return,
             .background_image => {
                 const end = parser.scanTo(value, 0, ",");
                 s.background_image = if (std.ascii.eqlIgnoreCase(value, "none")) null else parseUrl(parser.trim(value[0..end])) orelse return;
@@ -1046,15 +1022,8 @@ pub const Applier = struct {
                 s.background_repeat = .{ first != .no_repeat and first != .repeat_y, second != .no_repeat and second != .repeat_x };
             },
             .background_position => {
-                var it: parser.ValueIterator = .{ .text = value };
-                var words: [2][]const u8 = .{ it.next() orelse return, "center" };
-                if (it.next()) |v| words[1] = v;
-                const vertical = std.ascii.eqlIgnoreCase(words[0], "top") or std.ascii.eqlIgnoreCase(words[0], "bottom");
-                if (vertical or std.ascii.eqlIgnoreCase(words[1], "left") or std.ascii.eqlIgnoreCase(words[1], "right")) {
-                    std.mem.swap([]const u8, &words[0], &words[1]);
-                }
-                const x = parsePosition(words[0], a.units) orelse return;
-                s.background_position = .{ x, parsePosition(words[1], a.units) orelse return };
+                const x, const y = positionWords(value) orelse return;
+                s.background_position = .{ parsePosition(x, a.units) orelse return, parsePosition(y, a.units) orelse return };
             },
             .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius => {
                 const i = @backingInt(property) - @backingInt(Property.border_top_left_radius);
@@ -1080,44 +1049,25 @@ pub const Applier = struct {
                 const Keyword = enum { inline_start, inline_end };
                 s.clear = if (keyword(Keyword, value)) |k| (if ((k == .inline_start) == s.is_rtl) .right else .left) else keyword(Clear, value) orelse return;
             },
-            .position => s.position = keyword(Position, value) orelse return,
             .top, .right, .bottom, .left => {
                 const i = @backingInt(property) - @backingInt(Property.top);
-                s.inset[i] = if (std.ascii.eqlIgnoreCase(value, "auto")) .auto else values.parseLength(value, a.units) orelse return;
+                s.inset[i] = parseLengthOr("auto", value, a.units) orelse return;
             },
-            .object_fit => s.object_fit = keyword(ObjectFit, value) orelse return,
             .filter => s.invert = parseInvert(value),
             .content => s.content = if (std.ascii.eqlIgnoreCase(value, "none") or std.ascii.eqlIgnoreCase(value, "normal")) null else (try parseContent(a.arena, value)) orelse return,
-            .flex_direction => s.flex_direction = keyword(FlexDirection, value) orelse return,
-            .flex_wrap => s.flex_wrap = keyword(FlexWrap, value) orelse return,
-            .flex_grow => s.flex_grow = parseFactor(value) orelse return,
-            .flex_shrink => s.flex_shrink = parseFactor(value) orelse return,
-            .flex_basis => s.flex_basis = parseSize(value, a.units) orelse return,
-            .justify_content => s.justify_content = parseAlign(value) orelse return,
-            .align_items => s.align_items = parseAlign(value) orelse return,
-            .align_self => s.align_self = parseAlign(value) orelse return,
+            inline .flex_grow, .flex_shrink => |p| @field(s, @tagName(p)) = parseFactor(value) orelse return,
+            inline .justify_content, .justify_items, .justify_self, .align_content, .align_items, .align_self => |p| @field(s, @tagName(p)) = parseAlign(value) orelse return,
             .line_clamp => s.line_clamp = std.fmt.parseInt(u16, value, 10) catch 0,
-            .justify_items => s.justify_items = parseAlign(value) orelse return,
-            .justify_self => s.justify_self = parseAlign(value) orelse return,
-            .align_content => s.align_content = parseAlign(value) orelse return,
-            .row_gap, .column_gap => {
-                const v: Length = if (std.ascii.eqlIgnoreCase(value, "normal")) .auto else values.parseLength(value, a.units) orelse return;
-                s.gap[if (property == .row_gap) 0 else 1] = v;
-            },
+            .row_gap, .column_gap => s.gap[if (property == .row_gap) 0 else 1] = parseLengthOr("normal", value, a.units) orelse return,
             .grid_template_columns => s.grid_columns = if (std.ascii.eqlIgnoreCase(value, "none")) &.{} else (try parseTracks(a.arena, value, a.units)) orelse return,
             .grid_column_start => s.grid_column[0] = parseGridLine(value) orelse return,
             .grid_column_end => s.grid_column[1] = parseGridLine(value) orelse return,
-            .fill => s.fill = parsePaint(value) orelse return,
-            .stroke => s.stroke = parsePaint(value) orelse return,
-            .stop_color => s.stop_color = parsePaint(value) orelse return,
-            .stop_opacity => s.stop_opacity = parseOpacity(value) orelse return,
+            inline .fill, .stroke, .stop_color => |p| @field(s, @tagName(p)) = parsePaint(value) orelse return,
+            inline .opacity, .fill_opacity, .stroke_opacity, .stop_opacity => |p| @field(s, @tagName(p)) = parseOpacity(value) orelse return,
             .mask => s.mask = if (parseReference(value)) |r| r.id else null,
-            .fill_opacity => s.fill_opacity = parseOpacity(value) orelse return,
-            .stroke_opacity => s.stroke_opacity = parseOpacity(value) orelse return,
             .fill_rule => s.fill_evenodd = std.ascii.eqlIgnoreCase(value, "evenodd"),
             .stroke_width => s.stroke_width = std.fmt.parseFloat(f32, value) catch plainPx(value, a.units) orelse return,
             .shape_rendering => s.crisp_edges = std.ascii.eqlIgnoreCase(value, "crispedges") or std.ascii.eqlIgnoreCase(value, "optimizespeed"),
-            .opacity => s.opacity = parseOpacity(value) orelse return,
             .z_index => s.z_index = if (std.ascii.eqlIgnoreCase(value, "auto")) null else std.fmt.parseInt(i32, value, 10) catch return,
             .transform => s.transform = (try parseTransform(a.arena, value, a.units)) orelse return,
             .translate => {
@@ -1127,13 +1077,8 @@ pub const Applier = struct {
                 s.transform = try std.mem.concat(a.arena, TransformOp, &.{ &.{.{ .translate = .{ x, y } }}, s.transform });
             },
             .transform_origin => {
-                var it: parser.ValueIterator = .{ .text = value };
-                var words: [2][]const u8 = .{ it.next() orelse return, "center" };
-                if (it.next()) |v| words[1] = v;
-                if (std.ascii.eqlIgnoreCase(words[0], "top") or std.ascii.eqlIgnoreCase(words[0], "bottom") or std.ascii.eqlIgnoreCase(words[1], "left") or std.ascii.eqlIgnoreCase(words[1], "right")) {
-                    std.mem.swap([]const u8, &words[0], &words[1]);
-                }
-                s.transform_origin = .{ parsePosition(words[0], a.units) orelse return, parsePosition(words[1], a.units) orelse return };
+                const x, const y = positionWords(value) orelse return;
+                s.transform_origin = .{ parsePosition(x, a.units) orelse return, parsePosition(y, a.units) orelse return };
             },
             .text_overflow => s.ellipsis = std.ascii.eqlIgnoreCase(value, "ellipsis"),
             .cursor => {
@@ -1146,7 +1091,7 @@ pub const Applier = struct {
             .box_shadow => s.shadows = (try parseShadows(a.arena, value, a.units)) orelse return,
             .outline_width => s.outline.width = parseBorderWidth(value, a.units) orelse return,
             .outline_style => s.outline.style = if (std.ascii.eqlIgnoreCase(value, "auto")) .solid else parseBorderStyle(value) orelse return,
-            .outline_color => s.outline.color = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) null else color_mod.parse(value) orelse return,
+            .outline_color => s.outline.color = parseColorOrCurrent(value) orelse return,
             .outline_offset => s.outline_offset = plainPx(value, a.units) orelse return,
             .grid_template_rows => s.grid_rows = if (std.ascii.eqlIgnoreCase(value, "none")) &.{} else (try parseTracks(a.arena, value, a.units)) orelse return,
             .grid_row_start => s.grid_row[0] = parseGridLine(value) orelse return,
@@ -1169,13 +1114,11 @@ pub const Applier = struct {
                 if (std.ascii.eqlIgnoreCase(value, "break-word")) s.break_words = true;
             },
             .aspect_ratio => {
-                const slash = std.mem.findScalar(u8, value, '/') orelse value.len;
-                const w = std.fmt.parseFloat(f32, parser.trim(value[0..slash])) catch return;
-                const h = if (slash < value.len) std.fmt.parseFloat(f32, parser.trim(value[slash + 1 ..])) catch return else 1;
+                const width, const height = std.mem.cutScalar(u8, value, '/') orelse .{ value, "1" };
+                const w = std.fmt.parseFloat(f32, parser.trim(width)) catch return;
+                const h = std.fmt.parseFloat(f32, parser.trim(height)) catch return;
                 s.aspect_ratio = if (w > 0 and h > 0) w / h else null;
             },
-            .text_anchor => s.text_anchor = keyword(TextAnchor, value) orelse return,
-            .dominant_baseline => s.dominant_baseline = keyword(DominantBaseline, value) orelse return,
             .stroke_dasharray => {
                 var list: std.ArrayList(f32) = .empty;
                 var it = std.mem.tokenizeAny(u8, value, " ,\t\n");
@@ -1184,7 +1127,6 @@ pub const Applier = struct {
             },
             .appearance => s.appearance_none = std.ascii.eqlIgnoreCase(value, "none"),
             .direction => s.is_rtl = (keyword(enum { ltr, rtl }, value) orelse return) == .rtl,
-            .unicode_bidi => s.unicode_bidi = keyword(UnicodeBidi, value) orelse return,
             .font_synthesis => {
                 var allowed: @TypeOf(s.synthesis) = .{};
                 var it: parser.ValueIterator = .{ .text = value };
@@ -1196,12 +1138,12 @@ pub const Applier = struct {
             },
             .font_synthesis_weight => s.synthesis.weight = !std.ascii.eqlIgnoreCase(value, "none"),
             .font_synthesis_style => s.synthesis.style = !std.ascii.eqlIgnoreCase(value, "none"),
-            .font_variant => if (!s.variant.setAll(value)) return,
-            .font_variant_ligatures => if (!s.variant.setLigatures(value)) return,
-            .font_variant_caps => if (!s.variant.setCaps(value)) return,
-            .font_variant_numeric => if (!s.variant.setNumeric(value)) return,
-            .font_variant_east_asian => if (!s.variant.setEastAsian(value)) return,
-            .font_variant_position => if (!s.variant.setPosition(value)) return,
+            .font_variant => _ = s.variant.setAll(value),
+            .font_variant_ligatures => _ = s.variant.set(.ligatures, value),
+            .font_variant_caps => _ = s.variant.set(.caps, value),
+            .font_variant_numeric => _ = s.variant.set(.numeric, value),
+            .font_variant_east_asian => _ = s.variant.set(.east_asian, value),
+            .font_variant_position => _ = s.variant.set(.position, value),
             .font_kerning => s.variant.kerning = keyword(font_features.Kerning, value) orelse return,
             .font_feature_settings => if (font_features.isValidSettings(value)) {
                 s.feature_settings = if (std.ascii.eqlIgnoreCase(value, "normal")) "" else value;
@@ -1211,7 +1153,7 @@ pub const Applier = struct {
             .column_rule => s.column_rule = parseRule(value, a.units) orelse return,
             .column_rule_width => s.column_rule.width = parseBorderWidth(value, a.units) orelse return,
             .column_rule_style => s.column_rule.style = parseBorderStyle(value) orelse return,
-            .column_rule_color => s.column_rule.color = if (std.ascii.eqlIgnoreCase(value, "currentcolor")) null else color_mod.parse(value) orelse return,
+            .column_rule_color => s.column_rule.color = parseColorOrCurrent(value) orelse return,
             .columns, .column_count, .column_width, .column_fill, .column_span, .break_before, .break_after, .break_inside, .orphans, .widows => multicol.apply(s, property, value, a.units),
             else => unreachable,
         }
@@ -1220,17 +1162,10 @@ pub const Applier = struct {
 
 pub fn copy(dst: *Style, src: *const Style, property: Property) void {
     switch (property) {
-        .display => dst.display = src.display,
-        .color => dst.color = src.color,
+        inline .display, .color, .font_size, .font_weight, .font_family, .line_height, .text_align, .unicode_bidi, .text_transform, .text_indent, .white_space, .letter_spacing, .width, .height, .min_width, .max_width, .min_height, .max_height, .background_image, .background_size, .background_repeat, .background_position, .float, .clear, .position, .object_fit, .content, .flex_direction, .flex_wrap, .flex_grow, .flex_shrink, .flex_basis, .justify_content, .align_items, .align_self, .justify_items, .justify_self, .line_clamp, .align_content, .fill, .fill_opacity, .stroke, .stroke_opacity, .stroke_width, .stop_color, .stop_opacity, .mask, .container_name, .language, .opacity, .z_index, .transform, .transform_origin, .cursor, .pointer_events, .order, .outline_offset, .grid_auto_flow, .grid_auto_rows, .border_collapse, .border_spacing, .aspect_ratio, .text_anchor, .dominant_baseline, .stroke_dasharray => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
         .background_color => dst.background = src.background,
-        .font_size => dst.font_size = src.font_size,
-        .font_weight => dst.font_weight = src.font_weight,
         .font_style => dst.italic = src.italic,
-        .font_family => dst.font_family = src.font_family,
-        .line_height => dst.line_height = src.line_height,
-        .text_align => dst.text_align = src.text_align,
         .direction => dst.is_rtl = src.is_rtl,
-        .unicode_bidi => dst.unicode_bidi = src.unicode_bidi,
         .text_decoration_line => {
             dst.underline = src.underline;
             dst.overline = src.overline;
@@ -1242,10 +1177,6 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .text_decoration_thickness => dst.line_thickness = src.line_thickness,
         .text_decoration_skip_ink => dst.skip_ink = src.skip_ink,
         .text_underline_offset => dst.underline_offset = src.underline_offset,
-        .text_transform => dst.text_transform = src.text_transform,
-        .text_indent => dst.text_indent = src.text_indent,
-        .white_space => dst.white_space = src.white_space,
-        .letter_spacing => dst.letter_spacing = src.letter_spacing,
         .vertical_align => {
             dst.vertical_align = src.vertical_align;
             dst.raise = src.raise;
@@ -1253,11 +1184,6 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .visibility => dst.visible = src.visible,
         .list_style_type => dst.list_style = src.list_style,
         .box_sizing => dst.border_box = src.border_box,
-        .width => dst.width = src.width,
-        .height => dst.height = src.height,
-        .min_width => dst.min_width = src.min_width,
-        .max_width => dst.max_width = src.max_width,
-        .min_height => dst.min_height = src.min_height,
         .margin_top, .margin_right, .margin_bottom, .margin_left => {
             const i = @backingInt(property) - @backingInt(Property.margin_top);
             dst.margin[i] = src.margin[i];
@@ -1299,7 +1225,6 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .grid_column_end => dst.grid_column[1] = src.grid_column[1],
         .fill_rule => dst.fill_evenodd = src.fill_evenodd,
         .shape_rendering => dst.crisp_edges = src.crisp_edges,
-        inline .max_height, .background_image, .background_size, .background_repeat, .background_position, .float, .clear, .position, .object_fit, .content, .flex_direction, .flex_wrap, .flex_grow, .flex_shrink, .flex_basis, .justify_content, .align_items, .align_self, .justify_items, .justify_self, .line_clamp, .align_content, .fill, .fill_opacity, .stroke, .stroke_opacity, .stroke_width, .stop_color, .stop_opacity, .mask => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
         .outline_width => dst.outline.width = src.outline.width,
         .outline_style => dst.outline.style = src.outline.style,
         .outline_color => dst.outline.color = src.outline.color,
@@ -1316,7 +1241,6 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .translate => dst.transform = src.transform,
         .table_layout => dst.table_fixed = src.table_fixed,
         .container_type => dst.is_container = src.is_container,
-        .container_name => dst.container_name = src.container_name,
         .font_synthesis => dst.synthesis = src.synthesis,
         .font_synthesis_weight => dst.synthesis.weight = src.synthesis.weight,
         .font_synthesis_style => dst.synthesis.style = src.synthesis.style,
@@ -1329,8 +1253,6 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .font_kerning => dst.variant.kerning = src.variant.kerning,
         .font_feature_settings => dst.feature_settings = src.feature_settings,
         .text_rendering => dst.variant.fast = src.variant.fast,
-        .language => dst.language = src.language,
-        inline .opacity, .z_index, .transform, .transform_origin, .cursor, .pointer_events, .order, .outline_offset, .grid_auto_flow, .grid_auto_rows, .border_collapse, .border_spacing, .aspect_ratio, .text_anchor, .dominant_baseline, .stroke_dasharray => |p| @field(dst, @tagName(p)) = @field(src, @tagName(p)),
         else => multicol.copy(dst, src, property),
     }
 }
@@ -1404,6 +1326,16 @@ fn parseUrl(whole: []const u8) ?[]const u8 {
 fn isPositionWord(word: []const u8, units: values.Units) bool {
     for ([_][]const u8{ "auto", "contain", "cover" }) |k| if (std.ascii.eqlIgnoreCase(word, k)) return true;
     return parsePosition(word, units) != null;
+}
+
+/// Gives the horizontal one first.
+fn positionWords(value: []const u8) ?[2][]const u8 {
+    const eql = std.ascii.eqlIgnoreCase;
+    var it: parser.ValueIterator = .{ .text = value };
+    const first = it.next() orelse return null;
+    const second = it.next() orelse "center";
+    const is_swapped = eql(first, "top") or eql(first, "bottom") or eql(second, "left") or eql(second, "right");
+    return if (is_swapped) .{ second, first } else .{ first, second };
 }
 
 fn parsePosition(word: []const u8, units: values.Units) ?Length {
@@ -1680,6 +1612,16 @@ fn parseTextAlign(value: []const u8) ?TextAlign {
     };
 }
 
+/// The inner null is the current colour.
+pub fn parseColorOrCurrent(value: []const u8) ??Color {
+    if (std.ascii.eqlIgnoreCase(value, "currentcolor")) return @as(?Color, null);
+    return color_mod.parse(value) orelse return null;
+}
+
+fn parseLengthOr(auto: []const u8, value: []const u8, units: values.Units) ?Length {
+    return if (std.ascii.eqlIgnoreCase(value, auto)) .auto else values.parseLength(value, units);
+}
+
 pub fn parseRule(value: []const u8, units: values.Units) ?Border {
     var result: Border = .{};
     var seen: [3]bool = @splat(false);
@@ -1796,7 +1738,7 @@ pub fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error!
             try out.append(arena, .{ .property = .language, .value = parser.trim(a.value) });
             continue;
         }
-        const Name = enum { bgcolor, color, text, align_, width, height, size, face, hspace, nowrap };
+        const Name = enum { bgcolor, color, text, align_, width, height, size, face, nowrap };
         const key = if (std.mem.eql(u8, a.name, "align")) "align_" else a.name;
         const name = std.meta.stringToEnum(Name, key) orelse continue;
         const property: Property = switch (name) {
@@ -1818,7 +1760,6 @@ pub fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error!
             .face => if (e.tag == .font) .font_family else continue,
             .nowrap => .white_space,
             .height => if (e.tag == .img or e.tag == .svg) .height else continue,
-            .hspace => continue,
         };
         const raw = parser.trim(a.value);
         const value: []const u8 = switch (name) {
@@ -1853,7 +1794,6 @@ fn legacyFontSize(value: []const u8) ?[]const u8 {
 const TestPage = struct {
     arena: Arena,
     doc: *dom.Document,
-    styles: StyleMap,
 
     fn init(html: []const u8, css: []const u8) !*TestPage {
         const page = try std.testing.allocator.create(TestPage);
@@ -1862,7 +1802,7 @@ const TestPage = struct {
         page.doc = try @import("../html/TreeBuilder.zig").parse(arena, html);
         const ua = try parser.parseStylesheet(arena, "div,p{display:block} a:link{color:blue;text-decoration:underline}");
         const author = try parser.parseStylesheet(arena, css);
-        page.styles = try computeStyles(arena, page.doc, .{ .user_agent = &ua, .author = &.{author} }, .{ .width = 800, .height = 600 });
+        try computeStyles(arena, page.doc, .{ .user_agent = &ua, .author = &.{author} }, .{ .width = 800, .height = 600 });
         return page;
     }
 
@@ -1872,7 +1812,8 @@ const TestPage = struct {
     }
 
     fn get(page: *TestPage, id: []const u8) *const Style {
-        return page.styles.get(page.doc.findFragment(id).?).?.style;
+        const computed: *const Computed = @ptrCast(@alignCast(page.doc.findFragment(id).?.computed.?));
+        return computed.style;
     }
 };
 

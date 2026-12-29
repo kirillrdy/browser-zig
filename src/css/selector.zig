@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const dom = @import("../dom.zig");
 const Node = dom.Node;
 const same = dom.same;
+const isSpace = dom.isSpace;
 const scanTo = @import("parser.zig").scanTo;
 const trim = @import("parser.zig").trim;
 
@@ -103,14 +104,15 @@ pub const Nth = struct { a: i32, b: i32, from_end: bool = false, of_type: bool =
 const ParseError = Allocator.Error || error{Invalid};
 
 pub fn parseList(arena: Allocator, text: []const u8) Allocator.Error!?[]const Selector {
-    return parseListDepth(arena, text, 0) catch |err| switch (err) {
-        error.Invalid => null,
-        error.OutOfMemory => |e| e,
-    };
+    return nullIfInvalid(listWithin(arena, text, 0, null));
 }
 
 pub fn parseNested(arena: Allocator, text: []const u8, nesting: *const Nesting) Allocator.Error!?[]const Selector {
-    return nestedList(arena, text, nesting) catch |err| switch (err) {
+    return nullIfInvalid(nestedList(arena, text, nesting));
+}
+
+fn nullIfInvalid(list: ParseError![]const Selector) Allocator.Error!?[]const Selector {
+    return list catch |err| switch (err) {
         error.Invalid => null,
         error.OutOfMemory => |e| e,
     };
@@ -180,10 +182,6 @@ fn highest(list: []const Selector) Specificity {
         if (@as(u32, @bitCast(s.specificity)) > @as(u32, @bitCast(max))) max = s.specificity;
     }
     return max;
-}
-
-fn parseListDepth(arena: Allocator, text: []const u8, depth: usize) ParseError![]const Selector {
-    return listWithin(arena, text, depth, null);
 }
 
 fn listWithin(arena: Allocator, text: []const u8, depth: usize, nesting: ?*const Nesting) ParseError![]const Selector {
@@ -404,19 +402,12 @@ const Parser = struct {
             return p.pseudoElement(std.meta.stringToEnum(PseudoElement, name) orelse .other);
         }
 
+        if (plain_pseudos.get(name)) |simple| {
+            p.specificity.classes +|= 1;
+            return simple;
+        }
         const Kind = enum {
-            root,
-            empty,
-            link,
-            @"any-link",
-            checked,
-            disabled,
-            enabled,
-            @"first-child",
-            @"last-child",
             @"only-child",
-            @"first-of-type",
-            @"last-of-type",
             @"nth-child",
             @"nth-last-child",
             @"nth-of-type",
@@ -425,30 +416,13 @@ const Parser = struct {
             is,
             where,
             matches,
-            hover,
-            active,
-            focus,
-            @"focus-visible",
-            @"focus-within",
-            visited,
-            target,
             host,
             has,
-            @"placeholder-shown",
-            @"read-only",
-            @"read-write",
-            indeterminate,
-            required,
-            optional,
-            defined,
-            scope,
             before,
             after,
             @"first-line",
             @"first-letter",
             lang,
-            valid,
-            invalid,
             state,
         };
         const kind = std.meta.stringToEnum(Kind, name) orelse return error.Invalid;
@@ -476,44 +450,49 @@ const Parser = struct {
             .@"first-line", .@"first-letter" => return p.pseudoElement(.other),
             else => p.specificity.classes +|= 1,
         }
-        return switch (kind) {
-            .root => .root,
-            .lang => .{ .lang = argument orelse return error.Invalid },
-            .empty => .empty,
-            .link, .@"any-link" => .link,
-            .checked => .checked,
-            .disabled => .disabled,
-            .enabled => .enabled,
-            .@"first-child" => .{ .nth = .{ .a = 0, .b = 1 } },
-            .@"last-child" => .{ .nth = .{ .a = 0, .b = 1, .from_end = true } },
-            .@"first-of-type" => .{ .nth = .{ .a = 0, .b = 1, .of_type = true } },
-            .@"last-of-type" => .{ .nth = .{ .a = 0, .b = 1, .from_end = true, .of_type = true } },
-            .@"only-child" => .{ .is = try parseListDepth(p.arena, ":first-child:last-child", p.depth + 1) },
-            .@"nth-child", .@"nth-last-child", .@"nth-of-type", .@"nth-last-of-type" => blk: {
+        switch (kind) {
+            .lang => return .{ .lang = argument orelse return error.Invalid },
+            .@"only-child" => return .{ .is = try listWithin(p.arena, ":first-child:last-child", p.depth + 1, null) },
+            .state => return .{ .custom_state = try wholeIdentifier(p.arena, argument orelse return error.Invalid) },
+            else => {
                 var nth = try parseNth(argument orelse return error.Invalid);
                 nth.from_end = kind == .@"nth-last-child" or kind == .@"nth-last-of-type";
                 nth.of_type = kind == .@"nth-of-type" or kind == .@"nth-last-of-type";
-                break :blk .{ .nth = nth };
+                return .{ .nth = nth };
             },
-            .hover => .{ .state = .hover },
-            .active => .{ .state = .active },
-            .focus, .@"focus-visible" => .{ .state = .focus },
-            .@"focus-within" => .{ .state = .focus_within },
-            .target => .{ .state = .target },
-            .@"placeholder-shown" => .{ .state = .placeholder_shown },
-            .@"read-only" => .{ .state = .read_only },
-            .@"read-write" => .{ .state = .read_write },
-            .indeterminate => .{ .state = .indeterminate },
-            .required => .{ .state = .required },
-            .optional => .{ .state = .optional },
-            .defined => .{ .state = .defined },
-            .valid => .{ .state = .valid },
-            .invalid => .{ .state = .invalid },
-            .state => .{ .custom_state = try wholeIdentifier(p.arena, argument orelse return error.Invalid) },
-            .scope => .{ .state = .scope },
-            else => .never,
-        };
+        }
     }
+
+    const plain_pseudos: std.StaticStringMap(Simple) = .initComptime(.{
+        .{ "root", .root },
+        .{ "empty", .empty },
+        .{ "link", .link },
+        .{ "any-link", .link },
+        .{ "visited", .never },
+        .{ "checked", .checked },
+        .{ "disabled", .disabled },
+        .{ "enabled", .enabled },
+        .{ "first-child", Simple{ .nth = .{ .a = 0, .b = 1 } } },
+        .{ "last-child", Simple{ .nth = .{ .a = 0, .b = 1, .from_end = true } } },
+        .{ "first-of-type", Simple{ .nth = .{ .a = 0, .b = 1, .of_type = true } } },
+        .{ "last-of-type", Simple{ .nth = .{ .a = 0, .b = 1, .from_end = true, .of_type = true } } },
+        .{ "hover", Simple{ .state = .hover } },
+        .{ "active", Simple{ .state = .active } },
+        .{ "focus", Simple{ .state = .focus } },
+        .{ "focus-visible", Simple{ .state = .focus } },
+        .{ "focus-within", Simple{ .state = .focus_within } },
+        .{ "target", Simple{ .state = .target } },
+        .{ "placeholder-shown", Simple{ .state = .placeholder_shown } },
+        .{ "read-only", Simple{ .state = .read_only } },
+        .{ "read-write", Simple{ .state = .read_write } },
+        .{ "indeterminate", Simple{ .state = .indeterminate } },
+        .{ "required", Simple{ .state = .required } },
+        .{ "optional", Simple{ .state = .optional } },
+        .{ "defined", Simple{ .state = .defined } },
+        .{ "scope", Simple{ .state = .scope } },
+        .{ "valid", Simple{ .state = .valid } },
+        .{ "invalid", Simple{ .state = .invalid } },
+    });
 
     fn pseudoElement(p: *Parser, which: PseudoElement) Simple {
         p.specificity.types +|= 1;
@@ -622,7 +601,7 @@ pub const Search = struct {
 };
 
 pub fn matches(selector: *const Selector, node: *const Node) bool {
-    return matchFrom(selector.compounds, node, .{});
+    return matchesIn(selector, node, .{});
 }
 
 pub fn matchesIn(selector: *const Selector, node: *const Node, context: Context) bool {
@@ -734,7 +713,7 @@ fn matchState(state: State, node: *const Node, context: Context) bool {
     };
 }
 
-fn validityOf(node: *const Node) @import("../dom.zig").Validity {
+fn validityOf(node: *const Node) dom.Validity {
     return (node.document.validity orelse return .none)(node);
 }
 
@@ -808,10 +787,6 @@ fn matchHas(list: []const Selector, node: *const Node) bool {
         if (n.data == .element and matchesAny(list, n, .{ .anchor = node })) return true;
     }
     return false;
-}
-
-inline fn isSpace(c: u8) bool {
-    return c == ' ' or (c >= '\t' and c <= '\r' and c != 0x0b);
 }
 
 pub fn hasWord(text: []const u8, word: []const u8) bool {

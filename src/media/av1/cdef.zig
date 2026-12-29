@@ -19,8 +19,7 @@ pub fn isUsed(f: *const Frame) bool {
 pub fn surround(f: *const Frame) void {
     const p = &f.picture;
     for (p.planes[0..p.count], 0..) |*plane, i| {
-        const half_x: u1 = if (i > 0) p.half_x else 0;
-        const half_y: u1 = if (i > 0) p.half_y else 0;
+        const half_x, const half_y = p.halves(i);
         plane.surround(f.columns * 4 >> half_x, f.rows * 4 >> half_y, missing);
     }
 }
@@ -28,8 +27,7 @@ pub fn surround(f: *const Frame) void {
 pub fn run(f: *const Frame, out: *const Picture, from: usize, to: usize) void {
     const p = &f.picture;
     for (p.planes[0..p.count], out.planes[0..p.count], 0..) |*in, *o, i| {
-        const half_x: u1 = if (i > 0) p.half_x else 0;
-        const half_y: u1 = if (i > 0) p.half_y else 0;
+        const half_x, const half_y = p.halves(i);
         const width = f.columns * 4 >> half_x;
         for (from * 4 >> half_y..@min(to, f.rows) * 4 >> half_y) |y| @memcpy(o.at(0, y)[0..width], in.at(0, y)[0..width]);
     }

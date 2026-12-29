@@ -119,9 +119,7 @@ fn getTextContent(vm: *Vm, c: *const Call) Error!Value {
         else => {},
     }
     if (n.first_child) |only| if (only.next == null and only.data == .text) return b.text(vm, only.data.text.items);
-    var out: std.ArrayList(u8) = .empty;
-    try n.appendTextContent(b.scratch(vm), &out);
-    return b.text(vm, out.items);
+    return b.text(vm, try forms.textContent(b.scratch(vm), n));
 }
 
 fn setTextContent(vm: *Vm, c: *const Call) Error!Value {
@@ -201,11 +199,16 @@ fn cloneInto(vm: *Vm, doc: *dom.Document, n: *Node, deep: bool) Error!*Node {
     return copy;
 }
 
-pub fn handlersOf(vm: *Vm, root: *Node) Error!void {
+fn handlersOf(vm: *Vm, root: *Node) Error!void {
     var it: ?*Node = root;
-    while (it) |n| : (it = n.following(root)) if (n.element()) |e| for (e.attributes.items) |a| {
+    while (it) |n| : (it = n.following(root)) try ownHandlers(vm, n);
+}
+
+pub fn ownHandlers(vm: *Vm, n: *Node) Error!void {
+    const e = n.element() orelse return;
+    for (e.attributes.items) |a| {
         if (a.name.len > 2 and a.name[0] == 'o' and a.name[1] == 'n') try events.attributeHandler(vm, n, a.name, a.value);
-    };
+    }
 }
 
 fn copyStates(from: *Node, to: *Node, deep: bool) Allocator.Error!void {
@@ -383,9 +386,7 @@ fn edit(vm: *Vm, c: *const Call) Error!Value {
             } else {
                 const new = try argsToNode(vm, n.document, c.args);
                 if (new == n) return .undefined;
-                if (n.parent) |parent| {
-                    if (new.data == .fragment and new.first_child != null and n.parent == null) try tree.insert(vm, parent, new, null) else try replaceWithNode(vm, n, new);
-                }
+                if (n.parent != null) try replaceWithNode(vm, n, new);
             }
         },
         .replace_children => unreachable,

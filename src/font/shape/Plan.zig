@@ -11,7 +11,6 @@ const Script = unicode.Script;
 const Plan = @This();
 
 script: Script,
-right_to_left: bool,
 shaper: Shaper,
 features: []const Feature,
 lookups: [2][]const Lookup,
@@ -19,11 +18,11 @@ stages: [2][]const Stage,
 chosen: [2]u32,
 found: [2]bool,
 global_mask: u32,
-own: Own,
-marks_in_table: bool,
-uses_positions: bool,
-uses_kern_table: bool,
-falls_back_for_marks: bool,
+own: Own = .{},
+marks_in_table: bool = false,
+uses_positions: bool = false,
+uses_kern_table: bool = false,
+falls_back_for_marks: bool = false,
 
 pub const Shaper = enum {
     plain,
@@ -86,6 +85,10 @@ pub const Feature = struct {
     mask: u32,
     flags: Flags,
     needs_fallback: bool,
+
+    fn lowestBit(f: *const Feature) u32 {
+        return (@as(u32, 1) << f.shift) & f.mask;
+    }
 };
 
 pub const Lookup = struct {
@@ -236,10 +239,9 @@ pub const Builder = struct {
 
 pub const Request = struct {
     script: Script,
-    right_to_left: bool,
+    right_to_left: bool = false,
     language: []const u8 = "",
     features: []const Wanted = &.{},
-    legacy_kerning: bool = false,
 };
 
 fn chooseScript(side: *const Tables.Side, script: Script, chosen: *u32, found: *bool) ?Table {
@@ -263,27 +265,25 @@ fn chooseScript(side: *const Tables.Side, script: Script, chosen: *u32, found: *
     return null;
 }
 
-fn chooseLanguage(side: *const Tables.Side, script: ?Table, tags: []const u32) Table {
-    for (tags) |tag| {
-        const t = side.language(script, tag);
-        if (side.hasLanguage(script, tag)) return t;
-    }
-    return side.language(script, comptime tagOf("dflt"));
+fn chooseLanguage(script: ?Table, tags: []const u32) Table {
+    const t = script orelse return .{};
+    for (tags) |tag| if (Tables.Side.language(t, tag)) |l| return l;
+    return Tables.Side.language(t, comptime tagOf("dflt")) orelse Tables.child(t, 0);
 }
 
-pub fn init(arena: Allocator, tables: *Tables, request: Request) Allocator.Error!Plan {
+pub fn init(arena: Allocator, tables: *Tables, request: Request, legacy_kerning: bool) Allocator.Error!Plan {
     var chosen: [2]u32 = undefined;
     var found: [2]bool = undefined;
     var languages_of: [2]Table = undefined;
     const tags = languages.tagsOf(request.language);
     for (&tables.sides, 0..) |*side, i| {
         const script = chooseScript(side, request.script, &chosen[i], &found[i]);
-        languages_of[i] = chooseLanguage(side, script, tags.slice());
+        languages_of[i] = chooseLanguage(script, tags.slice());
     }
     var b: Builder = .{ .arena = arena, .tables = tables, .script = request.script, .languages = languages_of };
     const shaper: Shaper = .of(request.script, chosen[0]);
     try collect(&b, shaper, request);
-    return compile(&b, shaper, request, chosen, found);
+    return compile(&b, shaper, legacy_kerning, chosen, found);
 }
 
 fn collect(b: *Builder, shaper: Shaper, request: Request) Allocator.Error!void {
@@ -323,7 +323,7 @@ fn collect(b: *Builder, shaper: Shaper, request: Request) Allocator.Error!void {
     }
 }
 
-fn compile(b: *Builder, shaper: Shaper, request: Request, chosen: [2]u32, found: [2]bool) Allocator.Error!Plan {
+fn compile(b: *Builder, shaper: Shaper, legacy_kerning: bool, chosen: [2]u32, found: [2]bool) Allocator.Error!Plan {
     b.merge();
     var required: [2]u16 = undefined;
     var required_stage: [2]u16 = @splat(0);
@@ -353,8 +353,7 @@ fn compile(b: *Builder, shaper: Shaper, request: Request, chosen: [2]u32, found:
     try b.pauseSide(0, .none);
     try b.pauseSide(1, .none);
     var p: Plan = .{
-        .script = request.script,
-        .right_to_left = request.right_to_left,
+        .script = b.script,
         .shaper = shaper,
         .features = features.items,
         .lookups = undefined,
@@ -362,11 +361,6 @@ fn compile(b: *Builder, shaper: Shaper, request: Request, chosen: [2]u32, found:
         .chosen = chosen,
         .found = found,
         .global_mask = global,
-        .own = .{},
-        .marks_in_table = false,
-        .uses_positions = false,
-        .uses_kern_table = false,
-        .falls_back_for_marks = false,
     };
     for (0..2) |side| {
         var lookups: std.ArrayList(Lookup) = .empty;
@@ -388,7 +382,7 @@ fn compile(b: *Builder, shaper: Shaper, request: Request, chosen: [2]u32, found:
         p.lookups[side] = lookups.items;
         p.stages[side] = stages;
     }
-    p.choosePositioning(b.tables, request.legacy_kerning);
+    p.choosePositioning(b.tables, legacy_kerning);
     p.fillOwn();
     return p;
 }
@@ -419,7 +413,7 @@ fn fillOwn(p: *Plan) void {
     p.own.needs_fallback = p.shaper == .arabic and p.script == .arab;
     for (tags, p.own.masks[0..tags.len]) |tag, *mask| {
         const f = p.find(tag);
-        mask.* = if (f) |x| (@as(u32, 1) << x.shift) & x.mask else 0;
+        mask.* = if (f) |x| x.lowestBit() else 0;
         if (p.shaper == .arabic and !@import("arabic.zig").isSyriac(tag)) p.own.needs_fallback = p.own.needs_fallback and f != null and f.?.needs_fallback;
     }
     p.own.is_old = p.shaper == .indic and p.chosen[0] & 0xFF != '2';
@@ -432,5 +426,5 @@ pub fn find(p: *const Plan, tag: u32) ?*const Feature {
 
 pub fn maskOf(p: *const Plan, comptime name: *const [4]u8) u32 {
     const f = p.find(comptime tagOf(name)) orelse return 0;
-    return (@as(u32, 1) << f.shift) & f.mask;
+    return f.lowestBit();
 }

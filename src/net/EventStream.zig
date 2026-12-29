@@ -56,11 +56,12 @@ pub fn create(pool: *Pool, cookies: ?*Cookies, wake: ?Wake, request: net.Request
     s.last_id = try a.dupe(u8, last_id);
     s.request.url = try a.dupe(u8, request.url);
     if (request.initiator) |i| s.request.initiator = try a.dupe(u8, i);
-    const headers = try a.alloc(std.http.Header, if (last_id.len > 0) 3 else 2);
-    headers[0] = .{ .name = "accept", .value = "text/event-stream" };
-    headers[1] = .{ .name = "cache-control", .value = "no-cache" };
-    if (last_id.len > 0) headers[2] = .{ .name = "last-event-id", .value = s.last_id };
-    s.request.headers = headers;
+    const headers = [_]std.http.Header{
+        .{ .name = "accept", .value = "text/event-stream" },
+        .{ .name = "cache-control", .value = "no-cache" },
+        .{ .name = "last-event-id", .value = s.last_id },
+    };
+    s.request.headers = try a.dupe(std.http.Header, headers[0..if (last_id.len > 0) 3 else 2]);
     return s;
 }
 

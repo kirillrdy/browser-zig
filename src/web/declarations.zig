@@ -49,12 +49,8 @@ const Declarations = struct {
     }
 
     fn put(d: *Declarations, a: Allocator, name: []const u8, value: []const u8, important: bool) Allocator.Error!void {
-        for (d.items.items) |*i| if (std.mem.eql(u8, i.name, name)) {
-            i.value = value;
-            i.important = important;
-            return;
-        };
-        try d.items.append(a, .{ .name = name, .value = value, .important = important });
+        const item: Item = .{ .name = name, .value = value, .important = important };
+        if (d.find(name)) |i| i.* = item else try d.items.append(a, item);
     }
 
     fn store(d: *Declarations) Error!void {
@@ -69,8 +65,8 @@ const Declarations = struct {
         d.text = d.node.attr("style");
     }
 
-    fn find(d: *Declarations, name: []const u8) ?Item {
-        for (d.items.items) |i| if (std.mem.eql(u8, i.name, name)) return i;
+    fn find(d: *Declarations, name: []const u8) ?*Item {
+        for (d.items.items) |*i| if (std.mem.eql(u8, i.name, name)) return i;
         return null;
     }
 
@@ -130,12 +126,12 @@ const Declarations = struct {
     }
 
     fn trace(o: *Object, h: *js.Heap) void {
-        const d: *Declarations = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const d = b.hostData(Declarations, o);
         if (b.pageOfNode(d.node).window) |w| h.markCell(w);
     }
 
     fn finalize(o: *Object, gpa: Allocator) void {
-        gpa.destroy(@as(*Declarations, @ptrCast(@alignCast(o.data.host.ptr.?))));
+        gpa.destroy(b.hostData(Declarations, o));
     }
 };
 
@@ -190,7 +186,7 @@ fn propertyName(vm: *Vm, key: Value) Error!?[]const u8 {
 }
 
 fn get(vm: *Vm, o: *Object, key: Value) Error!?Value {
-    const d: *Declarations = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const d = b.hostData(Declarations, o);
     if (key.isInt()) {
         if (d.computed) return null;
         try d.load();
@@ -202,7 +198,7 @@ fn get(vm: *Vm, o: *Object, key: Value) Error!?Value {
 }
 
 fn set(vm: *Vm, o: *Object, key: Value, v: Value) Error!bool {
-    const d: *Declarations = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const d = b.hostData(Declarations, o);
     const name = (try propertyName(vm, key)) orelse return false;
     try d.write(vm, name, if (v == .null) "" else try b.string(vm, v), false);
     return true;
@@ -213,8 +209,7 @@ const class: HostClass = .{ .name = "CSSStyleDeclaration", .get = get, .set = se
 fn make(vm: *Vm, page: *Page, value: Declarations) Error!Value {
     const d = try vm.gpa.create(Declarations);
     d.* = value;
-    const o = try vm.newObjectWith(page.prototype(.CSSStyleDeclaration), .host);
-    o.data = .{ .host = .{ .class = &class, .ptr = d } };
+    const o = try b.newHost(vm, page.prototype(.CSSStyleDeclaration), .host, &class, d);
     return .object(o);
 }
 
@@ -223,7 +218,7 @@ pub fn getStyle(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOfNode(node);
     const wrapper = c.this.asObject();
     const key: Value = .symbol(page.engine.private[5]);
-    if (wrapper.shape.find(key)) |e| return wrapper.slot(e.slot).*;
+    if (b.kept(wrapper, key)) |v| return v;
     const v = try make(vm, page, .{ .node = node, .pseudo = .none, .computed = false });
     try vm.define(wrapper, key, v, .method);
     return v;
@@ -242,7 +237,7 @@ pub fn getComputedStyle(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn this(vm: *Vm, c: *const Call) Error!*Declarations {
-    return @ptrCast(@alignCast(b.hostPointer(c.this, &class) orelse return vm.throwType("Illegal invocation", .{})));
+    return b.thisHost(Declarations, vm, c.this, &class);
 }
 
 fn lowered(vm: *Vm, v: Value) Error![]const u8 {
@@ -305,10 +300,14 @@ fn keyword(a: Allocator, name: []const u8) Allocator.Error![]const u8 {
     return out;
 }
 
-fn colorText(a: Allocator, c: css.Color) Allocator.Error![]const u8 {
+pub fn colorText(a: Allocator, c: css.Color) Allocator.Error![]const u8 {
     if (c.a == 255) return std.fmt.allocPrint(a, "rgb({d}, {d}, {d})", .{ c.r, c.g, c.b });
     const alpha = @round(@as(f64, @floatFromInt(c.a)) / 255 * 1000) / 1000;
     return std.fmt.allocPrint(a, "rgba({d}, {d}, {d}, {d})", .{ c.r, c.g, c.b, alpha });
+}
+
+fn decimal(a: Allocator, v: anytype) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "{d}", .{v});
 }
 
 fn px(a: Allocator, v: f32) Allocator.Error![]const u8 {
@@ -358,7 +357,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         .color => colorText(a, s.color),
         .background_color, .background => colorText(a, s.background),
         .font_size => px(a, s.font_size),
-        .font_weight => std.fmt.allocPrint(a, "{d}", .{s.font_weight}),
+        .font_weight => decimal(a, s.font_weight),
         .font_style => if (s.italic) "italic" else "normal",
         .font_family => s.font_family,
         .font => std.fmt.allocPrint(a, "{s}{d} {d}px {s}", .{ if (s.italic) "italic " else "", s.font_weight, s.font_size, s.font_family }),
@@ -419,8 +418,8 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         .top, .right, .bottom, .left => lengthText(a, s.inset[@backingInt(property) - @backingInt(css.Property.top)], "auto"),
         .flex_direction => keyword(a, @tagName(s.flex_direction)),
         .flex_wrap => keyword(a, @tagName(s.flex_wrap)),
-        .flex_grow => std.fmt.allocPrint(a, "{d}", .{s.flex_grow}),
-        .flex_shrink => std.fmt.allocPrint(a, "{d}", .{s.flex_shrink}),
+        .flex_grow => decimal(a, s.flex_grow),
+        .flex_shrink => decimal(a, s.flex_shrink),
         .flex_basis => lengthText(a, s.flex_basis, "auto"),
         .justify_content => keyword(a, @tagName(s.justify_content)),
         .align_items => keyword(a, @tagName(s.align_items)),
@@ -440,10 +439,10 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         .break_before, .page_break_before, .column_break_before => breakText(a, property, s.break_before),
         .break_after, .page_break_after, .column_break_after => breakText(a, property, s.break_after),
         .break_inside, .page_break_inside, .column_break_inside => breakText(a, property, s.break_inside),
-        .orphans => std.fmt.allocPrint(a, "{d}", .{s.orphans}),
-        .widows => std.fmt.allocPrint(a, "{d}", .{s.widows}),
-        .opacity => std.fmt.allocPrint(a, "{d}", .{s.opacity}),
-        .z_index => if (s.z_index) |z| std.fmt.allocPrint(a, "{d}", .{z}) else "auto",
+        .orphans => decimal(a, s.orphans),
+        .widows => decimal(a, s.widows),
+        .opacity => decimal(a, s.opacity),
+        .z_index => if (s.z_index) |z| decimal(a, z) else "auto",
         .transform => blk: {
             if (s.transform.len == 0) break :blk "none";
             const t = @import("../layout.zig").matrixOf(s, reference, if (box) |x| x.height else 0);
@@ -451,7 +450,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         },
         .cursor => keyword(a, @tagName(s.cursor)),
         .pointer_events => if (s.pointer_events) "auto" else "none",
-        .order => std.fmt.allocPrint(a, "{d}", .{s.order}),
+        .order => decimal(a, s.order),
         .direction => if (s.is_rtl) "rtl" else "ltr",
         .unicode_bidi => keyword(a, @tagName(s.unicode_bidi)),
         .font_synthesis => if (s.synthesis.weight and s.synthesis.style) "weight style small-caps" else if (s.synthesis.weight) "weight small-caps" else if (s.synthesis.style) "style small-caps" else "small-caps",
@@ -475,7 +474,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
             .server => |r| std.fmt.allocPrint(a, "url(\"#{s}\")", .{r.id}),
         },
         .stroke_width => px(a, s.stroke_width),
-        .fill_opacity => std.fmt.allocPrint(a, "{d}", .{s.fill_opacity}),
+        .fill_opacity => decimal(a, s.fill_opacity),
         .content => "normal",
         .box_shadow => "none",
         .filter => "none",
@@ -484,7 +483,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
 }
 
 fn multicolText(a: Allocator, s: *const css.Style, property: css.Property) Allocator.Error![]const u8 {
-    const count = if (s.column_count == 0) "auto" else try std.fmt.allocPrint(a, "{d}", .{s.column_count});
+    const count = if (s.column_count == 0) "auto" else try decimal(a, s.column_count);
     const width = if (s.column_width) |w| try px(a, w) else "auto";
     if (property == .column_count or (property == .columns and s.column_width == null)) return count;
     if (property == .column_width or s.column_count == 0) return width;
@@ -592,21 +591,20 @@ pub const Sheet = struct {
 const sheet_class: HostClass = .{ .name = "CSSStyleSheet", .trace = traceSheet };
 
 fn traceSheet(o: *Object, h: *js.Heap) void {
-    const s: *Sheet = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const s = b.hostData(Sheet, o);
     if (s.page.window) |w| h.markCell(w);
 }
 
 pub fn sheetObject(vm: *Vm, s: *Sheet) Error!Value {
     if (s.object) |o| return .object(o);
-    const o = try vm.newObjectWith(s.page.prototype(.CSSStyleSheet), .platform);
-    o.data = .{ .host = .{ .class = &sheet_class, .ptr = s } };
+    const o = try b.newHost(vm, s.page.prototype(.CSSStyleSheet), .platform, &sheet_class, s);
     s.object = o;
     try s.page.wrappers.append(s.page.arena.allocator(), o);
     return .object(o);
 }
 
-pub fn sheetFrom(v: Value) ?*Sheet {
-    return @ptrCast(@alignCast(b.hostPointer(v, &sheet_class) orelse return null));
+fn sheetFrom(v: Value) ?*Sheet {
+    return b.hostFrom(Sheet, v, &sheet_class);
 }
 
 pub fn constructSheet(vm: *Vm, c: *const Call) Error!Value {
@@ -618,7 +616,7 @@ pub fn constructSheet(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn thisSheet(vm: *Vm, c: *const Call) Error!*Sheet {
-    return sheetFrom(c.this) orelse vm.throwType("Illegal invocation", .{});
+    return b.thisHost(Sheet, vm, c.this, &sheet_class);
 }
 
 fn cssRules(vm: *Vm, c: *const Call) Error!Value {
@@ -699,7 +697,7 @@ fn getAdopted(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisNode(vm, c);
     const wrapper = c.this.asObject();
     const key: Value = .symbol(b.pageOfNode(n).engine.private[6]);
-    if (wrapper.shape.find(key)) |e| return wrapper.slot(e.slot).*;
+    if (b.kept(wrapper, key)) |v| return v;
     const list = try vm.newArray(&.{});
     try vm.define(wrapper, key, .object(list), .method);
     return .object(list);

@@ -293,7 +293,6 @@ pub noinline fn collect(vm: *Vm) void {
     if (h.collecting) return;
     h.collecting = true;
     defer h.collecting = false;
-    h.flushFreeWords();
     h.markAll(&vm.names);
     h.markOptional(vm.absent);
     for (vm.symbols) |s| h.markCell(s);
@@ -508,6 +507,13 @@ pub fn newNative(vm: *Vm, own_name: Value, f: function.NativeFn, options: Native
     return o;
 }
 
+/// Gives `o` a method whose name is `key`.
+pub fn defineNative(vm: *Vm, o: *Object, key: Value, f: function.NativeFn, options: NativeOptions) Error!*Object {
+    const method = try vm.newNative(key, f, options);
+    try vm.define(o, key, .object(method), .method);
+    return method;
+}
+
 pub fn newClosure(vm: *Vm, code: *Code, frame: *Frame) Allocator.Error!*Object {
     if (code.upvalues.len == 0) {
         const c = try vm.heap.create(Closure);
@@ -621,9 +627,13 @@ pub fn describeKey(vm: *Vm, key: Value) Error![]u8 {
 }
 
 pub fn throwKey(vm: *Vm, comptime format: []const u8, key: Value) Error {
+    return vm.throwKeyError(.type_error, format, key);
+}
+
+pub fn throwKeyError(vm: *Vm, kind: ErrorKind, comptime format: []const u8, key: Value) Error {
     const text = try vm.describeKey(key);
     defer vm.gpa.free(text);
-    return vm.throwType(format, .{text});
+    return vm.throwError(kind, format, .{text});
 }
 
 pub const Property = struct {
@@ -1579,7 +1589,7 @@ pub fn instanceOf(vm: *Vm, v: Value, target: Value) Error!bool {
     if (!target.isObject()) return vm.throwType("Right-hand side of 'instanceof' is not callable", .{});
     const f = try vm.get(target, vm.wellKnown(.hasInstance));
     if (!f.isNullish()) {
-        if (f.isObject() and f.asObject().class == .native_function and f.asObject().cell(function.Native).magic == ordinary_has_instance) return vm.ordinaryHasInstance(target, v);
+        if (f.hasClass(.native_function) and f.asObject().cell(function.Native).magic == ordinary_has_instance) return vm.ordinaryHasInstance(target, v);
         return (try vm.call(f, target, &.{v})).truthy();
     }
     if (!isCallable(target)) return vm.throwType("Right-hand side of 'instanceof' is not callable", .{});

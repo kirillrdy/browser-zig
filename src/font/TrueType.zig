@@ -50,8 +50,20 @@ pub const Table = struct {
         if (at + 4 > t.bytes.len) return 0;
         return std.mem.readInt(u32, t.bytes[at..][0..4], .big);
     }
+    pub fn fractionAt(t: Table, at: usize) f32 {
+        return @as(f32, @floatFromInt(t.i16At(at))) / 16384;
+    }
     pub fn from(t: Table, at: usize) Table {
         return .{ .bytes = t.bytes[@min(at, t.bytes.len)..] };
+    }
+    pub fn between(t: Table, start: usize, end: usize) Table {
+        if (end <= start or end > t.bytes.len) return .{};
+        return .{ .bytes = t.bytes[start..end] };
+    }
+    /// The data of one glyph; short offsets are stored divided by two.
+    pub fn partAt(t: Table, offsets: Table, i: usize, is_long: bool) Table {
+        if (is_long) return t.between(offsets.u32At(i * 4), offsets.u32At(i * 4 + 4));
+        return t.between(@as(usize, offsets.u16At(i * 2)) * 2, @as(usize, offsets.u16At(i * 2 + 2)) * 2);
     }
 };
 
@@ -79,6 +91,7 @@ pub fn init(data: []const u8, options: Options) Error!TrueType {
     const coordinates = axisCoordinates(file, options.weight);
     const cff: ?Cff = if (file.find("CFF2") orelse file.find("CFF ")) |t| .init(t, coordinates) else null;
     const locations = file.find("CBLC");
+    const cmap = file.find("cmap") orelse return error.UnsupportedFont;
     if (cff == null and locations == null and (file.find("glyf") == null or file.find("loca") == null)) return error.UnsupportedFont;
     const upem = head.u16At(18);
     if (upem < 16 or upem > 16384) return error.UnsupportedFont;
@@ -94,8 +107,8 @@ pub fn init(data: []const u8, options: Options) Error!TrueType {
         .bitmaps = if (locations) |t| .{ .locations = t, .data = file.find("CBDT") orelse .{} } else null,
         .hmtx = file.find("hmtx") orelse return error.UnsupportedFont,
         .kern = file.find("kern") orelse .{},
-        .cmap = chooseCmap(file.find("cmap") orelse return error.UnsupportedFont) orelse return error.UnsupportedFont,
-        .is_symbol = hasSymbols(file),
+        .cmap = chooseCmap(cmap) orelse return error.UnsupportedFont,
+        .is_symbol = hasSymbols(cmap),
         .long_loca = head.u16At(50) != 0,
         .glyph_count = maxp.u16At(4),
         .h_metric_count = @max(1, hhea.u16At(34)),
@@ -149,11 +162,11 @@ fn axisCoordinates(file: Tables, weight: f32) [Variations.max_axes]f32 {
         else
             0;
         for (1..@max(1, pairs)) |k| {
-            const from = f2dot14(mapping, 2 + (k - 1) * 4);
-            const to = f2dot14(mapping, 2 + k * 4);
+            const from = mapping.fractionAt(2 + (k - 1) * 4);
+            const to = mapping.fractionAt(2 + k * 4);
             if (v < from or v > to or to <= from) continue;
-            const a = f2dot14(mapping, 4 + (k - 1) * 4);
-            v = a + (f2dot14(mapping, 4 + k * 4) - a) * (v - from) / (to - from);
+            const a = mapping.fractionAt(4 + (k - 1) * 4);
+            v = a + (mapping.fractionAt(4 + k * 4) - a) * (v - from) / (to - from);
             break;
         }
         out[i] = @round(v * 16384) / 16384;
@@ -184,8 +197,7 @@ fn chooseCmap(cmap: Table) ?Table {
     return best;
 }
 
-fn hasSymbols(file: Tables) bool {
-    const cmap = file.find("cmap") orelse return false;
+fn hasSymbols(cmap: Table) bool {
     var found = false;
     for (0..cmap.u16At(2)) |i| switch (cmap.u32At(4 + i * 8)) {
         0x3_0000 => found = true,
@@ -281,7 +293,7 @@ fn pointCount(f: *const TrueType, glyph: u16) usize {
     return n;
 }
 
-fn componentSize(flags: u16) usize {
+pub fn componentSize(flags: u16) usize {
     const place: usize = if (flags & 1 != 0) 8 else 6;
     return place + @as(usize, if (flags & 0x8 != 0) 2 else if (flags & 0x40 != 0) 4 else if (flags & 0x80 != 0) 8 else 0);
 }
@@ -347,14 +359,8 @@ const Builder = struct {
 };
 
 fn glyphData(f: *const TrueType, glyph: u16) Table {
-    const i: usize = glyph;
-    if (i >= f.glyph_count) return .{};
-    const start, const end = if (f.long_loca)
-        .{ @as(usize, f.loca.u32At(i * 4)), @as(usize, f.loca.u32At(i * 4 + 4)) }
-    else
-        .{ @as(usize, f.loca.u16At(i * 2)) * 2, @as(usize, f.loca.u16At(i * 2 + 2)) * 2 };
-    if (end <= start or end > f.glyf.bytes.len) return .{};
-    return .{ .bytes = f.glyf.bytes[start..end] };
+    if (glyph >= f.glyph_count) return .{};
+    return f.glyf.partAt(f.loca, glyph, f.long_loca);
 }
 
 fn addGlyph(f: *const TrueType, out: *Builder, glyph: u16, transform: Transform, depth: usize) Allocator.Error!void {
@@ -400,27 +406,23 @@ fn addCompound(f: *const TrueType, out: *Builder, t: Table, glyph: u16, transfor
             inner.y += m[which][1];
         }
         if (flags & 0x8 != 0) {
-            inner.a = f2dot14(t, at);
+            inner.a = t.fractionAt(at);
             inner.d = inner.a;
             at += 2;
         } else if (flags & 0x40 != 0) {
-            inner.a = f2dot14(t, at);
-            inner.d = f2dot14(t, at + 2);
+            inner.a = t.fractionAt(at);
+            inner.d = t.fractionAt(at + 2);
             at += 4;
         } else if (flags & 0x80 != 0) {
-            inner.a = f2dot14(t, at);
-            inner.b = f2dot14(t, at + 2);
-            inner.c = f2dot14(t, at + 4);
-            inner.d = f2dot14(t, at + 6);
+            inner.a = t.fractionAt(at);
+            inner.b = t.fractionAt(at + 2);
+            inner.c = t.fractionAt(at + 4);
+            inner.d = t.fractionAt(at + 6);
             at += 8;
         }
         try f.addGlyph(out, component, transform.compose(inner), depth - 1);
         if (flags & 0x20 == 0) return;
     }
-}
-
-fn f2dot14(t: Table, at: usize) f32 {
-    return @as(f32, @floatFromInt(t.i16At(at))) / 16384;
 }
 
 fn addSimple(f: *const TrueType, out: *Builder, t: Table, glyph: u16, contours: usize, transform: Transform, depth: usize) Allocator.Error!void {

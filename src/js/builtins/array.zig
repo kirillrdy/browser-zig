@@ -1,5 +1,4 @@
 const std = @import("std");
-const Heap = @import("../Heap.zig");
 const Vm = @import("../Vm.zig");
 const Error = Vm.Error;
 const Call = Vm.Call;
@@ -13,6 +12,7 @@ const helpers = @import("helpers.zig");
 const number = @import("../number.zig");
 
 const max_length: f64 = 9007199254740991;
+const max_array_length = std.math.maxInt(u32);
 
 fn indexKey(vm: *Vm, i: usize) Error!Value {
     if (i <= std.math.maxInt(i32)) return .int(@intCast(i));
@@ -47,8 +47,24 @@ fn remove(vm: *Vm, o: *Object, i: usize) Error!void {
 }
 
 fn isDense(vm: *Vm, o: *Object) bool {
-    return vm.hasFastIteration(o) and o.element_count == o.length and o.extensible and o.length_writable and
-        std.mem.findScalar(Value, o.items(), .empty) == null;
+    return isPlain(vm, o) and std.mem.findScalar(Value, o.items(), .empty) == null;
+}
+
+fn isPlain(vm: *Vm, o: *Object) bool {
+    return vm.hasFastIteration(o) and o.element_count == o.length and o.extensible and o.length_writable;
+}
+
+fn isEmptyAndFast(vm: *Vm, o: *Object) bool {
+    return o.element_count == 0 and vm.hasFastIteration(o);
+}
+
+/// Copies elements of `source` to the end of those of `o`.
+fn appendElements(vm: *Vm, o: *Object, source: *const Object, start: usize, count: usize) Error!void {
+    const n = o.element_count;
+    try o.reserveElements(&vm.heap, n + count);
+    @memcpy(o.elements[n..][0..count], source.elements[start..][0..count]);
+    o.element_count = @intCast(n + count);
+    o.length = o.element_count;
 }
 
 fn constructor(vm: *Vm, c: *const Call) Error!Value {
@@ -56,7 +72,7 @@ fn constructor(vm: *Vm, c: *const Call) Error!Value {
     const o = try vm.newObjectWith(try vm.prototypeFor(target, .array_prototype), .array);
     if (c.args.len == 1 and c.args[0].isNumber()) {
         const d = c.args[0].asNumber();
-        if (d < 0 or d != @trunc(d) or d > 4294967295) return vm.throwRange("Invalid array length", .{});
+        if (d < 0 or d != @trunc(d) or d > max_array_length) return vm.throwRange("Invalid array length", .{});
         o.length = @trunc(d);
         if (d <= 100_000) try o.reserveElements(&vm.heap, @trunc(d));
         return .object(o);
@@ -148,9 +164,14 @@ fn speciesCreate(vm: *Vm, o: *Object, n: usize) Error!*Object {
     return (try vm.construct(target, &.{.from(n)}, target)).asObject();
 }
 
+/// Makes an empty array that `n` elements are to be pushed to.
+fn newFor(vm: *Vm, n: usize) Error!*Object {
+    if (n > max_array_length) return vm.throwRange("Invalid array length", .{});
+    return vm.newArray(&.{});
+}
+
 fn newSized(vm: *Vm, n: usize) Error!*Object {
-    if (n > 4294967295) return vm.throwRange("Invalid array length", .{});
-    const o = try vm.newArray(&.{});
+    const o = try newFor(vm, n);
     o.length = @intCast(n);
     return o;
 }
@@ -158,7 +179,7 @@ fn newSized(vm: *Vm, n: usize) Error!*Object {
 fn push(vm: *Vm, c: *const Call) Error!Value {
     if (c.this.isObject()) {
         const o = c.this.asObject();
-        if (vm.hasFastIteration(o) and o.element_count == o.length and o.extensible and o.length_writable) {
+        if (isPlain(vm, o)) {
             for (c.args) |v| try o.push(&vm.heap, v);
             return .from(o.length);
         }
@@ -187,10 +208,6 @@ fn pop(vm: *Vm, c: *const Call) Error!Value {
     try remove(vm, o, n - 1);
     try putLength(vm, o, n - 1);
     return v;
-}
-
-fn isPlain(vm: *Vm, o: *Object) bool {
-    return vm.hasFastIteration(o) and o.element_count == o.length and o.extensible and o.length_writable;
 }
 
 fn shift(vm: *Vm, c: *const Call) Error!Value {
@@ -248,11 +265,8 @@ fn slice(vm: *Vm, c: *const Call) Error!Value {
     const end = try vm.relativeIndex(c.arg(1), n, n);
     const count = end -| start;
     const r = try speciesCreate(vm, o, count);
-    if (count > 0 and vm.hasFastIteration(o) and end <= o.element_count and r.class == .array and r.element_count == 0 and vm.hasFastIteration(r)) {
-        try r.reserveElements(&vm.heap, count);
-        @memcpy(r.elements[0..count], o.elements[start..end]);
-        r.element_count = @intCast(count);
-        r.length = @intCast(count);
+    if (count > 0 and vm.hasFastIteration(o) and end <= o.element_count and isEmptyAndFast(vm, r)) {
+        try appendElements(vm, r, o, start, count);
         return .object(r);
     }
     var k: usize = 0;
@@ -265,19 +279,24 @@ fn slice(vm: *Vm, c: *const Call) Error!Value {
     return .object(r);
 }
 
+fn deleteCount(vm: *Vm, c: *const Call, n: usize, start: usize) Error!usize {
+    return switch (c.args.len) {
+        0 => 0,
+        1 => n - start,
+        else => @trunc(std.math.clamp(try vm.toInteger(c.arg(1)), 0, @as(f64, @floatFromInt(n - start)))),
+    };
+}
+
 fn splice(vm: *Vm, c: *const Call) Error!Value {
     const o = try vm.toObject(c.this);
     const n = try vm.lengthOf(o);
     const start = try vm.relativeIndex(c.arg(0), n, 0);
     const inserted = if (c.args.len > 2) c.args[2..] else &.{};
-    const count: usize = if (c.args.len == 0) 0 else if (c.args.len == 1) n - start else @trunc(std.math.clamp(try vm.toInteger(c.arg(1)), 0, @as(f64, @floatFromInt(n - start))));
+    const count = try deleteCount(vm, c, n, start);
     if (@as(f64, @floatFromInt(n)) + @as(f64, @floatFromInt(inserted.len)) - @as(f64, @floatFromInt(count)) > max_length) return vm.throwType("Array-like length too large", .{});
     const removed = try speciesCreate(vm, o, count);
-    if (isDense(vm, o) and n == o.length and removed.class == .array and removed.element_count == 0 and vm.hasFastIteration(removed)) {
-        try removed.reserveElements(&vm.heap, count);
-        @memcpy(removed.elements[0..count], o.elements[start..][0..count]);
-        removed.element_count = @intCast(count);
-        removed.length = @intCast(count);
+    if (isDense(vm, o) and n == o.length and isEmptyAndFast(vm, removed)) {
+        try appendElements(vm, removed, o, start, count);
         const total = n - count + inserted.len;
         try o.reserveElements(&vm.heap, total);
         @memmove(o.elements[start + inserted.len .. total], o.elements[start + count .. n]);
@@ -321,10 +340,7 @@ fn concat(vm: *Vm, c: *const Call) Error!Value {
         const len = try vm.lengthOf(x);
         if (@as(f64, @floatFromInt(n)) + @as(f64, @floatFromInt(len)) > max_length) return vm.throwType("Array-like length too large", .{});
         if (isPlain(vm, x) and isPlain(vm, r) and r.length == n) {
-            try r.reserveElements(&vm.heap, n + len);
-            @memcpy(r.elements[n .. n + len], x.items());
-            r.element_count = @intCast(n + len);
-            r.length = r.element_count;
+            try appendElements(vm, r, x, 0, len);
             n += len;
             continue;
         }
@@ -593,7 +609,6 @@ fn flatMap(vm: *Vm, c: *const Call) Error!Value {
 const Sorter = struct {
     vm: *Vm,
     compare: Value,
-    failure: ?Error = null,
 
     fn before(s: *Sorter, a: Value, b: Value) Error!bool {
         if (b == .undefined) return true;
@@ -618,8 +633,8 @@ pub fn sortValues(vm: *Vm, items: []Value, compare: Value) Error!void {
             if (!v.isString() and v != .undefined) break false;
         } else true;
         if (!strings) {
-            const pairs = try vm.gpa.alloc(Value, items.len * 2);
-            defer vm.gpa.free(pairs);
+            const sorted = try vm.gpa.alloc(Value, items.len);
+            defer vm.gpa.free(sorted);
             const texts = try vm.newArray(&.{});
             for (items) |v| try texts.push(&vm.heap, if (v == .undefined) v else .string(try vm.toString(v)));
             const order = try vm.gpa.alloc(u32, items.len);
@@ -637,8 +652,8 @@ pub fn sortValues(vm: *Vm, items: []Value, compare: Value) Error!void {
                     return a.asString().flat().order(b.asString().flat()) == .lt;
                 }
             }.less);
-            for (order, 0..) |x, i| pairs[i] = items[x];
-            @memcpy(items, pairs[0..items.len]);
+            for (sorted, order) |*v, x| v.* = items[x];
+            @memcpy(items, sorted);
             return;
         }
     }
@@ -675,13 +690,19 @@ fn mergeSort(s: *Sorter, items: []Value, scratch: []Value) Error!void {
     }
 }
 
+fn comparator(vm: *Vm, c: *const Call) Error!Value {
+    const f = c.arg(0);
+    if (f != .undefined and !Vm.isCallable(f)) return vm.throwType("The comparison function must be either a function or undefined", .{});
+    return f;
+}
+
 fn sort(vm: *Vm, c: *const Call) Error!Value {
-    if (c.arg(0) != .undefined and !Vm.isCallable(c.arg(0))) return vm.throwType("The comparison function must be either a function or undefined", .{});
+    const compare = try comparator(vm, c);
     const o = try vm.toObject(c.this);
     const n = try vm.lengthOf(o);
     const list = try vm.newArray(&.{});
     for (0..n) |i| if (try has(vm, o, i)) try list.push(&vm.heap, try at(vm, o, i));
-    try sortValues(vm, list.items(), c.arg(0));
+    try sortValues(vm, list.items(), compare);
     if (isDense(vm, o) and o.length == list.length) {
         @memcpy(o.items(), list.items());
         return .object(o);
@@ -695,27 +716,21 @@ fn sort(vm: *Vm, c: *const Call) Error!Value {
     return .object(o);
 }
 
-fn copy(vm: *Vm, o: *Object, n: usize) Error!*Object {
-    if (n > 4294967295) return vm.throwRange("Invalid array length", .{});
-    const r = try vm.newArray(&.{});
+fn toSorted(vm: *Vm, c: *const Call) Error!Value {
+    const compare = try comparator(vm, c);
+    const o = try vm.toObject(c.this);
+    const n = try vm.lengthOf(o);
+    const r = try newFor(vm, n);
     try r.reserveElements(&vm.heap, @min(n, 1 << 20));
     for (0..n) |i| try r.push(&vm.heap, try at(vm, o, i));
-    return r;
-}
-
-fn toSorted(vm: *Vm, c: *const Call) Error!Value {
-    if (c.arg(0) != .undefined and !Vm.isCallable(c.arg(0))) return vm.throwType("The comparison function must be either a function or undefined", .{});
-    const o = try vm.toObject(c.this);
-    const r = try copy(vm, o, try vm.lengthOf(o));
-    try sortValues(vm, r.items(), c.arg(0));
+    try sortValues(vm, r.items(), compare);
     return .object(r);
 }
 
 fn toReversed(vm: *Vm, c: *const Call) Error!Value {
     const o = try vm.toObject(c.this);
     const n = try vm.lengthOf(o);
-    if (n > 4294967295) return vm.throwRange("Invalid array length", .{});
-    const r = try vm.newArray(&.{});
+    const r = try newFor(vm, n);
     for (0..n) |i| try r.push(&vm.heap, try at(vm, o, n - 1 - i));
     return .object(r);
 }
@@ -724,12 +739,11 @@ fn toSpliced(vm: *Vm, c: *const Call) Error!Value {
     const o = try vm.toObject(c.this);
     const n = try vm.lengthOf(o);
     const start = try vm.relativeIndex(c.arg(0), n, 0);
-    const count: usize = if (c.args.len == 0) 0 else if (c.args.len == 1) n - start else @trunc(std.math.clamp(try vm.toInteger(c.arg(1)), 0, @as(f64, @floatFromInt(n - start))));
+    const count = try deleteCount(vm, c, n, start);
     const inserted = if (c.args.len > 2) c.args[2..] else &.{};
     const total = n - count + inserted.len;
     if (@as(f64, @floatFromInt(total)) > max_length) return vm.throwType("Array-like length too large", .{});
-    if (total > 4294967295) return vm.throwRange("Invalid array length", .{});
-    const r = try vm.newArray(&.{});
+    const r = try newFor(vm, total);
     for (0..start) |i| try r.push(&vm.heap, try at(vm, o, i));
     for (inserted) |v| try r.push(&vm.heap, v);
     for (start + count..n) |i| try r.push(&vm.heap, try at(vm, o, i));
@@ -742,8 +756,7 @@ fn with(vm: *Vm, c: *const Call) Error!Value {
     const relative = try vm.toInteger(c.arg(0));
     const i = if (relative < 0) @as(f64, @floatFromInt(n)) + relative else relative;
     if (i < 0 or i >= @as(f64, @floatFromInt(n))) return vm.throwRange("Invalid index : {d}", .{relative});
-    if (n > 4294967295) return vm.throwRange("Invalid array length", .{});
-    const r = try vm.newArray(&.{});
+    const r = try newFor(vm, n);
     for (0..n) |k| try r.push(&vm.heap, if (@as(f64, @floatFromInt(k)) == i) c.arg(1) else try at(vm, o, k));
     return .object(r);
 }
@@ -756,7 +769,7 @@ fn iterator(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn iteratorNext(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .array_iterator) return vm.throwType("next method called on incompatible receiver", .{});
+    if (!c.this.hasClass(.array_iterator)) return vm.throwType("next method called on incompatible receiver", .{});
     const it = c.this.asObject().cell(collections.Iterator);
     const o = it.target orelse return try vm.iterResult(.undefined, true);
     if (o.class == .typed_array) _ = try typed_array.viewOf(vm, .object(o));
@@ -785,9 +798,7 @@ pub fn installShared(vm: *Vm, p: *Object) Error!void {
         .{ "entries", iterator, 0, 2 },                                     .{ "toLocaleString", toLocaleString, 0, 0 },
     };
     for (list) |m| {
-        const key = try vm.keyFrom(m[0]);
-        const f = try vm.newNative(key, m[1], .{ .length = m[2], .magic = m[3] | flag });
-        try vm.define(p, key, .object(f), .method);
+        const f = try helpers.method(vm, p, m[0], m[1], m[2], m[3] | flag);
         if (std.mem.eql(u8, m[0], "values")) {
             try vm.define(p, vm.wellKnown(.iterator), .object(f), .method);
             if (flag == 0) vm.realm.set(.array_values, f);
@@ -810,16 +821,12 @@ pub fn install(vm: *Vm) Error!void {
         .{ "toSpliced", toSpliced, 2 }, .{ "with", with, 2 },
     });
     try installShared(vm, p);
-    inline for (.{ .{ "map", Visit.map }, .{ "filter", Visit.filter } }) |m| {
-        const key = try vm.keyFrom(m[0]);
-        try vm.define(p, key, .object(try vm.newNative(key, visit, .{ .length = 1, .magic = @backingInt(m[1]) })), .method);
-    }
+    _ = try helpers.method(vm, p, "map", visit, 1, @backingInt(Visit.map));
+    _ = try helpers.method(vm, p, "filter", visit, 1, @backingInt(Visit.filter));
     const blocked = try vm.newObjectWith(null, .object);
     for ([_][]const u8{ "at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values" }) |name| try vm.createData(blocked, try vm.keyFrom(name), .true);
     try vm.define(p, vm.wellKnown(.unscopables), .object(blocked), .read_only);
     const ip = vm.realm.get(.array_iterator_prototype);
-    const next = try vm.newNative(vm.name(.next), iteratorNext, .{});
-    vm.realm.set(.array_iterator_next, next);
-    try vm.define(ip, vm.name(.next), .object(next), .method);
+    vm.realm.set(.array_iterator_next, try helpers.method(vm, ip, "next", iteratorNext, 0, 0));
     try helpers.tag(vm, ip, "Array Iterator");
 }

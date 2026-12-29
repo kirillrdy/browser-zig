@@ -5,7 +5,6 @@ const Call = Vm.Call;
 const Value = @import("../value.zig").Value;
 const string = @import("../string.zig");
 const String = string.String;
-const Object = @import("../object.zig").Object;
 const number = @import("../number.zig");
 const unicode = @import("../unicode.zig");
 const regexp = @import("../regexp.zig");
@@ -28,7 +27,7 @@ fn constructor(vm: *Vm, c: *const Call) Error!Value {
 
 fn valueOf(vm: *Vm, c: *const Call) Error!Value {
     if (c.this.isString()) return c.this;
-    if (c.this.isObject() and c.this.asObject().class == .string) return c.this.asObject().data.value;
+    if (c.this.hasClass(.string)) return c.this.asObject().data.value;
     return vm.throwType("String.prototype.valueOf requires that 'this' be a String", .{});
 }
 
@@ -49,11 +48,7 @@ fn fromCodePoint(vm: *Vm, c: *const Call) Error!Value {
     for (c.args) |a| {
         const d = try vm.toNumber(a);
         if (d != @trunc(d) or d < 0 or d > 0x10FFFF or d != d) return vm.throwRange("Invalid code point {d}", .{d});
-        const x: u32 = @trunc(d);
-        if (x < 0x10000) try out.append(vm.gpa, @intCast(x)) else {
-            try out.append(vm.gpa, @intCast(0xD800 + ((x - 0x10000) >> 10)));
-            try out.append(vm.gpa, @intCast(0xDC00 + ((x - 0x10000) & 0x3FF)));
-        }
+        try unicode.appendCodePoint(vm.gpa, &out, @trunc(d));
     }
     return .string(try .fromUtf16(&vm.heap, out.items));
 }
@@ -285,14 +280,16 @@ fn split(vm: *Vm, c: *const Call) Error!Value {
     return .object(list);
 }
 
+fn requireGlobal(vm: *Vm, rx: Value, comptime message: []const u8) Error!void {
+    const flags = try vm.get(rx, vm.name(.flags));
+    if (flags.isNullish()) return vm.throwType("flags is null or undefined", .{});
+    if ((try (try vm.toString(flags)).slice(&vm.heap)).find(.{ .narrow = "g" }, 0) == null) return vm.throwType(message, .{});
+}
+
 fn replace(vm: *Vm, c: *const Call) Error!Value {
     const all = c.native().magic == 1;
     if (c.this.isNullish()) return vm.throwType("String.prototype.replace called on null or undefined", .{});
-    if (all and try regexp.isRegExp(vm, c.arg(0))) {
-        const flags = try vm.get(c.arg(0), vm.name(.flags));
-        if (flags.isNullish()) return vm.throwType("flags is null or undefined", .{});
-        if ((try (try vm.toString(flags)).slice(&vm.heap)).find(.{ .narrow = "g" }, 0) == null) return vm.throwType("replaceAll must be called with a global RegExp", .{});
-    }
+    if (all and try regexp.isRegExp(vm, c.arg(0))) try requireGlobal(vm, c.arg(0), "replaceAll must be called with a global RegExp");
     if (try delegated(vm, c, .replace)) |r| return r;
     const s = try thisString(vm, c);
     const needle = try vm.toString(c.arg(0));
@@ -328,11 +325,7 @@ fn match(vm: *Vm, c: *const Call) Error!Value {
         1 => .matchAll,
         else => .search,
     };
-    if (which == .matchAll and !c.this.isNullish() and try regexp.isRegExp(vm, c.arg(0))) {
-        const flags = try vm.get(c.arg(0), vm.name(.flags));
-        if (flags.isNullish()) return vm.throwType("flags is null or undefined", .{});
-        if ((try (try vm.toString(flags)).slice(&vm.heap)).find(.{ .narrow = "g" }, 0) == null) return vm.throwType("String.prototype.matchAll called with a non-global RegExp argument", .{});
-    }
+    if (which == .matchAll and !c.this.isNullish() and try regexp.isRegExp(vm, c.arg(0))) try requireGlobal(vm, c.arg(0), "String.prototype.matchAll called with a non-global RegExp argument");
     if (try delegated(vm, c, which)) |r| return r;
     const s = try thisString(vm, c);
     const source = if (c.arg(0) == .undefined) vm.name(.empty).asString() else try vm.toString(c.arg(0));
@@ -430,7 +423,7 @@ pub fn compareWith(vm: *Vm, a: *String, b: *String, options: Value) Error!Value 
     });
 }
 
-fn loneSurrogate(text: String.Slice, i: usize) bool {
+pub fn loneSurrogate(text: String.Slice, i: usize) bool {
     const x = text.at(i);
     if (x < 0xD800 or x >= 0xE000) return false;
     if (x < 0xDC00) return !(i + 1 < text.len() and text.at(i + 1) >= 0xDC00 and text.at(i + 1) < 0xE000);
@@ -493,7 +486,7 @@ fn iterator(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn iteratorNext(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .string_iterator) return vm.throwType("next method called on incompatible receiver", .{});
+    if (!c.this.hasClass(.string_iterator)) return vm.throwType("next method called on incompatible receiver", .{});
     const it = c.this.asObject().cell(regexp.StringIterator);
     const text = try it.text.slice(&vm.heap);
     if (it.index >= text.len()) return try vm.iterResult(.undefined, true);
@@ -524,16 +517,11 @@ pub fn install(vm: *Vm) Error!void {
         .{ "matchAll", match, 1, 1 },                .{ "search", match, 1, 2 },
     };
     for (magic) |m| {
-        const key = try vm.keyFrom(m[0]);
-        const n = try vm.newNative(key, m[1], .{ .length = m[2], .magic = m[3] });
-        try vm.define(p, key, .object(n), .method);
+        const n = try helpers.method(vm, p, m[0], m[1], m[2], m[3]);
         if (std.mem.eql(u8, m[0], "trimStart")) try vm.define(p, try vm.keyFrom("trimLeft"), .object(n), .method);
         if (std.mem.eql(u8, m[0], "trimEnd")) try vm.define(p, try vm.keyFrom("trimRight"), .object(n), .method);
     }
-    for (tags, 0..) |t, i| {
-        const key = try vm.keyFrom(t[0]);
-        try vm.define(p, key, .object(try vm.newNative(key, html, .{ .length = @intFromBool(t[2].len > 0), .magic = @intCast(i) })), .method);
-    }
+    for (tags, 0..) |t, i| _ = try helpers.method(vm, p, t[0], html, @intFromBool(t[2].len > 0), @intCast(i));
     const ip = vm.realm.get(.string_iterator_prototype);
     try helpers.methods(vm, ip, &.{.{ "next", iteratorNext, 0 }});
     try helpers.tag(vm, ip, "String Iterator");

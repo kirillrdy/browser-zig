@@ -5,6 +5,7 @@ const Value = @import("value.zig").Value;
 const cell_types = @import("cells.zig").types;
 const Pool = @import("Pool.zig");
 const Code = @import("bytecode.zig").Code;
+const MapData = @import("collections.zig").MapData;
 
 const Heap = @This();
 
@@ -26,7 +27,7 @@ high: usize = 0,
 allocated: usize = 0,
 threshold: usize = usual_threshold,
 gray: std.ArrayList(*anyopaque) = .empty,
-ephemerons: std.ArrayList(*anyopaque) = .empty,
+ephemerons: std.ArrayList(*MapData) = .empty,
 live_external: usize = 0,
 collecting: bool = false,
 prototype_epoch: u32 = 1,
@@ -111,8 +112,6 @@ pub fn deinit(h: *Heap) void {
     h.codes.deinit(h.marking);
     h.pool.deinit(h.gpa);
 }
-
-pub inline fn flushFreeWords(_: *Heap) void {}
 
 pub inline fn registerFinalizer(_: *Heap, ptr: *const anyopaque) void {
     headerOf(ptr).needs_finalize = true;
@@ -253,19 +252,13 @@ pub fn drain(h: *Heap) void {
             },
             else => unreachable,
         };
-        for (h.ephemerons.items) |ptr| {
-            const map: *@import("collections.zig").MapData = @ptrCast(@alignCast(ptr));
-            map.traceEphemerons(h);
-        }
+        for (h.ephemerons.items) |m| m.traceEphemerons(h);
         if (h.gray.items.len == 0) return;
     }
 }
 
 pub fn sweep(h: *Heap) void {
-    for (h.ephemerons.items) |ptr| {
-        const map: *@import("collections.zig").MapData = @ptrCast(@alignCast(ptr));
-        map.dropDead();
-    }
+    for (h.ephemerons.items) |m| m.dropDead();
     h.ephemerons.clearRetainingCapacity();
     for (h.codes.items) |c| c.forgetDead();
     h.codes.clearRetainingCapacity();
@@ -306,9 +299,8 @@ pub fn sweep(h: *Heap) void {
         live += used * block.cell_size;
         i += 1;
     }
-    const kept_external = h.live_external;
+    h.allocated = live + h.live_external;
     h.live_external = 0;
-    h.allocated = live + kept_external;
     h.survived = h.allocated;
     h.threshold = if (h.stress) 0 else @max(h.least_threshold, h.allocated * 2);
 }

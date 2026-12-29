@@ -34,13 +34,6 @@ pub fn init(child_allocator: Allocator) Arena {
     return .{ .child_allocator = child_allocator };
 }
 
-pub fn initBuffer(child_allocator: Allocator, buffer: []align(@alignOf(Node)) u8) Arena {
-    return .{
-        .child_allocator = child_allocator,
-        .state = .{ .first = null, .position = @intFromPtr(buffer.ptr), .end = @intFromPtr(buffer.ptr) + buffer.len },
-    };
-}
-
 pub fn deinit(arena: Arena) void {
     var it = arena.state.first;
     while (it) |node| {

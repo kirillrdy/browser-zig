@@ -132,13 +132,8 @@ fn transpose(lines: *Lines) void {
             else => [4][2]usize{ .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 } },
         };
         inline for (pairs, 0..) |pair, i| {
-            const spot = switch (step[0]) {
-                4 => i * 2,
-                2 => i / 2 * 4 + i % 2 * 2,
-                else => i * 2,
-            };
-            to[spot] = @shuffle(T, from[pair[0]], from[pair[1]], low);
-            to[spot + 1] = @shuffle(T, from[pair[0]], from[pair[1]], high);
+            to[i * 2] = @shuffle(T, from[pair[0]], from[pair[1]], low);
+            to[i * 2 + 1] = @shuffle(T, from[pair[0]], from[pair[1]], high);
         }
         lines.* = out;
     }

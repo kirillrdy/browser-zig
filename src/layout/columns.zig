@@ -12,14 +12,13 @@ const Edges = sizes.Edges;
 const contentHeight = sizes.contentHeight;
 const usedMargins = sizes.usedMargins;
 const snap = sizes.snap;
-const rows = @import("fragment_rows.zig");
 
 const infinity = std.math.inf(f32);
 const far = 1e9;
 const gap_unit = 1.0 / 32.0;
 
 const Press = enum { none, gentle, hard };
-const slack = 1.0 / 128.0;
+pub const slack = 1.0 / 128.0;
 const max_columns = 20_000;
 const max_passes = 60;
 const max_work = 2_000_000;
@@ -425,7 +424,7 @@ pub const Strip = struct {
 
     fn pastMargins(s: *const Strip, cursor: *const Cursor) f32 {
         const end = s.list.items[@min(s.current, s.list.items.len - 1)].end - s.offset;
-        return @max(cursor.y, @min(end, cursor.y + cursor.positive + cursor.negative));
+        return @max(cursor.y, @min(end, cursor.landing()));
     }
 
     pub fn trim(s: *const Strip, cursor: *Cursor) void {
@@ -714,10 +713,7 @@ fn flowIn(l: *Layout, strip: *Strip, box: *Box, x: f32, width: f32, cursor: *Cur
     while (i < box.children.len) {
         const child = box.children[i];
         if (child.isOut()) {
-            child.static = null;
-            child.home = null;
-            child.x = if (box.style.is_rtl) x + width else x;
-            child.y = cursor.y + cursor.positive + cursor.negative;
+            child.leaveAt(if (box.style.is_rtl) x + width else x, cursor.landing());
             i += 1;
             continue;
         }
@@ -1045,16 +1041,9 @@ pub fn close(l: *Layout, cursor: *Cursor, flow_end: f32, edge: f32) Allocator.Er
     strip.current = try strip.column(strip.offset + cursor.y);
 }
 
-fn onlyFloats(box: *const Box) bool {
-    for (box.inlines) |i| {
-        if (i != .float and i != .absolute and !(i == .text and std.mem.findNone(u8, i.text.text, " ") == null)) return false;
-    }
-    return true;
-}
-
 fn lines(l: *Layout, strip: *Strip, box: *Box, x: f32, width: f32, cursor: *Cursor, floats: *Floats) Allocator.Error!void {
-    if (onlyFloats(box)) {
-        _ = try l.lines(box, x, cursor.y + cursor.positive + cursor.negative, width, floats);
+    if (box.hasOnlyFloats()) {
+        _ = try l.lines(box, x, cursor.landing(), width, floats);
         return;
     }
     try land(strip, cursor, 0);
@@ -1277,5 +1266,3 @@ fn span(l: *Layout, strip: *Strip, box: *Box, cursor: *Cursor, floats: *Floats, 
     floats.items.clearRetainingCapacity();
     cursor.y = start;
 }
-
-pub const fragmentRows = rows.fragment;

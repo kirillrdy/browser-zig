@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const parser = @import("parser.zig");
+const values = @import("values.zig");
 const Wanted = @import("../font/shape/Plan.zig").Wanted;
 const tagOf = @import("../font/shape/unicode.zig").tagOf;
 const eql = std.ascii.eqlIgnoreCase;
@@ -94,7 +95,7 @@ pub const Variant = packed struct(u32) {
         return true;
     }
 
-    fn set(v: *Variant, group: Group, value: []const u8) bool {
+    pub fn set(v: *Variant, group: Group, value: []const u8) bool {
         var new = v.*;
         new.clear(group);
         if (group == .ligatures and eql(value, "none")) {
@@ -105,26 +106,6 @@ pub const Variant = packed struct(u32) {
         }
         v.* = new;
         return true;
-    }
-
-    pub fn setLigatures(v: *Variant, value: []const u8) bool {
-        return v.set(.ligatures, value);
-    }
-
-    pub fn setCaps(v: *Variant, value: []const u8) bool {
-        return v.set(.caps, value);
-    }
-
-    pub fn setNumeric(v: *Variant, value: []const u8) bool {
-        return v.set(.numeric, value);
-    }
-
-    pub fn setEastAsian(v: *Variant, value: []const u8) bool {
-        return v.set(.east_asian, value);
-    }
-
-    pub fn setPosition(v: *Variant, value: []const u8) bool {
-        return v.set(.position, value);
     }
 
     pub fn setAll(v: *Variant, value: []const u8) bool {
@@ -235,10 +216,7 @@ pub const Variant = packed struct(u32) {
 };
 
 fn keyword(comptime T: type, value: []const u8) ?T {
-    var buffer: [32]u8 = undefined;
-    if (value.len > buffer.len) return null;
-    for (value, 0..) |c, i| buffer[i] = if (c == '-') '_' else if (c == '_') return null else std.ascii.toLower(c);
-    const k = std.meta.stringToEnum(T, buffer[0..value.len]) orelse return null;
+    const k = values.keyword(T, value) orelse return null;
     return if (k == .normal) null else k;
 }
 
@@ -305,10 +283,10 @@ test "variants and settings" {
     var v: Variant = .{};
     try std.testing.expect(v.setAll("small-caps no-common-ligatures Tabular-Nums slashed-zero"));
     try std.testing.expectEqualStrings("no-common-ligatures small-caps tabular-nums slashed-zero", try v.wholeText(a));
-    try std.testing.expect(!v.setNumeric("tabular-nums nonsense"));
-    try std.testing.expect(!v.setLigatures("normal contextual"));
-    try std.testing.expect(!v.setCaps("small_caps"));
-    try std.testing.expect(v.setLigatures("none"));
+    try std.testing.expect(!v.set(.numeric, "tabular-nums nonsense"));
+    try std.testing.expect(!v.set(.ligatures, "normal contextual"));
+    try std.testing.expect(!v.set(.caps, "small_caps"));
+    try std.testing.expect(v.set(.ligatures, "none"));
     try std.testing.expectEqualStrings("none", try v.text(a, .ligatures));
     const l: List = .of(v, "'liga', \"ss01\" 3, 'calt' off", false);
     const expected = [_]Wanted{ .{ .tag = tagOf("liga"), .value = 1 }, .{ .tag = tagOf("clig"), .value = 0 }, .{ .tag = tagOf("calt"), .value = 0 }, .{ .tag = tagOf("smcp"), .value = 1 }, .{ .tag = tagOf("tnum"), .value = 1 }, .{ .tag = tagOf("zero"), .value = 1 }, .{ .tag = tagOf("ss01"), .value = 3 } };

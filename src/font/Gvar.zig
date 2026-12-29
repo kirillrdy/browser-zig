@@ -24,18 +24,8 @@ pub fn init(table: Table, coordinates: [max_axes]f32) ?Gvar {
 
 fn dataOf(g: *const Gvar, glyph: u16) Table {
     if (glyph >= g.table.u16At(12)) return .{};
-    const i: usize = glyph;
-    const start, const end = if (g.table.u16At(14) & 1 != 0)
-        .{ @as(usize, g.table.u32At(20 + i * 4)), @as(usize, g.table.u32At(24 + i * 4)) }
-    else
-        .{ @as(usize, g.table.u16At(20 + i * 2)) * 2, @as(usize, g.table.u16At(22 + i * 2)) * 2 };
     const all = g.table.from(g.table.u32At(16));
-    if (end <= start or end > all.bytes.len) return .{};
-    return .{ .bytes = all.bytes[start..end] };
-}
-
-fn number(t: Table, at: usize) f32 {
-    return @as(f32, @floatFromInt(t.i16At(at))) / 16384;
+    return all.partAt(g.table.from(20), glyph, g.table.u16At(14) & 1 != 0);
 }
 
 fn weightOf(g: *const Gvar, header: Table, flags: u16) f32 {
@@ -44,12 +34,12 @@ fn weightOf(g: *const Gvar, header: Table, flags: u16) f32 {
     const inner = header.from(4 + if (flags & 0x8000 != 0) size else 0);
     var out: f32 = 1;
     for (0..g.axes) |i| {
-        const p = number(peak, i * 2);
+        const p = peak.fractionAt(i * 2);
         const v = g.coordinates[i];
         if (p == 0 or v == p) continue;
         if (flags & 0x4000 != 0) {
-            const from = number(inner, i * 2);
-            const to = number(inner, size + i * 2);
+            const from = inner.fractionAt(i * 2);
+            const to = inner.fractionAt(size + i * 2);
             if (v <= from or v >= to) return 0;
             out *= if (v < p) (v - from) / (p - from) else (to - v) / (to - p);
         } else {

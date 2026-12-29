@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const Lexer = @import("Lexer.zig");
 const Pattern = @import("Pattern.zig");
+const string = @import("string.zig");
 const Node = ast.Node;
 const Tag = Lexer.Tag;
 
@@ -184,13 +185,17 @@ fn finishBlock(body: []const *Node, scope: *const Scope) ast.Block {
     return .{ .body = body, .lexicals = scope.lexicals.values(), .functions = scope.functions.items };
 }
 
+fn alreadyDeclared(p: *Parser, name: []const u8, pos: u32) Error {
+    return p.failAt(pos, try std.fmt.allocPrint(p.arena, "Identifier '{s}' has already been declared", .{name}));
+}
+
 fn declareLexical(p: *Parser, name: []const u8, kind: @FieldType(ast.Lexical, "kind"), pos: u32) Error!void {
     const entry = try p.scope.lexicals.getOrPut(p.arena, name);
     if (entry.found_existing) {
         const both_functions = entry.value_ptr.kind == .function and kind == .function and !p.context.strict;
-        if (!both_functions) return p.failAt(pos, try std.fmt.allocPrint(p.arena, "Identifier '{s}' has already been declared", .{name}));
+        if (!both_functions) return p.alreadyDeclared(name, pos);
     } else if (kind != .parameter and p.scope.variables.contains(name)) {
-        return p.failAt(pos, try std.fmt.allocPrint(p.arena, "Identifier '{s}' has already been declared", .{name}));
+        return p.alreadyDeclared(name, pos);
     }
     entry.value_ptr.* = .{ .name = name, .kind = kind };
 }
@@ -202,8 +207,7 @@ fn isRestricted(p: *const Parser, name: []const u8) bool {
 fn declareVariable(p: *Parser, name: []const u8, pos: u32) Error!void {
     var scope: ?*Scope = p.scope;
     while (scope) |s| : (scope = s.parent) {
-        if (s.lexicals.get(name)) |l| if (l.kind != .parameter)
-            return p.failAt(pos, try std.fmt.allocPrint(p.arena, "Identifier '{s}' has already been declared", .{name}));
+        if (s.lexicals.get(name)) |l| if (l.kind != .parameter) return p.alreadyDeclared(name, pos);
         try s.variables.put(p.arena, name, {});
         if (s.is_function) break;
     }
@@ -269,10 +273,7 @@ fn parseStatementListItem(p: *Parser) Error!*Node {
         .kw_export => return p.parseExport(),
         .identifier => {
             if (p.isWord("let") and try p.startsLet()) return p.parseLexicalDeclaration(.let);
-            if (p.isWord("async")) {
-                const after = try p.peekToken();
-                if (after.tag == .kw_function and !after.newline_before) return p.parseFunctionDeclaration(false);
-            }
+            if (try p.startsAsyncFunction()) return p.parseFunctionDeclaration(false);
         },
         else => {},
     }
@@ -287,6 +288,12 @@ fn startsLet(p: *Parser) Error!bool {
     };
 }
 
+fn startsAsyncFunction(p: *Parser) Error!bool {
+    if (!p.isWord("async")) return false;
+    const after = try p.peekToken();
+    return after.tag == .kw_function and !after.newline_before;
+}
+
 fn parseFunctionDeclaration(p: *Parser, default_export: bool) Error!*Node {
     const pos = p.lexer.token.start;
     const function = try p.parseFunction(false, default_export);
@@ -299,7 +306,7 @@ fn parseFunctionDeclaration(p: *Parser, default_export: bool) Error!*Node {
         also_var = true;
     } else {
         const existing = p.scope.lexicals.get(name);
-        if (existing) |e| if (!e.plain or !plain) return p.failAt(pos, try std.fmt.allocPrint(p.arena, "Identifier '{s}' has already been declared", .{name}));
+        if (existing) |e| if (!e.plain or !plain) return p.alreadyDeclared(name, pos);
         try p.declareLexical(name, .function, pos);
         p.scope.lexicals.getPtr(name).?.plain = plain;
         if (!p.scope.is_function and !p.context.strict and plain) also_var = blk: {
@@ -561,8 +568,7 @@ fn parseTry(p: *Parser) Error!*Node {
             try p.expect(.r_paren);
         }
         handler = try p.parseBlock();
-        for (handler.?.lexicals) |l| if (outer.lexicals.contains(l.name) and l.kind != .function)
-            return p.failAt(pos, try std.fmt.allocPrint(p.arena, "Identifier '{s}' has already been declared", .{l.name}));
+        for (handler.?.lexicals) |l| if (outer.lexicals.contains(l.name) and l.kind != .function) return p.alreadyDeclared(l.name, pos);
         names = outer.lexicals.values();
     }
     const finalizer = if (try p.eat(.kw_finally)) try p.parseBlock() else null;
@@ -600,9 +606,8 @@ fn parseSwitch(p: *Parser) Error!*Node {
 fn identifierAllowed(p: *Parser) bool {
     const t = p.lexer.token;
     if (t.tag != .identifier) return false;
-    const reserved = [_][]const u8{ "let", "static", "implements", "interface", "package", "private", "protected", "public", "yield" };
-    if (p.context.strict) for (reserved) |r| if (std.mem.eql(u8, r, t.text)) return false;
-    if ((p.context.is_generator) and std.mem.eql(u8, t.text, "yield")) return false;
+    if (p.context.strict and isStrictReserved(t.text)) return false;
+    if (p.context.is_generator and std.mem.eql(u8, t.text, "yield")) return false;
     if ((p.context.is_async or p.is_module or p.context.is_static_block) and std.mem.eql(u8, t.text, "await")) return false;
     return true;
 }
@@ -662,8 +667,7 @@ fn parseBindingTarget(p: *Parser) Error!*Node {
         },
         else => {
             const name = try p.parseIdentifier();
-            if (p.context.strict and (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "arguments")))
-                return p.failAt(pos, "Unexpected eval or arguments in strict mode");
+            if (p.isRestricted(name)) return p.failAt(pos, "Unexpected eval or arguments in strict mode");
             return p.node(pos, .{ .identifier = name });
         },
     }
@@ -692,8 +696,7 @@ fn toPattern(p: *Parser, n: *Node, binding: bool) Error!*Node {
     switch (n.data) {
         .identifier => |name| {
             if (binding and n.parens) return p.failAt(n.pos, "Invalid destructuring assignment target");
-            if (p.context.strict and (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "arguments")))
-                return p.failAt(n.pos, "Unexpected eval or arguments in strict mode");
+            if (p.isRestricted(name)) return p.failAt(n.pos, "Unexpected eval or arguments in strict mode");
             return n;
         },
         .member, .index, .private_member => {
@@ -808,14 +811,13 @@ fn parseYield(p: *Parser) Error!*Node {
     if (p.context.in_parameters) return p.fail("Yield expression not allowed in formal parameter");
     p.last_suspend = pos;
     try p.advance();
-    if (p.lexer.token.newline_before) return p.node(pos, .{ .yield = .{ .argument = null, .delegate = false } });
-    if (try p.eat(.star)) return p.node(pos, .{ .yield = .{ .argument = try p.parseAssignment(), .delegate = true } });
-    switch (p.tag()) {
-        .r_paren, .r_bracket, .r_brace, .comma, .semicolon, .colon, .eof, .kw_in => return p.node(pos, .{ .yield = .{ .argument = null, .delegate = false } }),
-        .template => if (p.lexer.source[p.lexer.token.start] == '}') return p.node(pos, .{ .yield = .{ .argument = null, .delegate = false } }),
-        else => {},
-    }
-    return p.node(pos, .{ .yield = .{ .argument = try p.parseAssignment(), .delegate = false } });
+    const bare = p.lexer.token.newline_before or switch (p.tag()) {
+        .r_paren, .r_bracket, .r_brace, .comma, .semicolon, .colon, .eof, .kw_in => true,
+        .template => p.lexer.source[p.lexer.token.start] == '}',
+        else => false,
+    };
+    const delegate = !bare and try p.eat(.star);
+    return p.node(pos, .{ .yield = .{ .argument = if (bare) null else try p.parseAssignment(), .delegate = delegate } });
 }
 
 fn parseConditional(p: *Parser, start: ?*Node, pos: u32) Error!*Node {
@@ -938,8 +940,7 @@ fn parseUnary(p: *Parser) Error!*Node {
 
 fn checkSimpleTarget(p: *Parser, n: *Node) Error!void {
     switch (n.data) {
-        .identifier => |name| if (p.context.strict and (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "arguments")))
-            return p.failAt(n.pos, "Unexpected eval or arguments in strict mode"),
+        .identifier => |name| if (p.isRestricted(name)) return p.failAt(n.pos, "Unexpected eval or arguments in strict mode"),
         .member, .index, .private_member => {},
         else => return p.failAt(n.pos, "Invalid left-hand side expression in postfix operation"),
     }
@@ -1106,8 +1107,8 @@ fn parsePrimary(p: *Parser) Error!*Node {
             const r = try p.lexer.rescanRegExp();
             const flags = Pattern.Flags.parse(.{ .narrow = r.flags }) orelse return p.failAt(t.start, "Invalid regular expression flags");
             var diagnostics: Pattern.Diagnostics = .{};
-            const wide = !isAscii(r.pattern);
-            const units: @import("string.zig").String.Slice = if (wide) .{ .wide = std.unicode.wtf8ToWtf16LeAlloc(p.arena, r.pattern) catch return error.OutOfMemory } else .{ .narrow = r.pattern };
+            const wide = string.asciiLength(r.pattern) < r.pattern.len;
+            const units: string.String.Slice = if (wide) .{ .wide = std.unicode.wtf8ToWtf16LeAlloc(p.arena, r.pattern) catch return error.OutOfMemory } else .{ .narrow = r.pattern };
             _ = Pattern.compile(p.arena, p.arena, units, flags, &diagnostics) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidPattern => return p.failAt(t.start, try std.fmt.allocPrint(p.arena, "Invalid regular expression: /{s}/: {s}", .{ r.pattern, diagnostics.message })),
@@ -1119,10 +1120,7 @@ fn parsePrimary(p: *Parser) Error!*Node {
         .l_bracket => return p.parseArray(),
         .l_brace => return p.parseObject(),
         .l_paren => return p.parseCover(),
-        .kw_function => {
-            const f = try p.parseFunction(true, false);
-            return p.node(t.start, .{ .function = f });
-        },
+        .kw_function => return p.node(t.start, .{ .function = try p.parseFunction(true, false) }),
         .kw_class => return p.node(t.start, .{ .class = try p.parseClass(false) }),
         .kw_import => {
             try p.advance();
@@ -1212,15 +1210,11 @@ fn parseArray(p: *Parser) Error!*Node {
 fn parsePropertyKey(p: *Parser) Error!ast.Key {
     const t = p.lexer.token;
     switch (t.tag) {
-        .string => {
-            try p.advance();
-            return .{ .name = t.text };
-        },
         .number => {
             try p.advance();
             return .{ .number = t.number };
         },
-        .bigint => {
+        .string, .bigint => {
             try p.advance();
             return .{ .name = t.text };
         },
@@ -1438,10 +1432,7 @@ fn parseArrow(p: *Parser, pos: u32, cover: []const *Node, is_async: bool) Error!
         f.expression_body = true;
         f.body = .{ .body = body };
         f.end = p.previous_end;
-        f.strict = context.strict;
-        f.uses_arguments = context.uses_arguments;
-        f.uses_this = context.uses_this;
-        f.uses_super = context.uses_super;
+        copyUses(f, &context);
         p.popFunction(saved);
     }
     return p.node(pos, .{ .function = f });
@@ -1464,10 +1455,14 @@ fn parseFunctionBody(p: *Parser, f: *ast.Function) Error!void {
     for (p.scope.lexicals.values()) |l| if (l.kind != .parameter) try lexicals.append(p.arena, l);
     f.body = .{ .body = body, .lexicals = lexicals.items, .functions = p.scope.functions.items };
     f.variables = p.context.variables.keys();
-    f.strict = p.context.strict;
-    f.uses_arguments = p.context.uses_arguments;
-    f.uses_this = p.context.uses_this;
-    f.uses_super = p.context.uses_super;
+    copyUses(f, p.context);
+}
+
+fn copyUses(f: *ast.Function, context: *const Context) void {
+    f.strict = context.strict;
+    f.uses_arguments = context.uses_arguments;
+    f.uses_this = context.uses_this;
+    f.uses_super = context.uses_super;
 }
 
 fn parseFunctionRest(p: *Parser, f: *ast.Function) Error!void {
@@ -1542,11 +1537,6 @@ fn parseMethod(p: *Parser, start: u32, key: ast.Key, kind: @FieldType(ast.Functi
 }
 
 const PrivateKind = struct { accessor: @FieldType(Modifiers, "accessor"), static: bool, complete: bool = false };
-
-fn isAscii(text: []const u8) bool {
-    for (text) |c| if (c >= 0x80) return false;
-    return true;
-}
 
 fn isStrictReserved(name: []const u8) bool {
     for ([_][]const u8{ "let", "static", "implements", "interface", "package", "private", "protected", "public", "yield" }) |r| if (std.mem.eql(u8, r, name)) return true;
@@ -1754,11 +1744,7 @@ fn parseExport(p: *Parser) Error!*Node {
     if (try p.eat(.kw_default)) {
         var local: []const u8 = "*default*";
         var result: *Node = undefined;
-        const is_async_function = p.isWord("async") and blk: {
-            const after = try p.peekToken();
-            break :blk after.tag == .kw_function and !after.newline_before;
-        };
-        if (p.tag() == .kw_function or is_async_function) {
+        if (p.tag() == .kw_function or try p.startsAsyncFunction()) {
             result = try p.parseFunctionDeclaration(true);
             local = result.data.function_declaration.function.name;
         } else if (p.tag() == .kw_class) {

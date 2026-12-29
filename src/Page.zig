@@ -10,7 +10,6 @@ const Cascade = @import("css/cascade.zig");
 const Image = @import("Image.zig");
 const layout = @import("layout.zig");
 const Builder = @import("layout/Builder.zig");
-const TreeBuilder = @import("html/TreeBuilder.zig");
 const js = @import("js/js.zig");
 const Value = js.Value;
 const Object = js.Object;
@@ -33,6 +32,7 @@ const tree_ops = @import("web/tree.zig");
 const url_parser = @import("web/url.zig");
 const workers = @import("web/workers.zig");
 const window_bindings = @import("web/window.zig");
+const Context = @import("web/threads/Thread.zig").Context;
 
 const Page = @This();
 
@@ -56,7 +56,7 @@ is_starting: bool = false,
 bypasses_cache: bool = false,
 prefers_cache: bool = false,
 sources: std.StringHashMapUnmanaged(net.Response) = .empty,
-context: ?*const @import("web/threads/Thread.zig").Context = null,
+context: ?*const Context = null,
 origin_url: ?[]const u8 = null,
 fonts: @import("font/WebFonts.zig") = undefined,
 fonts_queued: bool = false,
@@ -136,17 +136,7 @@ pub fn create(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.View
     return createAs(engine, parent, frame, viewport, false);
 }
 
-pub fn createWorker(engine: *Engine, url: []const u8) Error!*Page {
-    return createWorkerAs(engine, url, null);
-}
-
-pub fn createDedicated(engine: *Engine, context: *const @import("web/threads/Thread.zig").Context) Error!*Page {
-    const page = try createWorkerAs(engine, context.url, context);
-    page.is_starting = true;
-    return page;
-}
-
-fn createWorkerAs(engine: *Engine, url: []const u8, context: ?*const @import("web/threads/Thread.zig").Context) Error!*Page {
+pub fn createWorker(engine: *Engine, url: []const u8, context: ?*const Context) Error!*Page {
     const page = try createAs(engine, null, null, .{ .width = 0, .height = 0 }, true);
     page.url = try page.keep(url);
     page.base_url = page.url;
@@ -155,6 +145,7 @@ fn createWorkerAs(engine: *Engine, url: []const u8, context: ?*const @import("we
     const vm = engine.vm;
     const is_trusted = try workers.isTrusted(engine.scratch.allocator(), page.ownUrl());
     _ = try vm.call(try vm.getNamed(page.prelude, "becomeWorker"), .undefined, &.{ .boolean(context != null), .boolean(is_trusted) });
+    page.is_starting = context != null;
     return page;
 }
 
@@ -202,7 +193,8 @@ fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewpo
     w.data = .{ .host = .{ .class = &b.window_class, .ptr = page } };
     page.engine.vm.heap.registerFinalizer(w);
     page.window = w;
-    try page.setDocument("about:blank");
+    page.document = try .create(page.arena.allocator());
+    try page.initDocument("about:blank");
     try page.entries.append(gpa, .{ .url = page.url, .state = .null });
     try interfaces.install(vm, page);
     try w.setPrototypeRaw(&vm.heap, page.prototype(.Window));
@@ -219,8 +211,7 @@ fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewpo
     return page;
 }
 
-fn setDocument(page: *Page, url: []const u8) Allocator.Error!void {
-    page.document = try .create(page.arena.allocator());
+fn initDocument(page: *Page, url: []const u8) Allocator.Error!void {
     page.document.page = page;
     page.document.has_view = true;
     page.document.validity = @import("web/validation.zig").validityOf;
@@ -254,10 +245,7 @@ pub fn detach(page: *Page) void {
     page.detached = true;
     while (page.children.items.len > 0) page.children.items[page.children.items.len - 1].detach();
     if (page.parent) |p| {
-        for (p.children.items, 0..) |c, i| if (c == page) {
-            _ = p.children.orderedRemove(i);
-            break;
-        };
+        if (std.mem.findScalar(*Page, p.children.items, page)) |i| _ = p.children.orderedRemove(i);
         if (page.frame_element) |n| if (n.state) |s| if (s.frame == @as(?*anyopaque, page)) {
             s.frame = null;
         };
@@ -380,15 +368,10 @@ pub fn open(page: *Page, to: Engine.Destination) Error!void {
 }
 
 pub fn show(page: *Page, url: []const u8, html: []const u8) Error!void {
-    page.url = try page.keep(url);
-    page.base_url = page.url;
-    page.images.base_url = page.base_url;
-    page.entries.items[page.entry].url = page.url;
     page.document.* = (try dom.Document.create(page.arena.allocator())).*;
     page.document.root.document = page.document;
-    page.document.page = page;
-    page.document.has_view = true;
-    page.document.validity = @import("web/validation.zig").validityOf;
+    try page.initDocument(url);
+    page.entries.items[page.entry].url = page.url;
     try workers.located(page);
     try loading.start(page, html);
 }
@@ -409,8 +392,7 @@ pub fn receive(page: *Page, r: *Engine.Resource, requested: []const u8) Error!vo
         , .{ try escapeHtml(a, clean), explain(err), @errorName(err) });
         return page.show(requested, html);
     };
-    r.refs += 1;
-    try page.loader.held.append(page.gpa, r);
+    try loading.hold(page, r);
     if (page.parent == null) page.opener_policy = try tabs.policyOf(response.headers, response.url, a);
     const text = try net.decodeText(a, response.body, response.content_type);
     const url = if (fragment) |f| try std.fmt.allocPrint(a, "{s}#{s}", .{ response.url, f }) else response.url;
@@ -454,12 +436,8 @@ fn escapeHtml(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
 }
 
 pub fn styleElementChanged(page: *Page, node: *Node) Allocator.Error!void {
-    if (sheetFor(node)) |s| s.setText(try loading.styleText(page, node));
+    if (loading.currentSheet(node)) |s| s.setText(try loading.styleText(page, node));
     page.sheetsChangedAt(node);
-}
-
-fn sheetFor(node: *Node) ?*@import("web/declarations.zig").Sheet {
-    return @ptrCast(@alignCast((node.state orelse return null).sheet orelse return null));
 }
 
 pub fn sheetsChanged(page: *Page) void {
@@ -479,13 +457,17 @@ pub fn sheetsChangedAt(page: *Page, node: *Node) void {
     page.needs_style = true;
 }
 
+fn markPaint(page: *Page) void {
+    page.needs_paint = true;
+    page.frame_only = false;
+    page.dirty_frame = null;
+}
+
 pub fn stateChanged(page: *Page, node: *Node) Error!void {
     if (!node.isConnected() or !node.document.has_view) return;
     try page.cascade.stateChanged(node, null);
     page.needs_style = true;
-    page.needs_paint = true;
-    page.frame_only = false;
-    page.dirty_frame = null;
+    page.markPaint();
     switch (node.tag() orelse return) {
         .input, .textarea, .select, .option => {
             Cascade.markLayout(node);
@@ -541,9 +523,7 @@ pub fn ensureStyle(page: *Page) Allocator.Error!void {
     }
     try page.cascade.restyle(page.document.root);
     if (page.cascade.changed) page.needs_layout = true;
-    page.needs_paint = true;
-    page.frame_only = false;
-    page.dirty_frame = null;
+    page.markPaint();
 }
 
 pub fn ensureLayout(page: *Page) Allocator.Error!void {
@@ -600,9 +580,7 @@ fn layOut(page: *Page) Allocator.Error!void {
         .generation = page.generation,
     });
     if (page.layout_size == 0) page.layout_size = page.layout_arena.queryCapacity();
-    page.needs_paint = true;
-    page.frame_only = false;
-    page.dirty_frame = null;
+    page.markPaint();
     page.clampScroll();
 }
 
@@ -618,12 +596,11 @@ pub fn runFrameCallbacks(page: *Page) Error!void {
     if (page.frame_callbacks.items.len == 0) return;
     const vm = page.engine.vm;
     const at: Value = .number(page.now());
-    const list = page.frame_callbacks;
+    var list = page.frame_callbacks;
     page.frame_callbacks = .empty;
     const functions = try page.engine.scratch.allocator().alloc(Value, list.items.len);
     for (functions, list.items) |*f, c| f.* = c.callback;
-    var kept = list;
-    kept.deinit(page.gpa);
+    list.deinit(page.gpa);
     const holder = try vm.newArray(functions);
     const slot = try vm.root(.object(holder));
     defer vm.unroot(slot);
@@ -650,8 +627,7 @@ pub fn updateRendering(page: *Page) Error!void {
     }
     try page.updateTitle();
     try page.revealTarget();
-    var top = page;
-    while (top.parent) |p| top = p;
+    const top = tabs.topOf(page);
     if (top != page and page.needs_paint) {
         if (!top.needs_paint and page.parent == top) {
             top.dirty_frame = page;
@@ -707,9 +683,7 @@ pub fn scrollTo(page: *Page, x: ?f32, y: ?f32) Error!void {
     page.scroll = .{ @round(x orelse before[0]), @round(y orelse before[1]) };
     page.clampScroll();
     if (std.meta.eql(before, page.scroll)) return;
-    page.needs_paint = true;
-    page.frame_only = false;
-    page.dirty_frame = null;
+    page.markPaint();
     try page.engine.queue(page, fireScroll);
 }
 
@@ -729,19 +703,12 @@ pub fn scrollElement(page: *Page, node: *Node, x: ?f32, y: ?f32) Error!void {
     const wanted: [2]f32 = .{ @round(x orelse before[0]), @round(y orelse before[1]) };
     for (&state.scroll, wanted, limit) |*v, w, max| v.* = std.math.clamp(w, 0, max);
     if (std.meta.eql(before, state.scroll)) return;
-    page.needs_paint = true;
-    page.frame_only = false;
-    page.dirty_frame = null;
+    page.markPaint();
     const vm = page.engine.vm;
     const saved = vm.realm;
     vm.realm = page.realm;
     defer vm.realm = saved;
-    try page.engine.queueCallback(page, .object(try vm.newNative(vm.name(.empty), scrollEvent, .{ .captures = .{ try b.wrap(node), .undefined, .undefined } })), .empty);
-}
-
-fn scrollEvent(vm: *js.Vm, c: *const js.Vm.Call) Error!Value {
-    _ = try events.fire(b.pageOf(vm), c.native().captures[0], "Event", "scroll", .{});
-    return .undefined;
+    try loading.queueEvent(page, node, "scroll");
 }
 
 pub fn scrollIntoView(page: *Page, node: *Node) Error!void {
@@ -760,7 +727,7 @@ pub fn scrollIntoView(page: *Page, node: *Node) Error!void {
 
 pub fn isFocusable(node: *const Node) bool {
     const e = node.element() orelse return false;
-    if (forms.isDisabled(node)) return false;
+    if (node.isDisabled()) return false;
     if (node.attr("tabindex") != null) return true;
     if (node.attr("contenteditable")) |v| if (!std.ascii.eqlIgnoreCase(v, "false")) return true;
     return switch (e.tag) {
@@ -826,9 +793,7 @@ pub fn setFocus(page: *Page, node: ?*Node) Error!void {
 
 pub fn selectionMoved(page: *Page, r: *range.Range) void {
     if (page.selection != r) return;
-    page.needs_paint = true;
-    page.frame_only = false;
-    page.dirty_frame = null;
+    page.markPaint();
     if (page.loader.selection_queued) return;
     page.engine.queue(page, fireSelectionChange) catch return;
     page.loader.selection_queued = true;
@@ -880,14 +845,9 @@ pub fn navigateFrom(page: *Page, from: *const Page, reference: []const u8, post:
         return;
     }
     if (!net.mayAccess(from.ownUrl(), url)) return;
-    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, .{ .url = url, .post = post, .initiator = from.ownUrl(), .by_user = page.engine.isActivated() });
-    const kept = tabs.navigationArena(page);
-    const to: Engine.Destination = .{
-        .url = try kept.dupe(u8, url),
-        .post = if (post) |p| .{ .body = try kept.dupe(u8, p.body), .content_type = try kept.dupe(u8, p.content_type) } else null,
-        .initiator = try kept.dupe(u8, from.ownUrl()),
-        .by_user = page.engine.isActivated(),
-    };
+    const wanted: Engine.Destination = .{ .url = url, .post = post, .initiator = from.ownUrl(), .by_user = page.engine.isActivated() };
+    if (page.frame_element) |n| return loading.navigateFrame(page.parent.?, n, wanted);
+    const to = try wanted.copy(tabs.navigationArena(page));
     tabs.request(page, if (replace) .{ .replace = to } else .{ .push = to });
 }
 
@@ -909,9 +869,8 @@ fn hashChanged(page: *Page, old: []const u8) Error!void {
 
 fn hashEvent(vm: *js.Vm, c: *const js.Vm.Call) Error!Value {
     const page = b.pageOf(vm);
-    const w: Value = .object(page.window.?);
-    _ = try events.fire(page, w, "PopStateEvent", "popstate", .{ .fields = &.{.{ "state", page.entries.items[page.entry].state }} });
-    _ = try events.fire(page, w, "HashChangeEvent", "hashchange", .{ .fields = &.{ .{ "oldURL", c.native().captures[0] }, .{ "newURL", c.native().captures[1] } } });
+    _ = try popEvent(vm, c);
+    _ = try events.fire(page, .object(page.window.?), "HashChangeEvent", "hashchange", .{ .fields = &.{ .{ "oldURL", c.native().captures[0] }, .{ "newURL", c.native().captures[1] } } });
     return .undefined;
 }
 

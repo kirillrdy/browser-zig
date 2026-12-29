@@ -73,7 +73,7 @@ fn appendSelect(vm: *Vm, list: *Object, key: Value, select: *Node) Error!void {
 
 fn appendCustom(vm: *Vm, list: *Object, name: []const u8, value: Value) Error!void {
     if (value == .null) return;
-    if (value.isObject() and value.asObject().class == .array) {
+    if (value.hasClass(.array)) {
         const count = try vm.lengthOf(value.asObject());
         for (0..count) |i| try list.push(&vm.heap, try vm.get(value, .int(@intCast(i))));
         return;

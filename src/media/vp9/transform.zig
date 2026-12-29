@@ -1,4 +1,5 @@
 const std = @import("std");
+const transpose = @import("../transpose.zig").transpose;
 
 pub const Kind = enum(u2) { dct_dct, adst_dct, dct_adst, adst_adst };
 
@@ -214,31 +215,16 @@ inline fn quarter(V: type, x: [4]V) [4]V {
     return .{ round(a +% c), round(b +% d), round(a -% c), round(b -% d) };
 }
 
-inline fn transpose(comptime n: usize, in: [n]@Vector(n, i32)) [n]@Vector(n, i32) {
-    var a = in;
-    comptime var step = n / 2;
-    inline while (step > 0) : (step /= 2) {
-        var b: [n]@Vector(n, i32) = undefined;
-        for (0..n / 2) |i| {
-            b[2 * i] = @shuffle(i32, a[i], a[i + n / 2], interleave(n, 0));
-            b[2 * i + 1] = @shuffle(i32, a[i], a[i + n / 2], interleave(n, n / 2));
-        }
-        a = b;
-    }
-    return a;
-}
-
-fn interleave(comptime n: usize, from: i32) @Vector(n, i32) {
-    var m: [n]i32 = undefined;
-    for (0..n / 2) |i| {
-        m[2 * i] = from + @as(i32, i);
-        m[2 * i + 1] = ~(from + @as(i32, i));
-    }
-    return m;
-}
-
 inline fn line(comptime n: usize, V: type, comptime is_adst: bool, in: [n]V) [n]V {
     return if (is_adst) adst(n, V, in) else dct(n, V, in);
+}
+
+fn lastShift(comptime n: usize) comptime_int {
+    return switch (n) {
+        4 => 4,
+        8 => 5,
+        else => 6,
+    };
 }
 
 fn add(comptime n: usize, comptime kind: Kind, coefficients: []const i32, used: usize, out: [*]u8, stride: usize) void {
@@ -253,15 +239,11 @@ fn add(comptime n: usize, comptime kind: Kind, coefficients: []const i32, used: 
         const o = line(n, V, kind == .dct_adst or kind == .adst_adst, in);
         var c: usize = 0;
         while (c < n) : (c += lanes) {
-            const block = transpose(lanes, o[c..][0..lanes].*);
+            const block = transpose(i32, lanes, o[c..][0..lanes].*);
             for (block, 0..) |x, i| middle[(row + i) * n + c ..][0..lanes].* = x;
         }
     }
-    const shift = switch (n) {
-        4 => 4,
-        8 => 5,
-        else => 6,
-    };
+    const shift = lastShift(n);
     var column: usize = 0;
     while (column < n) : (column += lanes) {
         var in: [n]V = undefined;
@@ -279,11 +261,7 @@ fn add(comptime n: usize, comptime kind: Kind, coefficients: []const i32, used: 
 fn addConstant(comptime n: usize, coefficient: i32, out: [*]u8, stride: usize) void {
     const one = (coefficient *% cos[16] +% (1 << 13)) >> 14;
     const two = (one *% cos[16] +% (1 << 13)) >> 14;
-    const shift = switch (n) {
-        4 => 4,
-        8 => 5,
-        else => 6,
-    };
+    const shift = lastShift(n);
     const value: i16 = @truncate((two +% (1 << (shift - 1))) >> shift);
     const V = @Vector(n, i16);
     for (0..n) |r| {

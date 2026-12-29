@@ -13,16 +13,19 @@ const Builder = @import("layout/Builder.zig");
 const LineBreaker = @import("layout/LineBreaker.zig");
 const grid = @import("layout/grid.zig");
 const table = @import("layout/table.zig");
+const fragment_rows = @import("layout/fragment_rows.zig");
 const sizes = @import("layout/sizes.zig");
 const columns = @import("layout/columns.zig");
 const Edges = sizes.Edges;
 const Distribution = sizes.Distribution;
 const usedMargins = sizes.usedMargins;
 const contentWidth = sizes.contentWidth;
+const definiteWidth = sizes.definiteWidth;
 const contentHeight = sizes.contentHeight;
 const constrainHeight = sizes.constrainHeight;
 const replacedSize = sizes.replacedSize;
 const isPercent = sizes.isPercent;
+const gapsBetween = sizes.gapsBetween;
 pub const unbounded = sizes.unbounded;
 pub const snap = sizes.snap;
 pub const textStyle = sizes.textStyle;
@@ -137,9 +140,23 @@ pub const Box = struct {
     }
 
     pub fn borders(box: *const Box) [4]f32 {
-        var v: [4]f32 = undefined;
-        for (&v, box.style.border) |*w, b| w.* = b.used();
-        return v;
+        return sizes.borderWidths(box.style);
+    }
+
+    /// Whether no inline content of the box makes a line.
+    pub fn hasOnlyFloats(box: *const Box) bool {
+        for (box.inlines) |i| {
+            if (i != .float and i != .absolute and !(i == .text and std.mem.findNone(u8, i.text.text, " ") == null)) return false;
+        }
+        return true;
+    }
+
+    /// Notes where a box that is out of the flow would have been, for `Layout.place`.
+    pub fn leaveAt(box: *Box, x: f32, y: f32) void {
+        box.static = null;
+        box.home = null;
+        box.x = x;
+        box.y = y;
     }
 };
 
@@ -213,7 +230,7 @@ pub const Options = struct {
 
 pub fn layoutDocument(document: *const dom.Document, o: Options) Allocator.Error!Tree {
     const html = document.find(.html) orelse return .{};
-    const computed: *const css.Computed = @ptrCast(@alignCast(html.computed orelse return .{}));
+    const computed = Builder.computedOf(html) orelse return .{};
     if (computed.style.display == .none) return .{};
     var builder: Builder = .{ .arena = o.arena, .images = o.images, .viewport = o.viewport, .generation = o.generation };
     const root = try builder.block(html, computed.style);
@@ -311,6 +328,11 @@ pub const Cursor = struct {
         if (c.dropping) return;
         c.positive = @max(c.positive, margin);
         c.negative = @min(c.negative, margin);
+    }
+
+    /// Where the next box would start.
+    pub fn landing(c: *const Cursor) f32 {
+        return c.y + c.positive + c.negative;
     }
 
     pub fn flush(c: *Cursor) void {
@@ -425,14 +447,14 @@ pub const Layout = struct {
         var container_width = outer_width;
         if (s.clear != .none) {
             const bottom = floats.bottom(s.clear);
-            if (cursor.y + cursor.positive + cursor.negative < bottom) {
+            if (cursor.landing() < bottom) {
                 cursor.flush();
                 cursor.y = bottom - usedMargins(s, container_width)[0];
             }
         }
         const alone = box.isIndependent();
         if (alone and floats.items.items.len > 0 and box.replaced == null) {
-            const free = floats.available(cursor.y + cursor.positive + cursor.negative, container_x, container_x + container_width);
+            const free = floats.available(cursor.landing(), container_x, container_x + container_width);
             if (s.width == .auto or free[1] - free[0] >= s.width.resolve(container_width)) {
                 container_x = free[0];
                 container_width = free[1] - free[0];
@@ -516,7 +538,7 @@ pub const Layout = struct {
             std.debug.assert(cursor.waiting == &waiting);
             cursor.waiting = waiting.next;
             box.through = .{ cursor.positive, cursor.negative };
-            box.y = cursor.y + cursor.positive + cursor.negative;
+            box.y = cursor.landing();
             box.height = 0;
             box.placed = true;
         }
@@ -541,12 +563,9 @@ pub const Layout = struct {
     pub fn flow(l: *Layout, box: *Box, x: f32, width: f32, cursor: *Cursor, floats: *Floats) Allocator.Error!void {
         if (l.strip != null) return columns.flow(l, box, x, width, cursor, floats);
         if (box.inlines.len > 0) {
-            const only_floats = for (box.inlines) |i| {
-                if (i != .float and i != .absolute and !(i == .text and std.mem.findNone(u8, i.text.text, " ") == null)) break false;
-            } else true;
+            const only_floats = box.hasOnlyFloats();
             if (!only_floats) cursor.flush();
-            const y = cursor.y + cursor.positive + cursor.negative;
-            const bottom = (try l.lines(box, x, y, width, floats)).bottom;
+            const bottom = (try l.lines(box, x, cursor.landing(), width, floats)).bottom;
             if (!only_floats) cursor.y = bottom;
         } else if (box.marker != null and box.children.len == 0) {
             cursor.flush();
@@ -555,10 +574,7 @@ pub const Layout = struct {
         }
         for (box.children) |child| {
             if (child.isOut()) {
-                child.static = null;
-                child.home = null;
-                child.x = if (box.style.is_rtl) x + width else x;
-                child.y = cursor.y + cursor.positive + cursor.negative;
+                child.leaveAt(if (box.style.is_rtl) x + width else x, cursor.landing());
                 continue;
             }
             try l.block(child, x, width, cursor, floats);
@@ -648,7 +664,7 @@ pub const Layout = struct {
             .grid, .inline_grid => try grid.layout(l, box, edges.left, edges.top, width, height),
             else => return if (columns.isMulticol(box)) columns.layout(l, box, edges.left, edges.top, width, height) else l.root(box, edges.left, edges.top, width),
         };
-        return if (l.strip) |strip| columns.fragmentRows(l, strip, box, bottom, width) else bottom;
+        return if (l.strip) |strip| fragment_rows.fragment(l, strip, box, bottom, width) else bottom;
     }
 
     pub fn naturalHeight(l: *Layout, box: *Box, container_width: f32, width: f32) Allocator.Error!f32 {
@@ -813,19 +829,14 @@ pub const Layout = struct {
             return replacedSize(s, r.natural, null, l.base)[0] + outside;
         }
         if (extent == .min_content and isPercent(s.width)) if (box.node) |n| if (!box.is_pseudo and forms.isTextField(n)) {
-            return outside + (if (isPercent(s.min_width)) 0 else contentWidth(s, s.min_width, 0, edges) orelse 0);
+            return outside + (definiteWidth(s, s.min_width, edges) orelse 0);
         };
-        var content = if (isPercent(s.width)) null else contentWidth(s, s.width, 0, edges);
-        if (content == null) content = try l.intrinsicWidth(box, extentOfWidth(s.width) orelse extent);
-        if (!isPercent(s.max_width)) if (contentWidth(s, s.max_width, 0, edges)) |max| {
-            content = @min(content.?, max);
-        };
-        if (!isPercent(s.min_width)) if (contentWidth(s, s.min_width, 0, edges)) |min| {
-            content = @max(content.?, min);
-        };
-        if (extentOfWidth(s.max_width)) |e| content = @min(content.?, try l.intrinsicWidth(box, e));
-        if (extentOfWidth(s.min_width)) |e| content = @max(content.?, try l.intrinsicWidth(box, e));
-        return content.? + outside;
+        var content = definiteWidth(s, s.width, edges) orelse try l.intrinsicWidth(box, extentOfWidth(s.width) orelse extent);
+        if (definiteWidth(s, s.max_width, edges)) |max| content = @min(content, max);
+        if (definiteWidth(s, s.min_width, edges)) |min| content = @max(content, min);
+        if (extentOfWidth(s.max_width)) |e| content = @min(content, try l.intrinsicWidth(box, e));
+        if (extentOfWidth(s.min_width)) |e| content = @max(content, try l.intrinsicWidth(box, e));
+        return content + outside;
     }
 
     fn extentOfWidth(value: css.Length) ?Extent {
@@ -841,6 +852,10 @@ pub const Layout = struct {
         if (value != .intrinsic) return contentWidth(box.style, value, container_width, edges);
         if (box.replaced) |r| return replacedSize(box.style, r.natural, container_width, l.base)[0];
         if (extentOfWidth(value)) |e| return try l.intrinsicWidth(box, e);
+        return try l.shrinkToFit(box, container_width, room, edges);
+    }
+
+    fn shrinkToFit(l: *Layout, box: *Box, container_width: f32, room: f32, edges: Edges) Allocator.Error!f32 {
         const margins = usedMargins(box.style, container_width);
         const space = @max(0, room - margins[1] - margins[3] - edges.horizontal());
         const max = try l.intrinsicWidth(box, .max_content);
@@ -890,7 +905,7 @@ pub const Layout = struct {
             total = if (in_row) total + w else @max(total, w);
             count += 1;
         }
-        if (in_row and count > 0) total += snap(s.gap[1].resolve(0)) * @as(f32, @floatFromInt(count - 1));
+        if (in_row) total += gapsBetween(snap(s.gap[1].resolve(0)), count);
         return total;
     }
 
@@ -933,12 +948,9 @@ pub const Layout = struct {
         const s = box.style;
         if (box.replaced) |r| return replacedSize(s, r.natural, container_width, l.base)[0];
         const edges = l.edgesOf(s, container_width);
-        const margins = usedMargins(s, container_width);
         const content = try l.specifiedWidth(box, s.width, container_width, room, edges) orelse blk: {
             if (s.aspect_ratio) |ratio| if (contentHeight(s, s.height, edges)) |h| break :blk snap(h * ratio);
-            const space = @max(0, room - margins[1] - margins[3] - edges.horizontal());
-            const max = try l.intrinsicWidth(box, .max_content);
-            break :blk if (max <= space) max else @min(max, @max(space, try l.intrinsicWidth(box, .min_content)));
+            break :blk try l.shrinkToFit(box, container_width, room, edges);
         };
         const fitted = try l.withinLimits(box, content, container_width, edges);
         return if (box.table != null) @max(fitted, try l.intrinsicWidth(box, .min_content)) else fitted;
@@ -976,10 +988,7 @@ pub const Layout = struct {
         var list: std.ArrayList(Item) = try .initCapacity(l.scratch, box.children.len);
         for (box.children) |child| {
             if (child.isOut()) {
-                child.static = null;
-                child.home = null;
-                child.x = x;
-                child.y = y;
+                child.leaveAt(x, y);
                 continue;
             }
             const item = list.addOneAssumeCapacity();
@@ -1041,8 +1050,7 @@ pub const Layout = struct {
                 used = next;
             }
             const members = items[line_start..end];
-            const gaps = main_gap * @as(f32, @floatFromInt(members.len - 1));
-            if (main_size) |size| resolveFlexible(members, size - gaps);
+            if (main_size) |size| resolveFlexible(members, size - gapsBetween(main_gap, members.len));
             var cross: f32 = 0;
             for (members) |*item| {
                 const c = item.box.style;
@@ -1067,7 +1075,7 @@ pub const Layout = struct {
         }
 
         const lines_found = lines_list.items;
-        var total: f32 = cross_gap * @as(f32, @floatFromInt(lines_found.len -| 1));
+        var total = gapsBetween(cross_gap, lines_found.len);
         for (lines_found) |line| total += line.cross;
         var lines_at: Distribution = .none;
         if (cross_size) |size| if (s.flex_wrap != .nowrap and lines_found.len > 0) {
@@ -1081,7 +1089,7 @@ pub const Layout = struct {
         var main_end: f32 = 0;
         var cross_at = lines_at.start;
         for (lines_found) |line| {
-            var used = main_gap * @as(f32, @floatFromInt(line.items.len - 1));
+            var used = gapsBetween(main_gap, line.items.len);
             var auto_margins: f32 = 0;
             for (line.items) |item| {
                 used += item.outer();

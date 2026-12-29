@@ -71,10 +71,8 @@ pub const Selection = struct {
         for (s.options) |o| switch (o) {
             .system => |f| return s.fonts.lib.faceFor(f, cp, as_emoji),
             .group => |entries| {
-                var i = entries.len;
-                while (i > 0) {
-                    i -= 1;
-                    const e = entries[i];
+                var latest = std.mem.reverseIterator(entries);
+                while (latest.next()) |e| {
                     if (!e.covers(cp)) continue;
                     if (e.state == .unloaded) try s.fonts.want(e);
                     const f = try e.face(s.fonts.lib, s.request) orelse continue;
@@ -118,10 +116,10 @@ fn build(w: *WebFonts, request: Library.Request) Allocator.Error!?*Selection {
         if (group.len > 0) {
             has_web = true;
             try options.append(w.arena, .{ .group = group });
-            var i = group.len;
-            while (primary == null and i > 0) {
-                i -= 1;
-                if (group[i].covers(' ')) primary = try group[i].face(w.lib, request);
+            var latest = std.mem.reverseIterator(group);
+            while (primary == null) {
+                const e = latest.next() orelse break;
+                if (e.covers(' ')) primary = try e.face(w.lib, request);
             }
         } else if (try w.lib.matchFamily(family, request)) |f| {
             try options.append(w.arena, .{ .system = f });
@@ -144,10 +142,8 @@ fn isPlainAt(s: *const Selection, cp: u21) Allocator.Error!bool {
     for (s.options) |o| switch (o) {
         .system => |f| return f == s.base,
         .group => |entries| {
-            var i = entries.len;
-            while (i > 0) {
-                i -= 1;
-                const e = entries[i];
+            var latest = std.mem.reverseIterator(entries);
+            while (latest.next()) |e| {
                 if (!e.covers(cp)) continue;
                 if (e.state == .unloaded) return false;
                 const f = try e.face(s.fonts.lib, s.request) orelse continue;
@@ -250,7 +246,7 @@ pub fn sync(w: *WebFonts, rules: []const Rule) Allocator.Error!void {
             continue;
         }
         var d: Descriptors = .{};
-        var source: []const u8 = "";
+        var sources: []const Source = &.{};
         var pos: usize = 0;
         while (pos < r.body.len) {
             const end = parser.scanTo(r.body, pos, ";");
@@ -266,12 +262,13 @@ pub fn sync(w: *WebFonts, rules: []const Rule) Allocator.Error!void {
             if (eql(name, "font-stretch")) d.stretch = value;
             if (eql(name, "unicode-range")) d.range = value;
             if (eql(name, "font-display")) d.display = value;
-            if (eql(name, "src")) if ((try parseSources(w.arena, value)).len > 0) {
-                source = value;
-            };
+            if (eql(name, "src")) {
+                const usable = try parseSources(w.arena, value);
+                if (usable.len > 0) sources = usable;
+            }
         }
-        if (source.len == 0) continue;
-        const e = try w.create(d, try parseSources(w.arena, source), r.base) orelse continue;
+        if (sources.len == 0) continue;
+        const e = try w.create(d, sources, r.base) orelse continue;
         e.key = key;
         try next.append(w.arena, e);
     }

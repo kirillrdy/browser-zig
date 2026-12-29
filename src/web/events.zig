@@ -170,7 +170,6 @@ pub const Step = struct {
 };
 
 pub const Event = struct {
-    gpa: Allocator,
     kind: *const Kind,
     type: Value,
     target: Value = .null,
@@ -191,7 +190,7 @@ pub const Event = struct {
     fields: []Value,
 
     fn trace(o: *Object, h: *Heap) void {
-        const e: *Event = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const e = b.hostData(Event, o);
         h.mark(e.type);
         h.mark(e.target);
         h.mark(e.current);
@@ -201,7 +200,7 @@ pub const Event = struct {
     }
 
     fn finalize(o: *Object, gpa: Allocator) void {
-        const e: *Event = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const e = b.hostData(Event, o);
         gpa.free(e.fields);
         gpa.destroy(e);
     }
@@ -210,11 +209,11 @@ pub const Event = struct {
 pub const event_class: HostClass = .{ .name = "Event", .trace = Event.trace, .finalize = Event.finalize };
 
 pub fn eventFrom(v: Value) ?*Event {
-    return @ptrCast(@alignCast(b.hostPointer(v, &event_class) orelse return null));
+    return b.hostFrom(Event, v, &event_class);
 }
 
 fn thisEvent(vm: *Vm, c: *const Call) Error!*Event {
-    return eventFrom(c.this) orelse vm.throwType("Illegal invocation", .{});
+    return b.thisHost(Event, vm, c.this, &event_class);
 }
 
 pub const FieldValue = struct { []const u8, Value };
@@ -246,12 +245,17 @@ pub fn create(page: *Page, kind_name: []const u8, event_type: []const u8, option
 fn make(vm: *Vm, page: *Page, index: usize, prototype: *Object, event_type: Value) Error!Value {
     const kind = kinds[index];
     const e = try vm.gpa.create(Event);
-    e.* = .{ .gpa = vm.gpa, .kind = kind, .type = event_type, .time = page.now(), .fields = &.{} };
+    e.* = .{ .kind = kind, .type = event_type, .time = page.now(), .fields = &.{} };
     e.fields = try vm.gpa.alloc(Value, kind.count());
     @memset(e.fields, .undefined);
-    const o = try vm.newObjectWith(prototype, .platform);
-    o.data = .{ .host = .{ .class = &event_class, .ptr = e } };
+    const o = try b.newHost(vm, prototype, .platform, &event_class, e);
     return .object(o);
+}
+
+/// The prototype for what `c` constructs, which a class that extends it may replace.
+fn prototypeFor(vm: *Vm, c: *const Call, default: *Object) Error!*Object {
+    const prototype = try vm.get(c.new_target, vm.name(.prototype));
+    return if (prototype.isObject()) prototype.asObject() else default;
 }
 
 fn construct(vm: *Vm, c: *const Call) Error!Value {
@@ -259,8 +263,7 @@ fn construct(vm: *Vm, c: *const Call) Error!Value {
     if (c.args.len == 0) return vm.throwType("1 argument required, but only 0 present.", .{});
     const page = b.pageOf(vm);
     const event_type: Value = .string(try vm.intern(try b.string(vm, c.arg(0))));
-    const prototype = try vm.get(c.new_target, vm.name(.prototype));
-    const v = try make(vm, page, c.native().magic, if (prototype.isObject()) prototype.asObject() else page.event_prototypes[c.native().magic], event_type);
+    const v = try make(vm, page, c.native().magic, try prototypeFor(vm, c, page.event_prototypes[c.native().magic]), event_type);
     const e = eventFrom(v).?;
     const init = c.arg(1);
     e.bubbles = try b.flag(vm, init, "bubbles");
@@ -404,7 +407,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
         if (i == 0) {
             for (std.enums.values(Getter)) |g| try helpers.accessor(vm, p, @tagName(g), get, if (g == .returnValue or g == .cancelBubble) set else null, @backingInt(g));
             try helpers.methods(vm, p, &.{ .{ "preventDefault", preventDefault, 0 }, .{ "composedPath", composedPath, 0 }, .{ "initEvent", initEvent, 3 }, .{ "stopPropagation", stopPropagation, 0 } });
-            try vm.define(p, try vm.keyFrom("stopImmediatePropagation"), .object(try vm.newNative(try vm.keyFrom("stopImmediatePropagation"), stopPropagation, .{ .magic = 1 })), .method);
+            _ = try helpers.method(vm, p, "stopImmediatePropagation", stopPropagation, 0, 1);
             for ([_]*Object{ p, constructor }) |o| for ([_][]const u8{ "NONE", "CAPTURING_PHASE", "AT_TARGET", "BUBBLING_PHASE" }, 0..) |name, v| try helpers.constant(vm, o, name, .int(@intCast(v)));
         }
         if (k == &ui) try helpers.accessor(vm, p, "relatedTarget", get, null, @backingInt(Getter.relatedTarget));
@@ -413,7 +416,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
             for ([_][]const u8{ "x", "y" }, [_][]const u8{ "clientX", "clientY" }) |name, of| try helpers.accessor(vm, p, name, field, null, @intCast(mouse.index(of).?));
         }
         if (k == &mouse or k == &keyboard) try helpers.methods(vm, p, &.{.{ "getModifierState", getModifierState, 1 }});
-        if (std.mem.eql(u8, k.name, "CustomEvent")) try vm.define(p, try vm.keyFrom("initCustomEvent"), .object(try vm.newNative(try vm.keyFrom("initCustomEvent"), initEvent, .{ .magic = 1 })), .method);
+        if (std.mem.eql(u8, k.name, "CustomEvent")) _ = try helpers.method(vm, p, "initCustomEvent", initEvent, 0, 1);
         if (std.mem.eql(u8, k.name, "WheelEvent")) for ([_][]const u8{ "DOM_DELTA_PIXEL", "DOM_DELTA_LINE", "DOM_DELTA_PAGE" }, 0..) |name, v| {
             for ([_]*Object{ p, constructor }) |o| try helpers.constant(vm, o, name, .int(@intCast(v)));
         };
@@ -432,18 +435,16 @@ pub fn listenersOf(vm: *Vm, this: Value, make_new: bool) Error!?*Listeners {
         try page.listened.append(page.arena.allocator(), l);
         return l;
     }
-    if (b.hostPointer(v, &b.window_class)) |p| return &@as(*Page, @ptrCast(@alignCast(p))).listeners;
-    if (v.isObject() and v.asObject().class == .platform and v.asObject().data.host.class == &b.target_class) return @ptrCast(@alignCast(v.asObject().data.host.ptr.?));
-    return vm.throwType("Illegal invocation", .{});
+    if (b.hostFrom(Page, v, &b.window_class)) |page| return &page.listeners;
+    return try b.thisHost(Listeners, vm, v, &b.target_class);
 }
 
-fn constructTarget(vm: *Vm, c: *const Call) Error!Value {
+pub fn constructEventTarget(vm: *Vm, c: *const Call) Error!Value {
     if (!c.isConstruct()) return vm.throwType("Illegal constructor", .{});
-    const prototype = try vm.get(c.new_target, vm.name(.prototype));
+    const prototype = try prototypeFor(vm, c, b.pageOf(vm).prototype(.EventTarget));
     const list = try vm.gpa.create(Listeners);
     list.* = .{};
-    const o = try vm.newObjectWith(if (prototype.isObject()) prototype.asObject() else b.pageOf(vm).prototype(.EventTarget), .platform);
-    o.data = .{ .host = .{ .class = &b.target_class, .ptr = list } };
+    const o = try b.newHost(vm, prototype, .platform, &b.target_class, list);
     return .object(o);
 }
 
@@ -495,8 +496,6 @@ pub fn installTarget(vm: *Vm, page: *Page) Error!void {
     const p = page.prototype(.EventTarget);
     try helpers.methods(vm, p, &.{ .{ "addEventListener", addEventListener, 2 }, .{ "removeEventListener", removeEventListener, 2 }, .{ "dispatchEvent", dispatchEvent, 1 } });
 }
-
-pub const constructEventTarget = constructTarget;
 
 fn stepObject(s: *const Step) Error!Value {
     if (s.object != .empty) return s.object;
@@ -583,7 +582,7 @@ pub fn dispatch(vm: *Vm, target: Value, event: Value) Error!bool {
     if (node) |n| {
         const last = path[path.len - 1];
         if (last.target) |t| e.target = try b.wrap(t);
-        if (behaviour) |x| try activation.after(vm, n, e, x);
+        if (behaviour) |x| try activation.after(n, e, x);
     }
     return !e.prevented;
 }
@@ -661,6 +660,14 @@ pub fn fire(page: *Page, target: Value, kind: []const u8, event_type: []const u8
     return dispatch(vm, target, event);
 }
 
+pub fn fireInput(page: *Page, node: *Node) Error!void {
+    _ = try fire(page, try b.wrap(node), "Event", "input", .{ .bubbles = true, .composed = true });
+}
+
+pub fn fireChange(page: *Page, node: *Node) Error!void {
+    _ = try fire(page, try b.wrap(node), "Event", "change", .{ .bubbles = true });
+}
+
 fn typeOfHandler(c: *const Call) Value {
     return c.native().captures[0];
 }
@@ -702,6 +709,8 @@ const shared_handlers = [_][]const u8{
     "stalled",        "suspend",        "timeupdate",   "volumechange",  "waiting",
 };
 const window_handlers = [_][]const u8{ "beforeunload", "hashchange", "message", "messageerror", "offline", "online", "pagehide", "pageshow", "popstate", "storage", "unhandledrejection", "rejectionhandled", "unload", "languagechange" };
+/// The handlers that a body element has on behalf of its window.
+const body_handlers = window_handlers ++ [_][]const u8{ "blur", "error", "focus", "load", "resize", "scroll" };
 
 pub fn installHandlers(vm: *Vm, o: *Object, which: enum { element, document, window }) Error!void {
     for (shared_handlers) |name| try installHandler(vm, o, name, 0);
@@ -710,8 +719,7 @@ pub fn installHandlers(vm: *Vm, o: *Object, which: enum { element, document, win
 }
 
 pub fn installBodyHandlers(vm: *Vm, o: *Object) Error!void {
-    for (window_handlers) |name| try installHandler(vm, o, name, 1);
-    for ([_][]const u8{ "blur", "error", "focus", "load", "resize", "scroll" }) |name| try installHandler(vm, o, name, 1);
+    for (body_handlers) |name| try installHandler(vm, o, name, 1);
 }
 
 pub fn installHandler(vm: *Vm, o: *Object, name: []const u8, magic: u32) Error!void {
@@ -726,7 +734,7 @@ pub fn attributeHandler(vm: *Vm, node: *Node, name: []const u8, value: ?[]const 
     if (name.len < 4 or name[0] != 'o' or name[1] != 'n' or node.element().?.namespace == .none) return;
     const page = b.pageOfNode(node);
     const target: Value = if (node.isTag(.body)) blk: {
-        for (window_handlers ++ [_][]const u8{ "blur", "error", "focus", "load", "resize", "scroll" }) |n| {
+        for (body_handlers) |n| {
             if (std.mem.eql(u8, n, name[2..])) if (page.window) |w| break :blk .object(w);
         }
         break :blk try b.wrap(node);

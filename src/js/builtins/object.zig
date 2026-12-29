@@ -461,14 +461,18 @@ pub fn listFrom(vm: *Vm, v: Value, list: *std.ArrayList(Value)) Error!void {
     for (0..n) |i| list.appendAssumeCapacity(if (o.class == .array and i < o.element_count and o.elements[i] != .empty) o.elements[i] else try vm.get(v, .int(@intCast(i))));
 }
 
-pub fn apply(vm: *Vm, c: *const Call) Error!Value {
-    if (!Vm.isCallable(c.this)) return vm.throwType("Function.prototype.apply was called on a non-function", .{});
+fn applyTo(vm: *Vm, f: Value, this: Value, args: ?Value) Error!Value {
+    if (!Vm.isCallable(f)) return vm.throwType("Function.prototype.apply was called on a non-function", .{});
     var list: std.ArrayList(Value) = .empty;
     defer list.deinit(vm.gpa);
     try vm.guard(&list);
     defer vm.unguard();
-    if (!c.arg(1).isNullish()) try listFrom(vm, c.arg(1), &list);
-    return try vm.call(c.this, c.arg(0), list.items);
+    if (args) |v| try listFrom(vm, v, &list);
+    return try vm.call(f, this, list.items);
+}
+
+pub fn apply(vm: *Vm, c: *const Call) Error!Value {
+    return applyTo(vm, c.this, c.arg(0), if (c.arg(1).isNullish()) null else c.arg(1));
 }
 
 fn bind(vm: *Vm, c: *const Call) Error!Value {
@@ -547,7 +551,7 @@ fn symbolKeyFor(vm: *Vm, c: *const Call) Error!Value {
 
 fn thisSymbol(vm: *Vm, v: Value) Error!*string.Symbol {
     if (v.isSymbol()) return v.asSymbol();
-    if (v.isObject() and v.asObject().class == .symbol) return v.asObject().data.value.asSymbol();
+    if (v.hasClass(.symbol)) return v.asObject().data.value.asSymbol();
     return vm.throwType("Symbol method called on incompatible receiver", .{});
 }
 
@@ -578,7 +582,7 @@ fn booleanConstructor(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn booleanValueOf(vm: *Vm, c: *const Call) Error!Value {
-    const v = if (c.this.isObject() and c.this.asObject().class == .boolean) c.this.asObject().data.value else c.this;
+    const v = if (c.this.hasClass(.boolean)) c.this.asObject().data.value else c.this;
     if (!v.isBoolean()) return vm.throwType("Boolean method called on incompatible receiver", .{});
     return if (c.native().magic == 1) v else vm.name(if (v == .true) .true else .false);
 }
@@ -618,13 +622,7 @@ fn errorConstructor(vm: *Vm, c: *const Call) Error!Value {
     const options = c.arg(shift + 1);
     if (options.isObject() and try vm.hasProperty(options.asObject(), vm.name(.cause))) try vm.define(o, vm.name(.cause), try vm.get(options, vm.name(.cause)), .method);
     if (shift == 1) {
-        const list = try vm.newArray(&.{});
-        const Context = struct { vm: *Vm, list: *Object };
-        try vm.iterate(c.arg(0), Context{ .vm = vm, .list = list }, struct {
-            fn each(x: Context, v: Value) Error!void {
-                try x.list.push(&x.vm.heap, v);
-            }
-        }.each);
+        const list = try helpers.listFromIterable(vm, c.arg(0));
         try vm.define(o, vm.name(.errors), .object(list), .method);
     }
     try vm.captureStack(o);
@@ -643,7 +641,7 @@ fn captureStackTrace(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn isError(_: *Vm, c: *const Call) Error!Value {
-    return .boolean(c.arg(0).isObject() and c.arg(0).asObject().class == .error_);
+    return .boolean(c.arg(0).hasClass(.error_));
 }
 
 fn targetOf(vm: *Vm, c: *const Call) Error!*Object {
@@ -652,13 +650,7 @@ fn targetOf(vm: *Vm, c: *const Call) Error!*Object {
 }
 
 fn reflectApply(vm: *Vm, c: *const Call) Error!Value {
-    if (!Vm.isCallable(c.arg(0))) return vm.throwType("Function.prototype.apply was called on a non-function", .{});
-    var list: std.ArrayList(Value) = .empty;
-    defer list.deinit(vm.gpa);
-    try vm.guard(&list);
-    defer vm.unguard();
-    try listFrom(vm, c.arg(2), &list);
-    return try vm.call(c.arg(0), c.arg(1), list.items);
+    return applyTo(vm, c.arg(0), c.arg(1), c.arg(2));
 }
 
 fn reflectConstruct(vm: *Vm, c: *const Call) Error!Value {
@@ -695,9 +687,8 @@ fn reflectSet(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn reflectDescriptor(vm: *Vm, c: *const Call) Error!Value {
-    const o = try targetOf(vm, c);
-    const p = try vm.getOwn(o, try vm.toKey(c.arg(1))) orelse return .undefined;
-    return helpers.fromProperty(vm, p);
+    _ = try targetOf(vm, c);
+    return getOwnPropertyDescriptor(vm, c);
 }
 
 fn reflectGetPrototype(vm: *Vm, c: *const Call) Error!Value {
@@ -727,13 +718,6 @@ fn reflectOwnKeys(vm: *Vm, c: *const Call) Error!Value {
     return ownNames(vm, .object(try targetOf(vm, c)), true, true);
 }
 
-fn magicMethod(vm: *Vm, o: *Object, name: []const u8, f: function.NativeFn, length: u32, magic: u32) Error!*Object {
-    const key = try helpers.keyOf(vm, name);
-    const n = try vm.newNative(key, f, .{ .length = length, .magic = magic });
-    try vm.define(o, key, .object(n), .method);
-    return n;
-}
-
 pub fn install(vm: *Vm) Error!void {
     const r = vm.realm;
     const p = r.get(.object_prototype);
@@ -757,13 +741,13 @@ pub fn install(vm: *Vm) Error!void {
         .{ "toString", toStringMethod, 0 },       .{ "toLocaleString", toLocaleString, 0 }, .{ "valueOf", valueOf, 0 },
     });
     try helpers.accessor(vm, p, "__proto__", protoGetter, protoSetter, 0);
-    _ = try magicMethod(vm, p, "__defineGetter__", legacyDefine, 2, 0);
-    _ = try magicMethod(vm, p, "__defineSetter__", legacyDefine, 2, 1);
-    _ = try magicMethod(vm, p, "__lookupGetter__", legacyLookup, 1, 0);
-    _ = try magicMethod(vm, p, "__lookupSetter__", legacyLookup, 1, 1);
+    _ = try helpers.method(vm, p, "__defineGetter__", legacyDefine, 2, 0);
+    _ = try helpers.method(vm, p, "__defineSetter__", legacyDefine, 2, 1);
+    _ = try helpers.method(vm, p, "__lookupGetter__", legacyLookup, 1, 0);
+    _ = try helpers.method(vm, p, "__lookupSetter__", legacyLookup, 1, 1);
 
     const fp = r.get(.function_prototype);
-    const function_constructor = try helpers.constructorMagic(vm, "Function", functionConstructor, 1, fp, 0);
+    const function_constructor = try helpers.constructor(vm, "Function", functionConstructor, 1, fp);
     try helpers.methods(vm, fp, &.{ .{ "call", call, 1 }, .{ "apply", apply, 2 }, .{ "bind", bind, 1 }, .{ "toString", functionToString, 0 } });
     const has_instance = try vm.newNative(try vm.keyFrom("[Symbol.hasInstance]"), hasInstance, .{ .length = 1, .magic = Vm.ordinary_has_instance });
     try vm.define(fp, vm.wellKnown(.hasInstance), .object(has_instance), .constant);
@@ -802,8 +786,8 @@ pub fn install(vm: *Vm) Error!void {
 
     const bp = r.get(.boolean_prototype);
     _ = try helpers.constructor(vm, "Boolean", booleanConstructor, 1, bp);
-    _ = try magicMethod(vm, bp, "toString", booleanValueOf, 0, 0);
-    _ = try magicMethod(vm, bp, "valueOf", booleanValueOf, 0, 1);
+    _ = try helpers.method(vm, bp, "toString", booleanValueOf, 0, 0);
+    _ = try helpers.method(vm, bp, "valueOf", booleanValueOf, 0, 1);
 
     var error_constructor: ?*Object = null;
     for (0..wasm_errors) |i| {

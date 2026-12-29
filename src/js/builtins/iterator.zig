@@ -1,5 +1,3 @@
-const std = @import("std");
-const Heap = @import("../Heap.zig");
 const Vm = @import("../Vm.zig");
 const Error = Vm.Error;
 const Call = Vm.Call;
@@ -79,11 +77,6 @@ fn load(vm: *Vm, c: *const Call) Error!Value {
     return f;
 }
 
-fn replace(vm: *Vm, c: *const Call) Error!Value {
-    try vm.define(vm.realm.global, try vm.keyFrom("Iterator"), c.arg(0), .method);
-    return .undefined;
-}
-
 const lazy = [_]struct { []const u8, u8 }{ .{ "map", 1 }, .{ "filter", 1 }, .{ "take", 1 }, .{ "drop", 1 }, .{ "flatMap", 1 }, .{ "reduce", 1 }, .{ "toArray", 0 }, .{ "forEach", 1 }, .{ "some", 1 }, .{ "every", 1 }, .{ "find", 1 } };
 
 fn loadMethod(vm: *Vm, c: *const Call) Error!Value {
@@ -101,12 +94,9 @@ pub fn install(vm: *Vm) Error!void {
     try helpers.thisMethod(vm, vm.realm.get(.async_iterator_prototype), "@@asyncIterator");
     for (lazy) |m| {
         const name = try vm.keyFrom(m[0]);
-        try vm.define(p, name, .object(try vm.newNative(name, loadMethod, .{ .length = m[1], .captures = .{ name, .undefined, .undefined } })), .method);
+        _ = try vm.defineNative(p, name, loadMethod, .{ .length = m[1], .captures = .{ name, .undefined, .undefined } });
     }
-    const key = try vm.keyFrom("Iterator");
-    const f = try vm.newNative(key, constructor, .{ .constructor = true });
+    const f = try vm.newNative(try vm.keyFrom("Iterator"), constructor, .{ .constructor = true });
     try vm.define(f, vm.name(.prototype), .object(p), .constant);
-    const getter = try vm.newNative(key, load, .{ .captures = .{ .object(f), .undefined, .undefined } });
-    const setter = try vm.newNative(key, replace, .{ .length = 1 });
-    try vm.defineAccessor(vm.realm.global, key, getter, setter, .{ .configurable = true });
+    try helpers.lazyGlobal(vm, "Iterator", load, .object(f));
 }

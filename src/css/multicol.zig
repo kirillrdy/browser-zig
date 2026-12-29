@@ -30,16 +30,6 @@ pub const Break = enum {
 const max_count = 65535;
 const any_units: values.Units = .{ .em = 16, .rem = 16, .viewport = .{ .width = 1000, .height = 800 } };
 
-fn word(comptime T: type, value: []const u8) ?T {
-    var buf: [16]u8 = undefined;
-    if (value.len > buf.len) return null;
-    for (value, 0..) |c, i| {
-        if (c == '_') return null;
-        buf[i] = if (c == '-') '_' else std.ascii.toLower(c);
-    }
-    return std.meta.stringToEnum(T, buf[0..value.len]);
-}
-
 fn parseCount(value: []const u8) ?u32 {
     if (value.len == 0) return null;
     const digits = if (value[0] == '+') value[1..] else value;
@@ -92,14 +82,14 @@ fn aliased(property: Property, value: []const u8) ?Break {
     const Page = enum { auto, always, avoid, left, right };
     const Column = enum { auto, always, avoid };
     return switch (property) {
-        .page_break_before, .page_break_after => switch (word(Page, value) orelse return null) {
+        .page_break_before, .page_break_after => switch (values.keyword(Page, value) orelse return null) {
             .auto => .auto,
             .always => .page,
             .avoid => .avoid,
             .left => .left,
             .right => .right,
         },
-        .column_break_before, .column_break_after => switch (word(Column, value) orelse return null) {
+        .column_break_before, .column_break_after => switch (values.keyword(Column, value) orelse return null) {
             .auto => .auto,
             .always => .column,
             .avoid => .avoid_column,
@@ -109,7 +99,7 @@ fn aliased(property: Property, value: []const u8) ?Break {
 }
 
 fn inside(property: Property, value: []const u8) ?Break {
-    const v = word(Break, value) orelse return null;
+    const v = values.keyword(Break, value) orelse return null;
     return switch (property) {
         .page_break_inside, .column_break_inside => if (v == .auto or v == .avoid) v else null,
         else => switch (v) {
@@ -143,10 +133,10 @@ pub fn apply(s: *Style, property: Property, value: []const u8, units: values.Uni
         },
         .column_count => setCount(s, countOf(value) orelse return),
         .column_width => setWidth(s, widthOf(value, units) orelse return),
-        .column_fill => s.column_fill_auto = (word(enum { auto, balance }, value) orelse return) == .auto,
-        .column_span => s.column_span_all = (word(enum { none, all }, value) orelse return) == .all,
-        .break_before => s.break_before = word(Break, value) orelse return,
-        .break_after => s.break_after = word(Break, value) orelse return,
+        .column_fill => s.column_fill_auto = (values.keyword(enum { auto, balance }, value) orelse return) == .auto,
+        .column_span => s.column_span_all = (values.keyword(enum { none, all }, value) orelse return) == .all,
+        .break_before => s.break_before = values.keyword(Break, value) orelse return,
+        .break_after => s.break_after = values.keyword(Break, value) orelse return,
         .page_break_before, .column_break_before => s.break_before = aliased(property, value) orelse return,
         .page_break_after, .column_break_after => s.break_after = aliased(property, value) orelse return,
         .break_inside, .page_break_inside, .column_break_inside => s.break_inside = inside(property, value) orelse return,
@@ -187,16 +177,16 @@ pub fn accepts(property: Property, value: []const u8) bool {
         .columns => pairOf(value, any_units) != null,
         .column_count => countOf(value) != null,
         .column_width => widthOf(value, any_units) != null,
-        .column_fill => word(enum { auto, balance }, value) != null,
-        .column_span => word(enum { none, all }, value) != null,
-        .break_before, .break_after => word(Break, value) != null,
+        .column_fill => values.keyword(enum { auto, balance }, value) != null,
+        .column_span => values.keyword(enum { none, all }, value) != null,
+        .break_before, .break_after => values.keyword(Break, value) != null,
         .page_break_before, .page_break_after, .column_break_before, .column_break_after => aliased(property, value) != null,
         .break_inside, .page_break_inside, .column_break_inside => inside(property, value) != null,
         .orphans, .widows => parseCount(value) != null,
         .column_rule => css.parseRule(value, any_units) != null,
         .column_rule_width => css.parseBorderWidth(value, any_units) != null,
         .column_rule_style => css.parseBorderStyle(value) != null,
-        .column_rule_color => std.ascii.eqlIgnoreCase(value, "currentcolor") or @import("color.zig").parse(value) != null,
+        .column_rule_color => css.parseColorOrCurrent(value) != null,
         else => true,
     };
 }

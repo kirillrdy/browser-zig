@@ -9,7 +9,7 @@ const Tls = @import("Tls.zig");
 
 const Connection = @This();
 
-pub const Head = struct { version: []const u8, status: u16, headers: []const Header };
+pub const Head = struct { status: u16, headers: []const Header };
 
 const max_head = 64 << 10;
 const max_headers = 1000;
@@ -51,12 +51,22 @@ pub fn open(p: *Pool, uri: std.Uri) !*Connection {
     if (is_secure) try p.loadCertificates();
     const proxy = if (isLoopback(host)) null else if (is_secure) p.http.https_proxy else p.http.http_proxy;
 
+    const c = try over(p, if (proxy) |x| try x.host.connect(p.io, x.port, .{ .mode = .stream }) else try connect(p.io, host, port));
+    errdefer c.close();
+    if (proxy) |x| try c.tunnel(x, host, port);
+    if (is_secure) {
+        try c.secure(p, host, false);
+        if (c.tls.?.is_http2) return error.UnexpectedProtocol;
+    }
+    return c;
+}
+
+/// Closes the stream if it fails.
+pub fn over(p: *Pool, stream: Io.net.Stream) Allocator.Error!*Connection {
+    errdefer stream.close(p.io);
     const c = try p.gpa.create(Connection);
     errdefer p.gpa.destroy(c);
     const buffer = try p.gpa.alloc(u8, socket_read_size + tls_read_size + write_size + socket_write_size);
-    errdefer p.gpa.free(buffer);
-    const stream = if (proxy) |x| try x.host.connect(p.io, x.port, .{ .mode = .stream }) else try connect(p.io, host, port);
-    errdefer stream.close(p.io);
     std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
     c.* = .{
         .gpa = p.gpa,
@@ -66,8 +76,6 @@ pub fn open(p: *Pool, uri: std.Uri) !*Connection {
         .socket_writer = stream.writer(p.io, buffer[socket_read_size + tls_read_size + write_size ..]),
         .buffer = buffer,
     };
-    if (proxy) |x| try c.tunnel(x, host, port);
-    if (is_secure) try c.secure(p, host);
     return c;
 }
 
@@ -90,28 +98,34 @@ fn tunnel(c: *Connection, proxy: *const std.http.Client.Proxy, host: []const u8,
     if (head.status / 100 != 2) return error.ProxyRefused;
 }
 
-fn secure(c: *Connection, p: *Pool, host: []const u8) !void {
+/// Needs `Pool.loadCertificates` first.
+pub fn secure(c: *Connection, p: *Pool, host: []const u8, offers_http2: bool) error{ Canceled, TlsInitializationFailed }!void {
     const tls_read = c.buffer[socket_read_size..][0..tls_read_size];
     const tls_write = c.buffer[socket_read_size + tls_read_size ..][0..write_size];
     var entropy: [Tls.Options.entropy_len]u8 = undefined;
     p.io.random(&entropy);
     c.tls = Tls.init(&c.socket_reader.interface, &c.socket_writer.interface, .{
-        .host = .{ .explicit = host },
-        .ca = .{ .bundle = .{ .gpa = p.gpa, .io = p.io, .lock = &p.http.ca_bundle_lock, .bundle = &p.http.ca_bundle } },
+        .host = host,
+        .ca = .{ .gpa = p.gpa, .io = p.io, .lock = &p.http.ca_bundle_lock, .bundle = &p.http.ca_bundle },
         .read_buffer = tls_read,
         .write_buffer = tls_write,
         .entropy = &entropy,
         .realtime_now = p.http.now.?,
-        .offers_http2 = false,
+        .offers_http2 = offers_http2,
         .allow_truncation_attacks = true,
     }) catch |err| return if (err == error.Canceled) error.Canceled else error.TlsInitializationFailed;
-    if (c.tls.?.is_http2) return error.UnexpectedProtocol;
 }
 
 pub fn close(c: *Connection) void {
     c.stream.close(c.io);
     c.gpa.free(c.buffer);
     c.gpa.destroy(c);
+}
+
+pub fn wasCanceled(c: *const Connection) bool {
+    if (c.socket_reader.err) |err| if (err == error.Canceled) return true;
+    if (c.socket_writer.err) |err| if (err == error.Canceled) return true;
+    return false;
 }
 
 pub fn interrupt(c: *Connection) void {
@@ -138,15 +152,14 @@ pub fn readHead(c: *Connection, arena: Allocator) !Head {
 fn parseHead(arena: Allocator, in: *Io.Reader) !Head {
     var left: usize = max_head;
     const first = try takeLine(in, &left);
-    const version, const rest = std.mem.cutScalar(u8, first, ' ') orelse return error.InvalidHead;
+    _, const rest = std.mem.cutScalar(u8, first, ' ') orelse return error.InvalidHead;
     if (rest.len < 3 or (rest.len > 3 and rest[3] != ' ')) return error.InvalidHead;
     for (rest[0..3]) |x| if (!std.ascii.isDigit(x)) return error.InvalidHead;
     const status = std.fmt.parseInt(u16, rest[0..3], 10) catch return error.InvalidHead;
-    const kept_version = try arena.dupe(u8, version);
     var headers: std.ArrayList(Header) = .empty;
     while (true) {
         const line = try takeLine(in, &left);
-        if (line.len == 0) return .{ .version = kept_version, .status = status, .headers = headers.items };
+        if (line.len == 0) return .{ .status = status, .headers = headers.items };
         if (headers.items.len == max_headers) return error.InvalidHead;
         const name, const value = std.mem.cutScalar(u8, line, ':') orelse return error.InvalidHead;
         if (name.len == 0 or std.mem.findAny(u8, name, " \t") != null) return error.InvalidHead;

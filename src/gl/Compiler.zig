@@ -414,12 +414,12 @@ fn parseRecord(c: *Compiler) Error!Type {
     return .{ .base = .record, .record = r };
 }
 
-fn vector(c: *Compiler, t: Type, comptime n: usize, regs: [n]u16) Error!Value {
-    return .{ .type = t, .regs = try c.arena.dupe(u16, &regs) };
+fn vector(c: *Compiler, t: Type, regs: []const u16) Error!Value {
+    return .{ .type = t, .regs = try c.arena.dupe(u16, regs) };
 }
 
 fn scalar(c: *Compiler, base: Base, r: u16) Error!Value {
-    return c.vector(.{ .base = base }, 1, .{r});
+    return c.vector(.{ .base = base }, &.{r});
 }
 
 fn number(c: *Compiler, base: Base, x: f32) Error!Value {
@@ -443,7 +443,7 @@ fn primary(c: *Compiler) Error!Value {
             if (!c.take("(")) return c.fail("'{s}' : syntax error", .{t.text});
             const v = try c.expression();
             try c.expect(")");
-            return .{ .type = v.type, .regs = v.regs, .offset = v.offset, .writable = v.writable };
+            return v;
         },
         .end => return c.fail("unexpected end of file", .{}),
         .word => {},
@@ -740,7 +740,13 @@ fn condition(c: *Compiler, v: Value) Error!u16 {
     return x.regs[0];
 }
 
-fn guarded(c: *Compiler, reg: u16, op: Op, comptime parse: fn (*Compiler, u8) Error!Value, level: u8) Error!Value {
+/// Copies a boolean, so that what follows does not change it.
+fn hold(c: *Compiler, reg: u16) Error!u16 {
+    return (try c.copy(try c.scalar(.bool, reg))).regs[0];
+}
+
+/// Parses an operand of that level, or an assignment, which runs only where `reg` allows it.
+fn guarded(c: *Compiler, reg: u16, op: Op, level: ?u8) Error!Value {
     const at = c.code.items.len;
     const saved = try c.newMask();
     const before = c.effects;
@@ -748,7 +754,7 @@ fn guarded(c: *Compiler, reg: u16, op: Op, comptime parse: fn (*Compiler, u8) Er
     try c.push(.{ .op = .mov, .dst = held, .a = reg });
     try c.push(.{ .op = .save, .dst = saved });
     try c.push(.{ .op = op, .a = held });
-    const v = try c.load(try parse(c, level));
+    const v = try c.load(try if (level) |l| c.binary(l) else c.assignment());
     if (c.effects == before) {
         for (c.code.items[at..][0..3]) |*i| i.op = .nop;
         c.masks -= 1;
@@ -757,14 +763,6 @@ fn guarded(c: *Compiler, reg: u16, op: Op, comptime parse: fn (*Compiler, u8) Er
     const kept = try c.copy(v);
     try c.refresh(saved);
     return kept;
-}
-
-fn parseLevel(c: *Compiler, level: u8) Error!Value {
-    return c.binary(level);
-}
-
-fn parseAssignment(c: *Compiler, _: u8) Error!Value {
-    return c.assignment();
 }
 
 fn binary(c: *Compiler, level: u8) Error!Value {
@@ -782,8 +780,8 @@ fn binary(c: *Compiler, level: u8) Error!Value {
                     v = try c.scalar(.bool, try c.two(.ne, a, try c.condition(try c.binary(level + 1))));
                     continue;
                 }
-                const held = if (c.known.contains(a)) a else (try c.copy(try c.scalar(.bool, a))).regs[0];
-                const b = try c.condition(try c.guarded(held, if (level == 0) .except else .only, parseLevel, level + 1));
+                const held = if (c.known.contains(a)) a else try c.hold(a);
+                const b = try c.condition(try c.guarded(held, if (level == 0) .except else .only, level + 1));
                 v = try c.scalar(.bool, try c.two(if (level == 0) .either else .both, held, b));
             },
             3, 4, 5 => {
@@ -826,10 +824,10 @@ fn conditional(c: *Compiler) Error!Value {
     const v = try c.binary(0);
     if (!c.take("?")) return v;
     const test_reg = try c.condition(v);
-    const held = if (c.known.contains(test_reg)) test_reg else (try c.copy(try c.scalar(.bool, test_reg))).regs[0];
-    const yes = try c.guarded(held, .only, parseAssignment, 0);
+    const held = if (c.known.contains(test_reg)) test_reg else try c.hold(test_reg);
+    const yes = try c.guarded(held, .only, null);
     try c.expect(":");
-    const no = try c.guarded(held, .except, parseAssignment, 0);
+    const no = try c.guarded(held, .except, null);
     if (!yes.type.eql(no.type) or yes.type.len > 0) return c.fail("'?:' : mismatching ternary operator operand types '{s}' and '{s}'", .{ yes.type.name(), no.type.name() });
     const regs = try c.arena.alloc(u16, yes.regs.len);
     for (regs, yes.regs, no.regs) |*r, a, b| r.* = if (a == b) a else try c.emit(.select, held, a, b);
@@ -998,7 +996,7 @@ fn builtin(c: *Compiler, name: []const u8, raw: []const Value) Error!?Value {
                     const k = (i + 2) % 3;
                     r.* = try c.two(.sub, try c.two(.mul, a.regs[j], b.regs[k]), try c.two(.mul, a.regs[k], b.regs[j]));
                 }
-                return try c.vector(a.type, 3, out);
+                return try c.vector(a.type, &out);
             }
         }
         if (fits) {
@@ -1222,7 +1220,7 @@ fn modernBuiltin(c: *Compiler, name: []const u8, raw: []const Value, args: []con
                     const part = try c.two(if (signed) .shr else .ushr, raised, sixteen);
                     o.* = if (eql(u8, name, "unpackHalf2x16")) try c.one(.from_half, part) else if (signed) try c.two(.max, try c.two(.div, try c.one(.float_from_int, part), try c.constant(32767)), try c.constant(-1)) else if (eql(u8, name, "unpackUnorm2x16")) try c.two(.div, try c.one(.float_from_int, part), try c.constant(65535)) else return null;
                 }
-                return try c.vector(.{ .rows = 2 }, 2, out);
+                return try c.vector(.{ .rows = 2 }, &out);
             }
         }
         if (t.isMatrix()) {
@@ -1457,7 +1455,7 @@ fn patch(c: *Compiler, at: usize) void {
 
 fn branch(c: *Compiler) Error!void {
     try c.expect("(");
-    const reg = (try c.copy(try c.scalar(.bool, try c.condition(try c.expression())))).regs[0];
+    const reg = try c.hold(try c.condition(try c.expression()));
     try c.expect(")");
     const mark = c.masks;
     defer c.masks = mark;
@@ -1479,7 +1477,7 @@ fn branch(c: *Compiler) Error!void {
 }
 
 fn check(c: *Compiler, stop: u16) Error!usize {
-    const reg = (try c.copy(try c.scalar(.bool, try c.condition(try c.expression())))).regs[0];
+    const reg = try c.hold(try c.condition(try c.expression()));
     const saved = try c.newMask();
     try c.push(.{ .op = .save, .dst = saved });
     try c.push(.{ .op = .except, .a = reg });
@@ -1501,7 +1499,6 @@ fn repeat(c: *Compiler) Error!void {
     const saved = try c.newMask();
     const l: Loop = .{ .stop = try c.newMask(), .skip = try c.newMask() };
     var update: ?usize = null;
-    var after: usize = undefined;
     const is_for = kind[0] == 'f';
     const is_do = kind[0] == 'd';
     if (is_for) {
@@ -1519,7 +1516,7 @@ fn repeat(c: *Compiler) Error!void {
     var exit: ?usize = null;
     if (!is_do) {
         if (!is_for) try c.expect("(");
-        if (is_for and c.take(";")) {} else {
+        if (!is_for or !c.take(";")) {
             exit = try c.check(l.stop);
             try c.expect(if (is_for) ";" else ")");
         }
@@ -1534,7 +1531,7 @@ fn repeat(c: *Compiler) Error!void {
         }
     }
     try c.scoped();
-    after = c.at;
+    const after = c.at;
     try c.push(.{ .op = .ones, .dst = l.skip });
     try c.refresh(saved);
     if (update) |u| {

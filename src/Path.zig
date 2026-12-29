@@ -355,8 +355,8 @@ pub fn spanBetween(p: *const Path, top: f32, bottom: f32) Allocator.Error!?[2]f3
     var arena_state: Arena = .init(p.gpa);
     defer arena_state.deinit();
     var span: [2]f32 = .{ std.math.inf(f32), -std.math.inf(f32) };
-    for (try p.flatten(arena_state.allocator())) |loop| for (loop.points, 0..) |a, i| {
-        const b = loop.points[(i + 1) % loop.points.len];
+    for (try p.flatten(arena_state.allocator())) |loop| for (loop, 0..) |a, i| {
+        const b = loop[(i + 1) % loop.len];
         const low = @max(top, @min(a[1], b[1]));
         const high = @min(bottom, @max(a[1], b[1]));
         if (low > high or @max(a[1], b[1]) <= top or @min(a[1], b[1]) >= bottom) continue;
@@ -369,21 +369,19 @@ pub fn spanBetween(p: *const Path, top: f32, bottom: f32) Allocator.Error!?[2]f3
     return if (span[0] <= span[1]) span else null;
 }
 
-const Loop = struct { points: []const Point };
-
-fn flatten(p: *const Path, arena: Allocator) Allocator.Error![]const Loop {
-    var loops: std.ArrayList(Loop) = .empty;
+fn flatten(p: *const Path, arena: Allocator) Allocator.Error![]const []const Point {
+    var loops: std.ArrayList([]const Point) = .empty;
     var points: std.ArrayList(Point) = .empty;
     var at: usize = 0;
     for (p.verbs.items) |verb| {
-        const from = if (points.items.len > 0) points.items[points.items.len - 1] else Point{ 0, 0 };
+        const from = points.getLastOrNull() orelse Point{ 0, 0 };
         const args = p.points.items[at..];
         switch (verb) {
             .move, .close => {
                 const start = if (points.items.len > 0) points.items[0] else from;
                 if (points.items.len > 1) {
                     if (verb == .close and std.meta.eql(start, from)) _ = points.pop();
-                    try loops.append(arena, .{ .points = try points.toOwnedSlice(arena) });
+                    try loops.append(arena, try points.toOwnedSlice(arena));
                 } else points.clearRetainingCapacity();
                 try points.append(arena, if (verb == .move) args[0] else start);
                 if (verb == .move) at += 1;
@@ -416,14 +414,14 @@ fn flatten(p: *const Path, arena: Allocator) Allocator.Error![]const Loop {
             },
         }
     }
-    if (points.items.len > 1) try loops.append(arena, .{ .points = points.items });
+    if (points.items.len > 1) try loops.append(arena, points.items);
     return loops.items;
 }
 
 pub fn fill(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, antialias: bool) Allocator.Error!void {
     if (color.a == 0 or canvas.clip.isEmpty()) return;
     if (!antialias) return p.fillAliased(canvas, rule, color);
-    const tiles = canvas.tiles orelse return p.fillTile(canvas, rule, color, .{ 0, 0 }, null);
+    const tiles = canvas.tiles orelse return p.fillTile(canvas, rule, color, .{ 0, 0 });
     const box = p.bounds();
     const saved = canvas.clip;
     const far = 1 << 28;
@@ -434,21 +432,21 @@ pub fn fill(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, antia
         .bottom = if (saved.bottom >= canvas.height) far else saved.bottom,
     };
     if (tiles.around(box)) |tile| if (std.meta.eql(box, box.intersect(limits))) {
-        return p.fillTile(canvas, rule, color, .{ tile.drawn.left, tile.drawn.top }, null);
+        return p.fillTile(canvas, rule, color, .{ tile.drawn.left, tile.drawn.top });
     };
     defer canvas.clip = saved;
     var it = tiles.iterate(box.intersect(saved));
     while (it.next()) |tile| {
         canvas.clip = saved.intersect(tile.shown);
-        if (!canvas.clip.isEmpty()) try p.fillTile(canvas, rule, color, .{ tile.drawn.left, tile.drawn.top }, tile.drawn.intersect(limits));
+        if (!canvas.clip.isEmpty()) try p.fillTile(canvas, rule, color, .{ tile.drawn.left, tile.drawn.top });
     }
 }
 
-fn fillTile(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, origin: [2]i32, limits: ?Canvas.Rect) Allocator.Error!void {
+fn fillTile(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, origin: [2]i32) Allocator.Error!void {
     const placed = try p.place(origin);
     defer p.gpa.free(placed.points.allocatedSlice());
     const x, const y = origin;
-    const mask = try Rasterizer.render(p.gpa, &placed, rule, canvas.clip.moved(-x, -y), if (limits) |l| l.moved(-x, -y) else null);
+    const mask = try Rasterizer.render(p.gpa, &placed, rule, canvas.clip.moved(-x, -y));
     defer mask.deinit(p.gpa);
     canvas.drawMask(mask, x, y, color, null);
 }
@@ -456,7 +454,7 @@ fn fillTile(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color, origi
 pub fn maskIn(p: *const Path, rule: FillRule, area: Canvas.Rect) Allocator.Error!Rasterizer.Mask {
     const placed = try p.place(.{ area.left, area.top });
     defer p.gpa.free(placed.points.allocatedSlice());
-    var mask = try Rasterizer.render(p.gpa, &placed, rule, area.moved(-area.left, -area.top), null);
+    var mask = try Rasterizer.render(p.gpa, &placed, rule, area.moved(-area.left, -area.top));
     mask.left += area.left;
     mask.top += area.top;
     return mask;
@@ -508,8 +506,8 @@ fn fillAliased(p: *const Path, canvas: *Canvas, rule: FillRule, color: Color) Al
     while (y < canvas.clip.bottom) : (y += 1) {
         const at = @as(f32, @floatFromInt(y)) + 0.5;
         crossings.clearRetainingCapacity();
-        for (loops) |loop| for (loop.points, 0..) |a, i| {
-            const b = loop.points[(i + 1) % loop.points.len];
+        for (loops) |loop| for (loop, 0..) |a, i| {
+            const b = loop[(i + 1) % loop.len];
             if ((a[1] <= at) == (b[1] <= at)) continue;
             const x = a[0] + (at - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
             try crossings.append(arena, .{ .x = x, .winding = if (b[1] > a[1]) 1 else -1 });
@@ -542,9 +540,7 @@ test "shape queries" {
 pub fn contains(p: *const Path, at: Point) Allocator.Error!bool {
     const x: i32 = @intFromFloat(@floor(std.math.clamp(at[0], -15000, 15000)));
     const y: i32 = @intFromFloat(@floor(std.math.clamp(at[1], -15000, 15000)));
-    const placed = try p.place(.{ 0, 0 });
-    defer p.gpa.free(placed.points.allocatedSlice());
-    const mask = try Rasterizer.render(p.gpa, &placed, .nonzero, .{ .left = x, .top = y, .right = x + 1, .bottom = y + 1 }, null);
+    const mask = try p.maskWithin(.nonzero, .{ .left = x, .top = y, .right = x + 1, .bottom = y + 1 });
     defer mask.deinit(p.gpa);
     return mask.width > 0 and mask.coverage[0] >= 128;
 }
@@ -559,7 +555,7 @@ pub fn shade(p: *const Path, canvas: *Canvas, rule: FillRule, gradient: anytype,
 pub fn maskWithin(p: *const Path, rule: FillRule, clip: Canvas.Rect) Allocator.Error!Rasterizer.Mask {
     const placed = try p.place(.{ 0, 0 });
     defer p.gpa.free(placed.points.allocatedSlice());
-    return Rasterizer.render(p.gpa, &placed, rule, clip, null);
+    return Rasterizer.render(p.gpa, &placed, rule, clip);
 }
 
 pub fn shadeMask(canvas: *Canvas, mask: Rasterizer.Mask, gradient: anytype, alpha: f32) void {

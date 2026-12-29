@@ -35,6 +35,10 @@ pub const Motion = extern struct {
     id: [2][4]u32 = @splat(@splat(0)),
 };
 
+pub fn quarterOf(i: usize) usize {
+    return i / 8 * 2 + i % 4 / 2;
+}
+
 pub const Block = struct {
     slice: u32 = 0,
     kind: enum(u8) { small, large, raw, inter } = .inter,
@@ -112,6 +116,10 @@ pub const Sequence = struct {
     reorder: ?u32 = null,
     colors: Frame.Colors = .{},
 
+    fn numberRange(s: *const Sequence) i32 {
+        return @as(i32, 1) << @intCast(s.number_bits);
+    }
+
     fn delay(s: *const Sequence) u32 {
         if (s.reorder) |n| return n;
         if (s.poc_type == 2 or s.profile == 66) return 0;
@@ -148,7 +156,6 @@ pub const Parameters = struct {
     wide: bool = false,
     has_scaling: bool = false,
     scaling: Scaling = .{},
-    given: u8 = 0,
 };
 
 pub const Scales = struct {
@@ -215,6 +222,14 @@ pub const Header = struct {
     filter: u32 = 0,
     offsets: [2]i8 = .{ 0, 0 },
 
+    pub fn listCount(h: *const Header) usize {
+        return switch (h.kind) {
+            .i => 0,
+            .p => 1,
+            .b => 2,
+        };
+    }
+
     fn startsPicture(h: *const Header, last: *const Header) bool {
         return h.number != last.number or h.parameters != last.parameters or h.is_idr != last.is_idr or
             h.is_reference != last.is_reference or h.poc_low != last.poc_low or h.poc_deltas[0] != last.poc_deltas[0];
@@ -264,10 +279,14 @@ pub fn deinit(d: *Decoder) void {
 pub fn reset(d: *Decoder) void {
     for (d.outputs.items) |o| o.frame.release();
     d.outputs.clearRetainingCapacity();
-    for (d.pictures.items) |p| d.destroyPicture(p);
-    d.pictures.clearRetainingCapacity();
     if (d.current) |p| d.destroyPicture(p);
     d.current = null;
+    d.dropPictures();
+}
+
+fn dropPictures(d: *Decoder) void {
+    for (d.pictures.items) |p| d.destroyPicture(p);
+    d.pictures.clearRetainingCapacity();
     if (d.blank) |p| d.destroyPicture(p);
     d.blank = null;
 }
@@ -357,8 +376,7 @@ fn unit(d: *Decoder, data: []const u8) Error!void {
     }
 }
 
-fn readScaling(bits: *Bits, out: *Scaling, fallback: *const Scaling, count: usize) u8 {
-    var given: u8 = 0;
+fn readScaling(bits: *Bits, out: *Scaling, fallback: *const Scaling, count: usize) void {
     for (0..count) |i| {
         const list: []u8 = if (i < 6) &out.small[i] else &out.large[i - 6];
         const default: []const u8 = if (i < 6) &default_scaling.small[i] else &default_scaling.large[i - 6];
@@ -367,7 +385,6 @@ fn readScaling(bits: *Bits, out: *Scaling, fallback: *const Scaling, count: usiz
             @memcpy(list, if (i == 0 or i == 3) &fallback.small[i] else if (i < 6) &out.small[i - 1] else @as([]const u8, &fallback.large[i - 6]));
             continue;
         }
-        given |= @as(u8, 1) << @intCast(i);
         var last: i32 = 8;
         var following: i32 = 8;
         for (scan, 0..) |to, j| {
@@ -382,7 +399,6 @@ fn readScaling(bits: *Bits, out: *Scaling, fallback: *const Scaling, count: usiz
             list[to] = @intCast(last);
         }
     }
-    return given;
 }
 
 fn readSequence(d: *Decoder, bits: *Bits) Error!void {
@@ -398,7 +414,7 @@ fn readSequence(d: *Decoder, bits: *Bits) Error!void {
             if (bits.ue() != 0 or bits.ue() != 0) return error.UnsupportedH264;
             if (bits.bit()) return error.UnsupportedH264;
             s.has_scaling = bits.bit();
-            if (s.has_scaling) _ = readScaling(bits, &s.scaling, &default_scaling, 8);
+            if (s.has_scaling) readScaling(bits, &s.scaling, &default_scaling, 8);
         },
         66, 77, 88 => {},
         else => return error.UnsupportedH264,
@@ -517,7 +533,7 @@ fn readParameters(d: *Decoder, bits: *Bits) Error!void {
         p.has_scaling = bits.bit();
         if (p.has_scaling) {
             const s = d.sequences[p.sequence] orelse return error.InvalidH264;
-            _ = readScaling(bits, &p.scaling, if (s.has_scaling) &s.scaling else &default_scaling, if (p.wide) 8 else 6);
+            readScaling(bits, &p.scaling, if (s.has_scaling) &s.scaling else &default_scaling, if (p.wide) 8 else 6);
         }
         const second = bits.se();
         if (second < -12 or second > 12) return error.InvalidH264;
@@ -552,11 +568,7 @@ fn readSlice(d: *Decoder, bits: *Bits, is_idr: bool, is_reference: bool) Error!v
     }
     if (p.has_redundant and bits.ue() > 0) return;
     if (h.kind == .b) h.spatial = bits.bit();
-    const lists: usize = switch (h.kind) {
-        .i => 0,
-        .p => 1,
-        .b => 2,
-    };
+    const lists = h.listCount();
     if (lists > 0) {
         @memcpy(h.counts[0..lists], p.counts[0..lists]);
         if (bits.bit()) for (h.counts[0..lists]) |*c| {
@@ -652,10 +664,7 @@ fn createPicture(d: *Decoder) Error!*Picture {
 fn begin(d: *Decoder, h: *const Header, p: *const Parameters, s: *const Sequence) Error!void {
     if (s.columns != d.sequence.columns or s.rows != d.sequence.rows or d.blocks.len == 0) {
         try d.flush();
-        for (d.pictures.items) |x| d.destroyPicture(x);
-        d.pictures.clearRetainingCapacity();
-        if (d.blank) |x| d.destroyPicture(x);
-        d.blank = null;
+        d.dropPictures();
         d.gpa.free(d.blocks);
         d.blocks = &.{};
         d.blocks = try d.gpa.alloc(Block, @as(usize, s.columns) * s.rows);
@@ -680,7 +689,7 @@ fn begin(d: *Decoder, h: *const Header, p: *const Parameters, s: *const Sequence
 }
 
 fn fillGap(d: *Decoder, number: u32) Error!void {
-    const mask = (@as(u32, 1) << @intCast(d.sequence.number_bits)) - 1;
+    const mask: u32 = @intCast(d.sequence.numberRange() - 1);
     if (number == d.previous_number or number == (d.previous_number +% 1) & mask) return;
     const source = for (0..d.pictures.items.len) |i| {
         const p = d.pictures.items[d.pictures.items.len - 1 - i];
@@ -698,7 +707,7 @@ fn fillGap(d: *Decoder, number: u32) Error!void {
         };
         d.slide(n);
         p.reference = .short;
-        if (d.wraps(n)) d.number_offset +%= @as(i32, 1) << @intCast(d.sequence.number_bits);
+        if (d.wraps(n)) d.number_offset +%= d.sequence.numberRange();
         d.previous_number = n;
     }
     d.clean();
@@ -720,7 +729,7 @@ fn orderOf(d: *Decoder, h: *const Header) i32 {
         const top = high +% low;
         return @min(top, top +% h.poc_deltas[0]);
     }
-    if (h.is_idr) d.number_offset = 0 else if (d.wraps(h.number)) d.number_offset +%= @as(i32, 1) << @intCast(s.number_bits);
+    if (h.is_idr) d.number_offset = 0 else if (d.wraps(h.number)) d.number_offset +%= s.numberRange();
     var number = d.number_offset +% @as(i32, @intCast(h.number));
     if (s.poc_type == 2) return if (h.is_idr) 0 else 2 *% number -% @intFromBool(!h.is_reference);
     if (s.cycle_length == 0) number = 0;
@@ -740,7 +749,7 @@ fn orderOf(d: *Decoder, h: *const Header) i32 {
 
 fn numberOf(d: *const Decoder, p: *const Picture, current: u32) i32 {
     const n: i32 = @intCast(p.number);
-    return if (p.number > current) n - (@as(i32, 1) << @intCast(d.sequence.number_bits)) else n;
+    return if (p.number > current) n - d.sequence.numberRange() else n;
 }
 
 fn buildLists(d: *Decoder, slice: *Slice) Error!void {
@@ -782,7 +791,7 @@ fn buildLists(d: *Decoder, slice: *Slice) Error!void {
     };
     const poc = slice.picture.poc;
     var lists: [2][34]?*Picture = @splat(@splat(null));
-    for (0..if (h.kind == .b) 2 else 1) |list| {
+    for (0..h.listCount()) |list| {
         const kind: @FieldType(Order, "kind") = if (h.kind == .p) .number else if (list == 0) .before else .after;
         std.mem.sort(*Picture, short[0..short_count], Order{ .d = d, .number = h.number, .poc = poc, .kind = kind }, Order.less);
         var n: usize = 0;
@@ -793,10 +802,10 @@ fn buildLists(d: *Decoder, slice: *Slice) Error!void {
         };
         if (list == 1 and n > 1 and std.mem.eql(?*Picture, &lists[0], &lists[1])) std.mem.swap(?*Picture, &lists[1][0], &lists[1][1]);
     }
-    for (0..if (h.kind == .b) 2 else 1) |list| {
+    for (0..h.listCount()) |list| {
         const count = h.counts[list];
         @memset(lists[list][count..], null);
-        const range = @as(i32, 1) << @intCast(d.sequence.number_bits);
+        const range = d.sequence.numberRange();
         var number: i32 = @intCast(h.number);
         for (h.changes[list][0..h.change_counts[list]], 0..) |change, i| {
             if (i >= count) break;
@@ -1007,8 +1016,8 @@ fn strengthsOf(pb: *const Block, pm: *const Motion, qb: *const Block, qm: *const
 }
 
 fn differs(a: *const Motion, p: usize, b: *const Motion, q: usize) bool {
-    const pe = p / 8 * 2 + p % 4 / 2;
-    const qe = q / 8 * 2 + q % 4 / 2;
+    const pe = quarterOf(p);
+    const qe = quarterOf(q);
     const a0 = a.id[0][pe];
     const a1 = a.id[1][pe];
     const b0 = b.id[0][qe];

@@ -94,8 +94,6 @@ const Channel = struct {
     memory: [max_order]i32 = @splat(0),
     output: [max_frame + max_frame / 2]i16 = @splat(0),
     frequencies: [max_order]i16 = @splat(0),
-    last_signal: Signal = .inactive,
-    last_lag: i32 = 0,
     resampler: Resampler = .{},
 
     signal: Signal = .inactive,
@@ -125,13 +123,15 @@ const Channel = struct {
     fn setRate(c: *Channel, rate: usize) void {
         if (c.rate == rate) return;
         c.resampler = .init(rate);
+        c.rate = rate;
+        c.forget();
+    }
+
+    fn forget(c: *Channel) void {
         c.is_first = true;
-        c.last_lag = 100;
         c.gain_index = 10;
-        c.last_signal = .inactive;
         c.output = @splat(0);
         c.memory = @splat(0);
-        c.rate = rate;
     }
 
     fn readIndices(c: *Channel, r: *RangeDecoder, active: bool, coding: Coding) void {
@@ -340,7 +340,6 @@ const Channel = struct {
         const keep = 20 * c.rate - len;
         @memmove(c.output[0..keep], c.output[len..][0..keep]);
         @memcpy(c.output[keep..][0..len], out);
-        c.last_signal = c.signal;
         c.is_first = false;
     }
 
@@ -414,7 +413,6 @@ const Channel = struct {
             @memmove(state[0..max_order], state[len..][0..max_order]);
         }
         c.memory = state[0..max_order].*;
-        c.last_lag = lags[c.subframes - 1];
     }
 };
 
@@ -643,15 +641,7 @@ fn decodeFrame(s: *Silk, r: *RangeDecoder, out: [][2]i16, was_stereo: bool) void
     if (stereo) {
         predictors = readPredictors(r);
         if (!s.channels[1].active[index]) only_middle = r.symbol(&tables.stereo_mid_only, 8) != 0;
-        if (!only_middle and s.only_middle) {
-            const c = &s.channels[1];
-            c.output = @splat(0);
-            c.memory = @splat(0);
-            c.last_lag = 100;
-            c.gain_index = 10;
-            c.last_signal = .inactive;
-            c.is_first = true;
-        }
+        if (!only_middle and s.only_middle) s.channels[1].forget();
     }
     const len = s.channels[0].frameLen();
     var samples: [2][2 + max_frame]i16 = undefined;

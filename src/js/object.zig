@@ -248,7 +248,6 @@ pub const Class = enum(u8) {
     collection_iterator,
     string_iterator,
     regexp_iterator,
-    for_in_iterator,
     generator,
     async_generator,
     promise,

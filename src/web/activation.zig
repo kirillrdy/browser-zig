@@ -1,7 +1,5 @@
 const std = @import("std");
-const dom = @import("../dom.zig");
 const Page = @import("../Page.zig");
-const js = @import("../js/js.zig");
 const b = @import("bind.zig");
 const events = @import("events.zig");
 const tree = @import("tree.zig");
@@ -24,7 +22,7 @@ pub fn before(vm: *Vm, target: *Node, e: *events.Event) Error!?Behaviour {
         if (n != target and !e.bubbles) return null;
         if (!hasBehaviour(n)) continue;
         var x: Behaviour = .{ .node = n };
-        if (n.isTag(.input) and !forms.isDisabled(n)) switch (forms.inputType(n)) {
+        if (n.isTag(.input) and !n.isDisabled()) switch (forms.inputType(n)) {
             .checkbox => {
                 x.was_checked = n.isChecked();
                 try forms.setChecked(n, !x.was_checked);
@@ -49,11 +47,11 @@ fn hasBehaviour(n: *const Node) bool {
     };
 }
 
-pub fn after(vm: *Vm, target: *Node, e: *events.Event, x: Behaviour) Error!void {
+pub fn after(target: *Node, e: *events.Event, x: Behaviour) Error!void {
     const n = x.node;
     const page = b.pageOfNode(n);
     if (e.prevented) {
-        if (n.isTag(.input) and !forms.isDisabled(n)) switch (forms.inputType(n)) {
+        if (n.isTag(.input) and !n.isDisabled()) switch (forms.inputType(n)) {
             .checkbox => try forms.setChecked(n, x.was_checked),
             .radio => {
                 try forms.setChecked(n, x.was_checked);
@@ -76,7 +74,7 @@ pub fn after(vm: *Vm, target: *Node, e: *events.Event, x: Behaviour) Error!void 
                     else => {},
                 }
             }
-            if (forms.isDisabled(control)) return;
+            if (control.isDisabled()) return;
             if (Page.focusTarget(control)) |t| try page.setFocus(t);
             _ = try click(control, e.trusted);
         },
@@ -88,27 +86,26 @@ pub fn after(vm: *Vm, target: *Node, e: *events.Event, x: Behaviour) Error!void 
             _ = try events.fire(page, try b.wrap(details), "ToggleEvent", "toggle", .{});
         },
         .input => switch (forms.inputType(n)) {
-            .checkbox, .radio => if (!forms.isDisabled(n) and n.isConnected() and n.isChecked() != x.was_checked) {
-                const v = try b.wrap(n);
-                _ = try events.fire(page, v, "Event", "input", .{ .bubbles = true, .composed = true });
-                _ = try events.fire(page, v, "Event", "change", .{ .bubbles = true });
+            .checkbox, .radio => if (!n.isDisabled() and n.isConnected() and n.isChecked() != x.was_checked) {
+                try events.fireInput(page, n);
+                try events.fireChange(page, n);
             },
-            .submit, .image => if (!forms.isDisabled(n)) try submit(vm, n),
+            .submit, .image => if (!n.isDisabled()) try submit(n),
             .reset => if (forms.formOf(n)) |f| try forms.reset(f),
             else => {},
         },
         .button => {
-            if (forms.isDisabled(n)) return;
+            if (n.isDisabled()) return;
             const kind = n.attr("type") orelse "submit";
             if (std.ascii.eqlIgnoreCase(kind, "reset")) {
                 if (forms.formOf(n)) |f| try forms.reset(f);
-            } else if (!std.ascii.eqlIgnoreCase(kind, "button")) try submit(vm, n);
+            } else if (!std.ascii.eqlIgnoreCase(kind, "button")) try submit(n);
         },
         else => {},
     }
 }
 
-fn submit(_: *Vm, button: *Node) Error!void {
+fn submit(button: *Node) Error!void {
     const form = forms.formOf(button) orelse return;
     try forms.requestSubmit(form, button);
 }

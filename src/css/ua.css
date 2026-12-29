@@ -62,7 +62,6 @@ u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 mark { background: yellow; color: black }
 nobr { white-space: nowrap }
-q { display: inline }
 
 a:link { color: #0000ee; text-decoration: underline }
 
@@ -72,7 +71,6 @@ table { font-size: inherit; text-indent: 0 }
 td, th { padding: 1px }
 fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid #c0c0c0 }
 legend { padding: 0 2px }
-summary { display: block }
 details > summary:first-child::before { content: "\25B6"; display: inline-block; width: 17px; font-size: 11px }
 details[open] > summary:first-child::before { content: "\25BC" }
 table[border]:not([border="0"]), table[border]:not([border="0"]) > * > tr > :is(td, th) { border: 1px solid #808080 }

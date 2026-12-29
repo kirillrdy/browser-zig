@@ -4,9 +4,9 @@ const Value = @import("../js/value.zig").Value;
 const Object = @import("../js/object.zig").Object;
 const Native = @import("../js/function.zig").Native;
 const BigInt = @import("../js/bigint.zig").BigInt;
+const helpers = @import("../js/builtins/helpers.zig");
 const toBigInt = @import("../js/builtins/number.zig").toBigInt;
-const code = @import("code.zig");
-const ValType = code.ValType;
+const ValType = @import("code.zig").ValType;
 const store = @import("store.zig");
 const Function = store.Function;
 const interpreter = @import("interpreter.zig");
@@ -37,7 +37,7 @@ pub fn fromValue(vm: *Vm, t: ValType, v: Value) Error!u64 {
 }
 
 pub fn exportedFunction(v: Value) ?*Function {
-    if (!v.isObject() or v.asObject().class != .native_function) return null;
+    if (!v.hasClass(.native_function)) return null;
     const n = v.asObject().cell(Native);
     return if (n.function == callExported) n.captures[0].asCell(Function) else null;
 }
@@ -89,13 +89,7 @@ pub fn callHost(vm: *Vm, f: *Function, slots: [*]u64) Error!void {
         0 => {},
         1 => slots[0] = try fromValue(vm, t.results[0], r),
         else => {
-            const all = try vm.newArray(&.{});
-            const Context = struct { vm: *Vm, all: *Object };
-            try vm.iterate(r, Context{ .vm = vm, .all = all }, struct {
-                fn each(x: Context, v: Value) Error!void {
-                    try x.all.push(&x.vm.heap, v);
-                }
-            }.each);
+            const all = try helpers.listFromIterable(vm, r);
             if (all.element_count != t.results.len) return vm.throwType("multi-return length mismatch", .{});
             for (t.results, 0..) |want, i| slots[i] = try fromValue(vm, want, all.items()[i]);
         },

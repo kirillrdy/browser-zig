@@ -71,7 +71,7 @@ pub fn handle(p: *const PulseAudio) posix.fd_t {
     return p.connection.socket.handle;
 }
 
-pub fn start(p: *PulseAudio, paused: bool) Error!void {
+pub fn start(p: *PulseAudio) Error!void {
     try p.stop();
     var m = try p.begin(.create_playback_stream);
     try m.append(&.{ 'a', 5, 2 });
@@ -80,7 +80,7 @@ pub fn start(p: *PulseAudio, paused: bool) Error!void {
     try m.number(none);
     try m.append("N");
     try m.number(none);
-    try m.boolean(paused);
+    try m.boolean(false);
     try m.number(latency);
     try m.number(latency / 2);
     try m.number(latency / 5);
@@ -136,15 +136,15 @@ pub fn askPosition(p: *PulseAudio) Error!void {
 }
 
 pub fn receive(p: *PulseAudio) Error!void {
-    while (try p.read(linux.MSG.DONTWAIT)) {}
-    while (try p.message()) |m| _ = try p.dispatch(m.command, m.serial, m.content);
+    while (try p.read()) {}
+    while (try p.message()) |m| try p.dispatch(m);
 }
 
-fn read(p: *PulseAudio, flags: u32) Error!bool {
+fn read(p: *PulseAudio) Error!bool {
     try p.in.ensureUnusedCapacity(p.gpa, 4096);
     const space = p.in.unusedCapacitySlice();
     while (true) {
-        const n = linux.recvfrom(p.handle(), space.ptr, space.len, flags, null, null);
+        const n = linux.recvfrom(p.handle(), space.ptr, space.len, linux.MSG.DONTWAIT, null, null);
         switch (linux.errno(n)) {
             .SUCCESS => {
                 if (n == 0) return error.SoundServerFailed;
@@ -189,16 +189,16 @@ fn message(p: *PulseAudio) Error!?Message {
     return null;
 }
 
-fn dispatch(p: *PulseAudio, command: Command, serial: u32, content: Reader) Error!void {
-    var m = content;
-    switch (command) {
+fn dispatch(p: *PulseAudio, received: Message) Error!void {
+    var m = received.content;
+    switch (received.command) {
         .request => {
             const stream = try m.number();
             const size = try m.number();
             if (stream == p.stream) p.wanted += size;
         },
         .playback_stream_killed => if (try m.number() == p.stream) return error.SoundServerFailed,
-        .reply => if (serial == p.question) {
+        .reply => if (received.serial == p.question) {
             p.question = null;
             const delay = try m.long('U');
             _ = try m.long('U');
@@ -220,11 +220,11 @@ fn ask(p: *PulseAudio, m: Writer) Error!Reader {
     while (true) {
         while (try p.message()) |answer| {
             if (answer.command == .reply and answer.serial == serial) return answer.content;
-            try p.dispatch(answer.command, answer.serial, answer.content);
+            try p.dispatch(answer);
         }
         var fds = [_]posix.pollfd{.{ .fd = p.handle(), .events = posix.POLL.IN }};
         if ((posix.poll(&fds, 5000) catch 0) == 0) return error.SoundServerFailed;
-        _ = try p.read(linux.MSG.DONTWAIT);
+        _ = try p.read();
     }
 }
 

@@ -2,7 +2,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const code = @import("code.zig");
 const ValType = code.ValType;
-const FuncType = code.FuncType;
 const Compiler = @import("Compiler.zig");
 const Reader = @import("Reader.zig");
 const Types = @import("Types.zig");
@@ -36,16 +35,7 @@ const max_items = 1_000_000;
 pub const Limits = struct { min: u32, max: ?u32 };
 pub const TableType = struct { element: ValType, limits: Limits };
 pub const GlobalType = struct { type: ValType, mutable: bool };
-pub const Kind = enum(u8) {
-    function,
-    table,
-    memory,
-    global,
-
-    pub fn title(k: Kind) []const u8 {
-        return @tagName(k);
-    }
-};
+pub const Kind = enum(u8) { function, table, memory, global };
 pub const External = union(Kind) { function: u32, table: TableType, memory: Limits, global: GlobalType };
 pub const Import = struct { module: []const u8, name: []const u8, type: External };
 pub const Export = struct { name: []const u8, kind: Kind, index: u32 };
@@ -84,10 +74,8 @@ pub fn deinit(m: *Module) void {
 pub fn parse(gpa: Allocator, types: *Types, source: []const u8, failure: *Reader.Failure) Error!Module {
     var m: Module = .{ .arena = .init(gpa) };
     errdefer m.arena.deinit();
-    var parser: Parser = .{ .m = undefined, .a = undefined, .gpa = gpa, .types = types, .r = undefined };
-    parser.m = &m;
-    parser.a = m.arena.allocator();
-    parser.r = .{ .bytes = try parser.a.dupe(u8, source), .failure = failure };
+    const a = m.arena.allocator();
+    var parser: Parser = .{ .m = &m, .a = a, .gpa = gpa, .types = types, .r = .{ .bytes = try a.dupe(u8, source), .failure = failure } };
     try parser.all();
     return m;
 }
@@ -139,10 +127,8 @@ const Parser = struct {
                 },
                 .type => try p.typeSection(),
                 .import => try p.importSection(),
-                .function => {
-                    const n = try p.count("functions");
-                    const list = try p.grow(u32, &m.functions, n);
-                    for (list) |*f| f.* = try p.typeIndex();
+                .function => for (try p.grow(u32, &m.functions, try p.count("functions"))) |*f| {
+                    f.* = try p.typeIndex();
                 },
                 .table => for (try p.grow(TableType, &m.tables, try p.count("tables"))) |*t| {
                     t.* = try p.tableType();
@@ -166,8 +152,7 @@ const Parser = struct {
                 },
                 .@"export" => try p.exportSection(),
                 .start => {
-                    const i = try r.u32leb();
-                    if (i >= m.functions.len) return r.fail("function index #{d} is out of bounds", .{i});
+                    const i = try p.functionIndex();
                     const t = p.types.get(m.functions[i]);
                     if (t.params.len != 0 or t.results.len != 0) return r.fail("invalid start function: non-zero parameter or return count", .{});
                     m.start = i;
@@ -224,6 +209,12 @@ const Parser = struct {
         const i = try p.r.u32leb();
         if (i >= p.m.types.len) return p.r.fail("no signature at index {d} ({d} types)", .{ i, p.m.types.len });
         return p.m.types[i];
+    }
+
+    fn functionIndex(p: *Parser) Error!u32 {
+        const i = try p.r.u32leb();
+        if (i >= p.m.functions.len) return p.r.fail("function index #{d} is out of bounds", .{i});
+        return i;
     }
 
     fn limits(p: *Parser, max: u32, what: []const u8) Error!Limits {
@@ -351,8 +342,7 @@ const Parser = struct {
                     break :blk .{ .{ .value = nullOf(t) }, t };
                 },
                 0xD2 => blk: {
-                    const i = try r.u32leb();
-                    if (i >= m.functions.len) return r.fail("function index #{d} is out of bounds", .{i});
+                    const i = try p.functionIndex();
                     try p.declareAll();
                     m.declared.set(i);
                     break :blk .{ .{ .function = i }, .funcref };
@@ -399,8 +389,7 @@ const Parser = struct {
             if (e.mode == .active and m.tables[e.mode.active.table].element != e.type) return r.fail("Element segment of type {t} is not a subtype of referenced table", .{e.type});
             const items = try p.a.alloc(Constant, try p.count("elements"));
             for (items) |*item| item.* = if (uses_expressions) try p.constant(e.type) else blk: {
-                const i = try r.u32leb();
-                if (i >= m.functions.len) return r.fail("function index #{d} is out of bounds", .{i});
+                const i = try p.functionIndex();
                 m.declared.set(i);
                 break :blk .{ .function = i };
             };

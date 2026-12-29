@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Heap = @import("Heap.zig");
+const Lexer = @import("Lexer.zig");
 const big = std.math.big;
 const Limb = std.math.big.Limb;
 
@@ -60,15 +61,10 @@ pub const BigInt = struct {
 
     pub fn parse(h: *Heap, source: []const u8) ParseError!*BigInt {
         var s = source;
-        var base: u8 = 10;
         var negative = false;
-        if (s.len > 2 and s[0] == '0') switch (s[1]) {
-            'x', 'X' => base = 16,
-            'o', 'O' => base = 8,
-            'b', 'B' => base = 2,
-            else => {},
-        };
-        if (base != 10) s = s[2..] else if (s.len > 1 and (s[0] == '-' or s[0] == '+')) {
+        const prefix = if (s.len > 2 and s[0] == '0') Lexer.radixOf(s[1]) else null;
+        const base = prefix orelse 10;
+        if (prefix != null) s = s[2..] else if (s.len > 1 and (s[0] == '-' or s[0] == '+')) {
             negative = s[0] == '-';
             s = s[1..];
         }
@@ -112,9 +108,8 @@ pub const BigInt = struct {
 
     pub fn orderNumber(b: *const BigInt, d: f64) ?std.math.Order {
         if (d != d) return null;
-        const x = b.toNumber();
-        if (x != d or std.math.isInf(d)) return if (std.math.isInf(d)) (if (d > 0) .lt else .gt) else std.math.order(x, d);
-        return .eq;
+        if (std.math.isInf(d)) return if (d > 0) .lt else .gt;
+        return std.math.order(b.toNumber(), d);
     }
 
     pub const Op = enum { add, sub, mul, div, mod, exp, bit_and, bit_or, bit_xor, shl, shr };
@@ -141,10 +136,12 @@ pub const BigInt = struct {
             .exp => {
                 if (b.negative) return error.NegativeExponent;
                 const e = b.value().toInt(u32) catch return error.TooBig;
-                if (a.limbs.len * 64 * @as(u64, e) > 1 << 30 and !(a.limbs.len == 1 and a.limbs[0] <= 1)) return error.TooBig;
                 if (a.limbs.len == 1 and a.limbs[0] <= 1) {
                     try r.set(if (a.limbs[0] == 0) @as(i32, @intFromBool(e == 0)) else if (a.negative and e & 1 == 1) @as(i32, -1) else 1);
-                } else try r.pow(&x, e);
+                } else {
+                    if (a.limbs.len * 64 * @as(u64, e) > 1 << 30) return error.TooBig;
+                    try r.pow(&x, e);
+                }
             },
             .bit_and => try r.bitAnd(&x, &y),
             .bit_or => try r.bitOr(&x, &y),

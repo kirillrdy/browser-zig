@@ -33,17 +33,12 @@ pub const Link = struct {
 
     fn pageOf(l: *const Link) ?*Page {
         const node = l.node orelse {
-            if (l.page != 0) return l.pageAt(l.page);
+            if (l.page != 0) return l.engine.pageAt(l.page);
             const t = l.tabOf() orelse return null;
             return if (t.wants_close) null else t.page;
         };
-        if (l.pageAt(l.parent) == null) return null;
+        if (l.engine.pageAt(l.parent) == null) return null;
         return if (node.isConnected()) Page.childOf(node) else null;
-    }
-
-    fn pageAt(l: *const Link, id: u32) ?*Page {
-        for (l.engine.pages.items) |p| if (p.id == id) return if (p.detached) null else p;
-        return null;
     }
 };
 
@@ -160,7 +155,7 @@ fn getProperty(vm: *Vm, o: *Object, key: Value) Error!?Value {
         .blur => return try method(vm, o, "blur", js.helpers.returnUndefined),
         .postMessage => return try method(vm, o, "postMessage", postToLink),
         .location => if (page != null and !is_own) return try locationOf(vm, l),
-        .top => return try windowOf(viewer, @constCast(tabs.topOf(page orelse return .null))),
+        .top => return try windowOf(viewer, tabs.topOf(page orelse return .null)),
         .parent => return try windowOf(viewer, (page orelse return .null).parent orelse page.?),
         .opener => return if (tabs.of(page orelse return .null)) |t| (if (page.?.parent == null and t.opener != null and isOpen(t.opener.?)) try seen(viewer, t.opener.?) else .null) else .null,
         .length => return .int(if (page) |p| @intCast(p.children.items.len) else 0),

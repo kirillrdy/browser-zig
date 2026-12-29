@@ -7,7 +7,7 @@ const columns = @import("columns.zig");
 const Strip = columns.Strip;
 const table = @import("table.zig");
 
-const slack = 1.0 / 128.0;
+const slack = columns.slack;
 
 const Item = struct { box: *Box, top: f32, unit: usize = 0 };
 
@@ -47,7 +47,7 @@ fn itemsOf(l: *Layout, box: *Box) Allocator.Error![]Item {
     var out: std.ArrayList(Item) = .empty;
     if (box.table) |t| {
         const tops = try l.scratch.alloc(f32, t.rows.len);
-        for (tops, t.rows) |*to, r| to.* = r.box.y + if (r.group) |g| g.y else 0;
+        for (tops, 0..) |*to, i| to.* = rowTop(t, i);
         for (t.cells) |c| if (c.row < tops.len) try out.append(l.scratch, .{ .box = c.box, .top = tops[c.row] });
     } else for (box.children) |c| if (!c.isOut()) {
         const shift = columns.relativeShift(c)[1];
@@ -194,8 +194,7 @@ const Pager = struct {
 fn moveRows(t: *table.Table, units: []const Unit) void {
     var u: usize = 0;
     for (t.rows, 0..) |r, i| {
-        const group_y = if (r.group) |g| g.y else 0;
-        const top = r.box.y + group_y;
+        const top = rowTop(t, i);
         while (u + 1 < units.len and units[u + 1].top <= top + slack) u += 1;
         const at = units[u];
         const is_last = i + 1 == t.rows.len or !at.holds(rowTop(t, i + 1));

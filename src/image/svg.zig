@@ -126,15 +126,8 @@ fn trace(p: *Path, node: *const Node, kind: Shape) Allocator.Error!void {
 fn side(node: *const Node, name: []const u8) f32 {
     const text = node.attr(name) orelse return 0;
     if (!std.mem.endsWith(u8, text, "%")) return number(node, name);
-    var it = node.parent;
-    while (it) |n| : (it = n.parent) if (n.isTag(.svg)) {
-        const share = number(node, name) / 100;
-        const axis: usize = if (std.mem.eql(u8, name, "width")) 0 else 1;
-        if (viewBox(n)) |v| return share * v[2 + axis];
-        const size = naturalSize(n);
-        return share * ((if (axis == 0) size.width else size.height) orelse 0);
-    };
-    return 0;
+    const width, const height = viewSize(node);
+    return number(node, name) / 100 * if (std.mem.eql(u8, name, "width")) width else height;
 }
 
 fn viewSize(node: *const Node) [2]f32 {
@@ -194,9 +187,7 @@ fn gather(lib: *Library, out: *Path, node: *const Node, outer: Transform, is_top
         try trace(&own, node, kind);
         for (own.points.items) |*q| q.* = t.apply(q.*);
         if (own.points.items.len == 0) return;
-        try out.verbs.appendSlice(lib.gpa, own.verbs.items);
-        try out.points.appendSlice(lib.gpa, own.points.items);
-        return;
+        return out.addPath(&own);
     }
     if (std.mem.eql(u8, e.name, "text") or std.mem.eql(u8, e.name, "tspan")) {
         var runs: Runs = .{ .lib = lib };
@@ -547,8 +538,7 @@ const Drawing = struct {
         const r = (try bounds(d.lib, node)) orelse return;
         var path: Path = .{ .gpa = d.path.gpa, .transform = transform };
         defer path.deinit();
-        try path.moveTo(.{ r[0], r[1] });
-        for ([_]Path.Point{ .{ r[0] + r[2], r[1] }, .{ r[0] + r[2], r[1] + r[3] }, .{ r[0], r[1] + r[3] } }) |q| try path.lineTo(q);
+        try path.roundedRect(r[0], r[1], r[0] + r[2], r[1] + r[3], @splat(0));
         d.canvas.clip = d.canvas.clip.intersect(path.bounds());
     }
 
@@ -685,14 +675,10 @@ pub fn parsePath(p: *Path, text: []const u8) Allocator.Error!void {
         const kind = std.ascii.toUpper(command);
         switch (kind) {
             'M' => {
-                const to = n.point() orelse return;
-                try p.moveTo(.{ o[0] + to[0], o[1] + to[1] });
+                try p.moveTo(offset(o, n.point() orelse return));
                 command = if (relative) 'l' else 'L';
             },
-            'L' => {
-                const to = n.point() orelse return;
-                try p.lineTo(.{ o[0] + to[0], o[1] + to[1] });
-            },
+            'L' => try p.lineTo(offset(o, n.point() orelse return)),
             'H' => try p.lineTo(.{ o[0] + (n.next() orelse return), p.pen[1] }),
             'V' => try p.lineTo(.{ p.pen[0], o[1] + (n.next() orelse return) }),
             'C', 'S' => {

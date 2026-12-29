@@ -54,7 +54,7 @@ const Target = struct {
         block,
         switch_,
         iterator: struct { base: Register, is_async: bool },
-        finally: struct { kind: Register, value: Register, entries: Jumps = .empty, actions: std.ArrayList(Action) = .empty },
+        finally: Finally,
     },
     labels: []const []const u8 = &.{},
     breaks: Jumps = .empty,
@@ -62,6 +62,7 @@ const Target = struct {
     register: Register = 0,
     parent: ?*Target,
 
+    const Finally = struct { kind: Register, value: Register, entries: Jumps = .empty, actions: std.ArrayList(Action) = .empty };
     const Action = union(enum) { break_: *Target, continue_: *Target, return_ };
 };
 
@@ -278,6 +279,14 @@ fn temp(c: *Compiler) Register {
     return @truncate(r);
 }
 
+/// The three registers that `get_iterator` and `for_in_start` write.
+fn iteratorRegisters(c: *Compiler) Register {
+    const base = c.temp();
+    _ = c.temp();
+    _ = c.temp();
+    return base;
+}
+
 fn atom(c: *Compiler, name: []const u8) Error!*String {
     return c.atoms.intern(c.heap, try String.fromUtf8(c.heap, name));
 }
@@ -300,6 +309,10 @@ fn constant(c: *Compiler, v: Value) Error!u32 {
         try c.f.constants.append(c.arena, v);
     }
     return entry.value_ptr.*;
+}
+
+fn nameConstant(c: *Compiler, name: []const u8) Error!u32 {
+    return c.constant(.string(try c.atom(name)));
 }
 
 fn loadConstant(c: *Compiler, dst: Register, v: Value) Error!void {
@@ -411,15 +424,19 @@ fn resolve(c: *Compiler, f: *Function, name: []const u8, withs: ?*WithList) Erro
     return reference;
 }
 
+fn markCaptured(innermost: ?*Scope, r: Register) void {
+    var scope = innermost;
+    while (scope) |s| : (scope = s.parent) if (r >= s.base) {
+        s.captured = true;
+        return;
+    };
+}
+
 fn capture(c: *Compiler, f: *Function, reference: *Reference) Error!void {
     const source: bytecode.UpvalueSource = switch (reference.storage) {
         .global => return,
         .register => |r| blk: {
-            var scope = f.parent.?.scope;
-            while (scope) |s| : (scope = s.parent) if (r >= s.base) {
-                s.captured = true;
-                break;
-            };
+            markCaptured(f.parent.?.scope, r);
             break :blk .{ .from_parent_register = true, .index = r };
         },
         .upvalue => |u| .{ .from_parent_register = false, .index = u },
@@ -435,12 +452,12 @@ fn capture(c: *Compiler, f: *Function, reference: *Reference) Error!void {
 fn loadReference(c: *Compiler, reference: Reference, name: []const u8, dst: Register, quiet: bool) Error!void {
     switch (reference.storage) {
         .register => |r| {
-            if (reference.checked) try c.emitWide(.check_initialized, 0, r, try c.constant(.string(try c.atom(name))));
+            if (reference.checked) try c.emitWide(.check_initialized, 0, r, try c.nameConstant(name));
             if (r != dst) try c.emit(.move, 0, dst, r, 0);
         },
         .upvalue => |u| {
             try c.emit(.get_upvalue, 0, dst, u, 0);
-            if (reference.checked) try c.emitWide(.check_initialized, 0, dst, try c.constant(.string(try c.atom(name))));
+            if (reference.checked) try c.emitWide(.check_initialized, 0, dst, try c.nameConstant(name));
         },
         .global => {
             if (std.mem.eql(u8, name, "undefined")) return c.loadConstant(dst, .undefined);
@@ -518,10 +535,10 @@ fn store(c: *Compiler, name: []const u8, src: Register, mode: StoreMode) Error!v
                 else => c.temp(),
             };
             if (reference.storage == .upvalue) try c.emit(.get_upvalue, 0, r, reference.storage.upvalue, 0);
-            try c.emitWide(.check_initialized, 0, r, try c.constant(.string(try c.atom(name))));
+            try c.emitWide(.check_initialized, 0, r, try c.nameConstant(name));
         }
         if (reference.constant) {
-            if (!reference.silent or c.f.node.strict) try c.emitWide(.throw_constant, 0, 0, try c.constant(.string(try c.atom(name))));
+            if (!reference.silent or c.f.node.strict) try c.emitWide(.throw_constant, 0, 0, try c.nameConstant(name));
             return c.land(&done);
         }
     }
@@ -549,6 +566,12 @@ fn localRegister(c: *Compiler, name: []const u8) ?Register {
     const b = c.findLocal(name) orelse return null;
     if (b.checked or b.storage != .register) return null;
     return b.storage.register;
+}
+
+/// The register of a local that can be written without a check.
+fn writableRegister(c: *Compiler, name: []const u8) ?Register {
+    const r = c.localRegister(name) orelse return null;
+    return if (c.findLocal(name).?.constant) null else r;
 }
 
 fn operand(c: *Compiler, n: *const Node) Error!Register {
@@ -591,6 +614,20 @@ fn canWriteDirectly(n: *const Node) bool {
     };
 }
 
+/// Jumps when `left` is the value of `left op right`.
+fn skipRight(c: *Compiler, op: ast.LogicalOp, left: Register, end: *Jumps) Error!void {
+    switch (op) {
+        .and_ => try c.jump(.jump_if_false, left, end),
+        .or_ => try c.jump(.jump_if_true, left, end),
+        .nullish => {
+            var evaluate: Jumps = .empty;
+            try c.jump(.jump_if_nullish, left, &evaluate);
+            try c.jump(.jump, 0, end);
+            c.land(&evaluate);
+        },
+    }
+}
+
 fn discard(c: *Compiler, n: *const Node) Error!void {
     const mark = c.f.next_register;
     defer c.f.next_register = mark;
@@ -602,12 +639,7 @@ fn discard(c: *Compiler, n: *const Node) Error!void {
         .sequence => |list| for (list) |e| try c.discard(e),
         .logical => |l| {
             var end: Jumps = .empty;
-            if (l.op == .nullish) {
-                var evaluate: Jumps = .empty;
-                try c.jump(.jump_if_nullish, try c.operand(l.left), &evaluate);
-                try c.jump(.jump, 0, &end);
-                c.land(&evaluate);
-            } else try c.branch(l.left, l.op == .or_, &end);
+            if (l.op == .nullish) try c.skipRight(.nullish, try c.operand(l.left), &end) else try c.branch(l.left, l.op == .or_, &end);
             c.f.next_register = mark;
             try c.discard(l.right);
             c.land(&end);
@@ -694,16 +726,7 @@ fn into(c: *Compiler, n: *const Node, dst: Register) Error!void {
             const target = if (dst >= mark or !c.isBindingRegister(dst)) dst else c.temp();
             try c.into(l.left, target);
             var end: Jumps = .empty;
-            switch (l.op) {
-                .and_ => try c.jump(.jump_if_false, target, &end),
-                .or_ => try c.jump(.jump_if_true, target, &end),
-                .nullish => {
-                    var evaluate: Jumps = .empty;
-                    try c.jump(.jump_if_nullish, target, &evaluate);
-                    try c.jump(.jump, 0, &end);
-                    c.land(&evaluate);
-                },
-            }
+            try c.skipRight(l.op, target, &end);
             try c.into(l.right, target);
             c.land(&end);
             if (target != dst) try c.emit(.move, 0, dst, target, 0);
@@ -781,9 +804,7 @@ fn isBindingRegister(c: *Compiler, r: Register) bool {
 fn yield(c: *Compiler, argument: ?*Node, delegate: bool, dst: Register) Error!void {
     const is_async = c.f.node.is_async;
     if (delegate and is_async) {
-        const base = c.temp();
-        _ = c.temp();
-        _ = c.temp();
+        const base = c.iteratorRegisters();
         const mode = c.temp();
         const value = c.temp();
         const source = try c.operand(argument.?);
@@ -803,9 +824,7 @@ fn yield(c: *Compiler, argument: ?*Node, delegate: bool, dst: Register) Error!vo
         return;
     }
     if (delegate) {
-        const base = c.temp();
-        _ = c.temp();
-        _ = c.temp();
+        const base = c.iteratorRegisters();
         const source = try c.operand(argument.?);
         try c.emit(.get_iterator, 0, base, source, 0);
         try c.loadConstant(dst, .undefined);
@@ -1036,7 +1055,7 @@ fn update(c: *Compiler, u: @FieldType(Node.Data, "update"), dst: ?Register) Erro
     const op: Op = if (u.delta > 0) .increment else .decrement;
     switch (u.argument.data) {
         .identifier => |name| {
-            if (c.localRegister(name)) |r| if (!c.findLocal(name).?.constant) {
+            if (c.writableRegister(name)) |r| {
                 if (dst) |d| if (!u.prefix) {
                     const old = c.temp();
                     try c.emit(.to_numeric, 0, old, r, 0);
@@ -1046,18 +1065,18 @@ fn update(c: *Compiler, u: @FieldType(Node.Data, "update"), dst: ?Register) Erro
                 try c.emit(op, 0, r, r, 0);
                 if (dst) |d| if (d != r) try c.emit(.move, 0, d, r, 0);
                 return;
-            };
+            }
             const old = c.temp();
             try c.load(name, old, false);
             const new = try c.step(op, old, dst, u.prefix);
             try c.store(name, new, .assign);
         },
         else => {
-            var p = try c.place(u.argument);
+            const p = try c.place(u.argument);
             const old = c.temp();
-            try c.loadPlace(&p, old);
+            try c.loadPlace(p, old);
             const new = try c.step(op, old, dst, u.prefix);
-            try c.storePlace(&p, new);
+            try c.storePlace(p, new);
         },
     }
 }
@@ -1119,8 +1138,8 @@ fn place(c: *Compiler, n: *const Node) Error!Place {
     }
 }
 
-fn loadPlace(c: *Compiler, p: *Place, dst: Register) Error!void {
-    switch (p.*) {
+fn loadPlace(c: *Compiler, p: Place, dst: Register) Error!void {
+    switch (p) {
         .named => |m| try c.emitCached(.get_property, dst, m.object, m.name),
         .indexed => |m| {
             try c.emit(.to_key, 1, m.key, m.key, m.object);
@@ -1135,8 +1154,8 @@ fn loadPlace(c: *Compiler, p: *Place, dst: Register) Error!void {
     }
 }
 
-fn storePlace(c: *Compiler, p: *Place, src: Register) Error!void {
-    switch (p.*) {
+fn storePlace(c: *Compiler, p: Place, src: Register) Error!void {
+    switch (p) {
         .named => |m| try c.emitCached(.set_property, m.object, src, m.name),
         .indexed => |m| try c.emit(.set_index, 0, m.object, m.key, src),
         .private => |m| try c.emit(.set_private, 0, m.object, m.key, src),
@@ -1152,7 +1171,7 @@ fn assign(c: *Compiler, n: *const Node, a: @FieldType(Node.Data, "assign"), dst:
     switch (a.op) {
         .plain => switch (a.target.data) {
             .identifier => |name| {
-                if (c.localRegister(name)) |r| if (!c.findLocal(name).?.constant and (canWriteDirectly(a.value))) {
+                if (c.writableRegister(name)) |r| if (canWriteDirectly(a.value)) {
                     try c.named(a.value, r, name);
                     if (dst != r) try c.emit(.move, 0, dst, r, 0);
                     return;
@@ -1193,14 +1212,14 @@ fn assign(c: *Compiler, n: *const Node, a: @FieldType(Node.Data, "assign"), dst:
             };
             if (a.target.data == .identifier) {
                 const name = a.target.data.identifier;
-                if (c.localRegister(name)) |r| if (!c.findLocal(name).?.constant) {
+                if (c.writableRegister(name)) |r| {
                     const left = try c.stableOperand(a.target, a.value);
                     const right = try c.operand(a.value);
                     c.position = n.pos;
                     try c.emit(op, 0, r, left, right);
                     if (dst != r) try c.emit(.move, 0, dst, r, 0);
                     return;
-                };
+                }
                 const old = c.temp();
                 try c.load(name, old, false);
                 const right = try c.operand(a.value);
@@ -1209,14 +1228,14 @@ fn assign(c: *Compiler, n: *const Node, a: @FieldType(Node.Data, "assign"), dst:
                 try c.store(name, old, .assign);
                 return c.emit(.move, 0, dst, old, 0);
             }
-            var p = try c.place(a.target);
+            const p = try c.place(a.target);
             const old = c.temp();
             c.position = n.pos;
-            try c.loadPlace(&p, old);
+            try c.loadPlace(p, old);
             const right = try c.operand(a.value);
             c.position = n.pos;
             try c.emit(op, 0, old, old, right);
-            try c.storePlace(&p, old);
+            try c.storePlace(p, old);
             try c.emit(.move, 0, dst, old, 0);
         },
         .logical => |l| {
@@ -1225,25 +1244,16 @@ fn assign(c: *Compiler, n: *const Node, a: @FieldType(Node.Data, "assign"), dst:
             const name: ?[]const u8 = if (a.target.data == .identifier) a.target.data.identifier else null;
             if (name) |x| try c.load(x, v, false) else {
                 p = try c.place(a.target);
-                try c.loadPlace(&p, v);
+                try c.loadPlace(p, v);
             }
             var end: Jumps = .empty;
-            switch (l) {
-                .and_ => try c.jump(.jump_if_false, v, &end),
-                .or_ => try c.jump(.jump_if_true, v, &end),
-                .nullish => {
-                    var evaluate: Jumps = .empty;
-                    try c.jump(.jump_if_nullish, v, &evaluate);
-                    try c.jump(.jump, 0, &end);
-                    c.land(&evaluate);
-                },
-            }
+            try c.skipRight(l, v, &end);
             if (name) |x| {
                 try c.named(a.value, v, x);
                 try c.store(x, v, .assign);
             } else {
                 try c.into(a.value, v);
-                try c.storePlace(&p, v);
+                try c.storePlace(p, v);
             }
             c.land(&end);
             try c.emit(.move, 0, dst, v, 0);
@@ -1252,9 +1262,9 @@ fn assign(c: *Compiler, n: *const Node, a: @FieldType(Node.Data, "assign"), dst:
 }
 
 fn assignPlace(c: *Compiler, a: @FieldType(Node.Data, "assign"), dst: Register) Error!void {
-    var p = try c.place(a.target);
+    const p = try c.place(a.target);
     const v = try c.operand(a.value);
-    try c.storePlace(&p, v);
+    try c.storePlace(p, v);
     try c.emit(.move, 0, dst, v, 0);
 }
 
@@ -1263,12 +1273,8 @@ fn chainCheck(c: *Compiler, r: Register, optional: bool) Error!void {
 }
 
 fn member(c: *Compiler, n: *const Node, dst: Register, this: ?Register) Error!void {
-    const base = switch (n.data) {
-        inline .member, .index, .private_member => |m| m.object,
-        else => unreachable,
-    };
-    const optional = switch (n.data) {
-        inline .member, .index, .private_member => |m| m.optional,
+    const base, const optional = switch (n.data) {
+        inline .member, .index, .private_member => |m| .{ m.object, m.optional },
         else => unreachable,
     };
     if (base.data == .super) {
@@ -1367,17 +1373,12 @@ fn compileCall(c: *Compiler, n: *const Node, call: @FieldType(Node.Data, "call")
                 var sc = ff.scope;
                 while (sc) |s| : (sc = s.parent) {
                     for (s.bindings.keys()) |bname| {
-                        if (std.mem.eql(u8, bname, "this") or std.mem.eql(u8, bname, "%callee") or std.mem.eql(u8, bname, "new.target") or std.mem.eql(u8, bname, "arguments") or (bname.len > 0 and bname[0] == '%')) continue;
-                        if (seen.contains(bname)) continue;
-                        try seen.put(c.arena, bname, {});
+                        if (std.mem.eql(u8, bname, "this") or std.mem.eql(u8, bname, "new.target") or std.mem.eql(u8, bname, "arguments") or std.mem.startsWith(u8, bname, "%")) continue;
+                        if ((try seen.getOrPut(c.arena, bname)).found_existing) continue;
                         const ref = try c.resolve(c.f, bname, null);
                         switch (ref.storage) {
                             .register => |r| {
-                                var cs = c.f.scope;
-                                while (cs) |cs_item| : (cs = cs_item.parent) if (r >= cs_item.base) {
-                                    cs_item.captured = true;
-                                    break;
-                                };
+                                markCaptured(c.f.scope, r);
                                 try list.append(c.arena, .{ .name = bname, .from_register = true, .index = r });
                             },
                             .upvalue => |u| try list.append(c.arena, .{ .name = bname, .from_register = false, .index = u }),
@@ -1442,8 +1443,6 @@ fn branch(c: *Compiler, n: *const Node, when: bool, out: *Jumps) Error!void {
     try c.jump(if (when) .jump_if_true else .jump_if_false, r, out);
 }
 
-const DestructureMode = StoreMode;
-
 fn preparePlace(c: *Compiler, target: *const Node) Error!?Place {
     const inner = if (target.data == .default) target.data.default.target else target;
     return switch (inner.data) {
@@ -1452,25 +1451,25 @@ fn preparePlace(c: *Compiler, target: *const Node) Error!?Place {
     };
 }
 
-fn destructureInto(c: *Compiler, target: *const Node, src: Register, mode: DestructureMode, prepared: ?Place) Error!void {
-    var p = prepared orelse return c.destructure(target, src, mode);
+fn destructureInto(c: *Compiler, target: *const Node, src: Register, mode: StoreMode, prepared: ?Place) Error!void {
+    const p = prepared orelse return c.destructure(target, src, mode);
     if (target.data == .default) {
         var end: Jumps = .empty;
         try c.jump(.jump_if_defined, src, &end);
         try c.into(target.data.default.value, src);
         c.land(&end);
     }
-    try c.storePlace(&p, src);
+    try c.storePlace(p, src);
 }
 
-fn destructure(c: *Compiler, target: *const Node, src: Register, mode: DestructureMode) Error!void {
+fn destructure(c: *Compiler, target: *const Node, src: Register, mode: StoreMode) Error!void {
     const mark = c.f.next_register;
     defer c.f.next_register = mark;
     switch (target.data) {
         .identifier => |name| try c.store(name, src, mode),
         .member, .index, .private_member => {
-            var p = try c.place(target);
-            try c.storePlace(&p, src);
+            const p = try c.place(target);
+            try c.storePlace(p, src);
         },
         .default => |d| {
             const r = c.temp();
@@ -1484,31 +1483,18 @@ fn destructure(c: *Compiler, target: *const Node, src: Register, mode: Destructu
         .object_pattern => |o| {
             c.position = target.pos;
             try c.emit(.require_object, 0, src, 0, 0);
-            var keys: Register = 0;
-            if (o.rest != null) {
-                keys = @intCast(c.f.next_register);
-                for (o.properties) |_| _ = c.temp();
-            }
+            const keys: Register = if (o.rest != null) @intCast(c.f.next_register) else 0;
+            if (o.rest != null) for (o.properties) |_| {
+                _ = c.temp();
+            };
             for (o.properties, 0..) |p, i| {
                 const inner = c.f.next_register;
                 defer c.f.next_register = inner;
-                const computed: ?Register = if (o.rest == null and p.key != .name) blk: {
-                    const k = c.temp();
-                    try c.loadKey(k, p.key);
-                    if (p.key == .computed) try c.emit(.to_key, 0, k, k, 0);
-                    break :blk k;
-                } else null;
-                if (o.rest != null) {
-                    try c.loadKey(@intCast(keys + i), p.key);
-                    if (p.key == .computed) try c.emit(.to_key, 0, @intCast(keys + i), @intCast(keys + i), 0);
-                }
+                const key: ?Register = if (o.rest != null) @intCast(keys + i) else if (p.key != .name) c.temp() else null;
+                if (key) |k| try c.loadKey(k, p.key);
                 const prepared = try c.preparePlace(p.target);
                 const v = c.temp();
-                if (o.rest == null and p.key == .name) {
-                    try c.emitCached(.get_property, v, src, p.key.name);
-                } else {
-                    try c.emit(.get_index, 0, v, src, computed orelse @as(Register, @intCast(keys + i)));
-                }
+                if (key) |k| try c.emit(.get_index, 0, v, src, k) else try c.emitCached(.get_property, v, src, p.key.name);
                 try c.destructureInto(p.target, v, mode, prepared);
             }
             if (o.rest) |rest| {
@@ -1521,9 +1507,7 @@ fn destructure(c: *Compiler, target: *const Node, src: Register, mode: Destructu
             }
         },
         .array_pattern => |a| {
-            const base = c.temp();
-            _ = c.temp();
-            _ = c.temp();
+            const base = c.iteratorRegisters();
             c.position = target.pos;
             try c.emit(.get_iterator, 0, base, src, 0);
             const start = c.here();
@@ -1569,6 +1553,10 @@ fn block(c: *Compiler, b: *const ast.Block) Error!void {
     try c.popScope();
 }
 
+fn newTarget(c: *Compiler, kind: @FieldType(Target, "kind"), labels: []const []const u8) Target {
+    return .{ .kind = kind, .labels = labels, .register = @intCast(c.f.next_register), .parent = c.f.target };
+}
+
 fn labelsOf(c: *Compiler, n: *const Node) Error!struct { *const Node, []const []const u8 } {
     var labels: std.ArrayList([]const u8) = .empty;
     var it = n;
@@ -1586,7 +1574,7 @@ fn statement(c: *Compiler, outer: *const Node) Error!void {
         .switch_ => return c.switchStatement(n, labels),
         else => {},
     }
-    var target: Target = .{ .kind = .block, .labels = labels, .register = @intCast(mark), .parent = c.f.target };
+    var target = c.newTarget(.block, labels);
     if (labels.len > 0) c.f.target = &target;
     defer if (labels.len > 0) {
         c.f.target = target.parent;
@@ -1681,18 +1669,19 @@ fn hasLabel(t: *const Target, label: []const u8) bool {
     return false;
 }
 
+fn enterFinally(c: *Compiler, x: *Target.Finally, action: Target.Action) Error!void {
+    try x.actions.append(c.arena, action);
+    try c.loadConstant(x.kind, .int(@intCast(x.actions.items.len)));
+    try c.jump(.jump, 0, &x.entries);
+}
+
 fn emitBreak(c: *Compiler, target: *Target, is_continue: bool, from: ?*Target) Error!void {
     var it = from;
     while (it) |t| : (it = t.parent) {
         if (t == target) break;
         switch (t.kind) {
             .iterator => |i| try c.closeIterator(i.base, i.is_async),
-            .finally => |*x| {
-                try x.actions.append(c.arena, if (is_continue) .{ .continue_ = target } else .{ .break_ = target });
-                try c.loadConstant(x.kind, .int(@intCast(x.actions.items.len)));
-                try c.jump(.jump, 0, &x.entries);
-                return;
-            },
+            .finally => |*x| return c.enterFinally(x, if (is_continue) .{ .continue_ = target } else .{ .break_ = target }),
             else => {},
         }
     }
@@ -1712,11 +1701,8 @@ fn emitReturn(c: *Compiler, value: Register, from: ?*Target) Error!void {
     while (it) |t| : (it = t.parent) switch (t.kind) {
         .iterator => |i| try c.closeIterator(i.base, i.is_async),
         .finally => |*x| {
-            try x.actions.append(c.arena, .return_);
             try c.emit(.move, 0, x.value, value, 0);
-            try c.loadConstant(x.kind, .int(@intCast(x.actions.items.len)));
-            try c.jump(.jump, 0, &x.entries);
-            return;
+            return c.enterFinally(x, .return_);
         },
         else => {},
     };
@@ -1767,7 +1753,7 @@ fn variables(c: *Compiler, v: @FieldType(Node.Data, "variables")) Error!void {
 fn loop(c: *Compiler, n: *const Node, labels: []const []const u8) Error!void {
     switch (n.data) {
         .while_ => |w| {
-            var target: Target = .{ .kind = .loop, .labels = labels, .register = @intCast(c.f.next_register), .parent = c.f.target };
+            var target = c.newTarget(.loop, labels);
             c.f.target = &target;
             const start = c.here();
             var exit: Jumps = .empty;
@@ -1780,7 +1766,7 @@ fn loop(c: *Compiler, n: *const Node, labels: []const []const u8) Error!void {
             c.land(&target.breaks);
         },
         .do_while => |w| {
-            var target: Target = .{ .kind = .loop, .labels = labels, .register = @intCast(c.f.next_register), .parent = c.f.target };
+            var target = c.newTarget(.loop, labels);
             c.f.target = &target;
             const start = c.here();
             try c.statement(w.body);
@@ -1797,7 +1783,7 @@ fn loop(c: *Compiler, n: *const Node, labels: []const []const u8) Error!void {
             c.pushScope(&scope);
             try c.declareLexicals(l.lexicals, false);
             if (l.init) |i| if (i.data == .variables) try c.variables(i.data.variables) else try c.discard(i);
-            var target: Target = .{ .kind = .loop, .labels = labels, .register = @intCast(c.f.next_register), .parent = c.f.target };
+            var target = c.newTarget(.loop, labels);
             c.f.target = &target;
             const start = c.here();
             var exit: Jumps = .empty;
@@ -1818,9 +1804,7 @@ fn loop(c: *Compiler, n: *const Node, labels: []const []const u8) Error!void {
 }
 
 fn forIn(c: *Compiler, n: *const Node, l: @FieldType(Node.Data, "for_in"), labels: []const []const u8) Error!void {
-    const base = c.temp();
-    _ = c.temp();
-    _ = c.temp();
+    const base = c.iteratorRegisters();
     const value = c.temp();
     if (l.left.data == .variables) if (l.left.data.variables.declarators[0].value) |_| try c.variables(l.left.data.variables);
     {
@@ -1831,12 +1815,11 @@ fn forIn(c: *Compiler, n: *const Node, l: @FieldType(Node.Data, "for_in"), label
         c.position = l.right.pos;
         switch (l.kind) {
             .in => try c.emit(.for_in_start, 0, base, r, 0),
-            .of => try c.emit(.get_iterator, 0, base, r, 0),
-            .await_of => try c.emit(.get_iterator, 1, base, r, 0),
+            .of, .await_of => try c.emit(.get_iterator, @intFromBool(l.kind == .await_of), base, r, 0),
         }
         try c.popScope();
     }
-    var target: Target = .{ .kind = .loop, .labels = labels, .register = @intCast(c.f.next_register), .parent = c.f.target };
+    var target = c.newTarget(.loop, labels);
     c.f.target = &target;
     var closer: Target = .{ .kind = .{ .iterator = .{ .base = base, .is_async = l.kind == .await_of } }, .parent = &target };
     const start = c.here();
@@ -1890,7 +1873,7 @@ fn switchStatement(c: *Compiler, n: *const Node, labels: []const []const u8) Err
     c.pushScope(&scope);
     try c.declareLexicals(s.scope.lexicals, true);
     try c.hoistFunctions(&s.scope);
-    var target: Target = .{ .kind = .switch_, .labels = labels, .register = @intCast(c.f.next_register), .parent = c.f.target };
+    var target = c.newTarget(.switch_, labels);
     c.f.target = &target;
     const entries = try c.arena.alloc(Jumps, s.cases.len);
     var default: ?usize = null;
@@ -1984,8 +1967,12 @@ fn closure(c: *Compiler, node: *const ast.Function, dst: Register, name: []const
     const position = c.position;
     const code = try c.function(node, name);
     c.position = position;
-    try c.emitWide(.closure, 0, dst, @intCast(c.f.functions.items.len));
+    try c.emitWide(.closure, 0, dst, try c.addFunction(code));
+}
+
+fn addFunction(c: *Compiler, code: *Code) Error!u32 {
     try c.f.functions.append(c.arena, code);
+    return @intCast(c.f.functions.items.len - 1);
 }
 
 fn function(c: *Compiler, node: *const ast.Function, name: []const u8) Error!*Code {
@@ -2003,7 +1990,6 @@ fn function(c: *Compiler, node: *const ast.Function, name: []const u8) Error!*Co
         scope.parent = &self_scope;
         scope.base = @intCast(f.next_register);
         self_scope.base = r;
-        if (r > 0) self_scope.base = r;
     }
     f.scope = &scope;
     if (node.kind != .arrow) try c.declareSpecials(node);
@@ -2110,7 +2096,7 @@ fn classExpression(c: *Compiler, class: *const ast.Class, dst: Register, name: [
             continue;
         }
         const r = try c.declare(full, .{ .constant = true });
-        try c.emitWide(.new_private_name, 0, r, try c.constant(.string(try c.atom(full))));
+        try c.emitWide(.new_private_name, 0, r, try c.nameConstant(full));
     };
     const constructor = c.temp();
     const prototype = c.temp();
@@ -2121,8 +2107,7 @@ fn classExpression(c: *Compiler, class: *const ast.Class, dst: Register, name: [
     code.end = class.end;
     c.position = class.start;
     try c.emit(.class, @intFromBool(class.parent != null), constructor, parent, 0);
-    try c.emitWide(.data, 0, 0, @intCast(c.f.functions.items.len));
-    try c.f.functions.append(c.arena, code);
+    try c.emitWide(.data, 0, 0, try c.addFunction(code));
 
     const key_names = try c.arena.alloc(?[]const u8, class.members.len);
     var has_instance = false;
@@ -2182,8 +2167,6 @@ fn classExpression(c: *Compiler, class: *const ast.Class, dst: Register, name: [
         try c.emit(.call, 0, r, r, 0);
     }
     try c.emit(.move, 0, dst, constructor, 0);
-    if (scope.captured) try c.emit(.close_upvalues, 0, scope.base, 0, 0);
-    scope.captured = false;
     try c.popScope();
 }
 
@@ -2240,6 +2223,5 @@ fn fieldsFunction(c: *Compiler, class: *const ast.Class, key_names: []const ?[]c
     try c.emit(.ret, 0, r, 0, 0);
     const code = try c.finish(&f, "");
     c.f = f.parent.?;
-    try c.emitWide(.closure, 0, dst, @intCast(c.f.functions.items.len));
-    try c.f.functions.append(c.arena, code);
+    try c.emitWide(.closure, 0, dst, try c.addFunction(code));
 }

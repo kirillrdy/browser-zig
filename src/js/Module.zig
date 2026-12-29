@@ -16,7 +16,6 @@ const promises = @import("promise.zig");
 const Module = @This();
 
 arena: *std.heap.ArenaAllocator,
-gpa: Allocator,
 url: []const u8,
 realm: *Realm,
 compiled: *Compiled,
@@ -108,7 +107,6 @@ pub fn create(vm: *Vm, compiled: *Compiled) Error!*Module {
     };
     m.* = .{
         .arena = arena,
-        .gpa = vm.gpa,
         .url = compiled.source.url,
         .realm = vm.realm,
         .compiled = compiled,
@@ -132,8 +130,8 @@ fn newArena(gpa: Allocator) Allocator.Error!*std.heap.ArenaAllocator {
 
 const Resolution = union(enum) { cell: *Upvalue, namespace: *Module, ambiguous, missing };
 
-fn cellOf(m: *Module, name: []const u8) ?*Upvalue {
-    for (m.names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return m.cells[i];
+fn indexOf(m: *const Module, name: []const u8) ?usize {
+    for (m.names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
     return null;
 }
 
@@ -144,28 +142,25 @@ fn importOf(m: *Module, local: []const u8) ?ast.Import {
 
 const Link = struct { module: *const Module, name: []const u8, previous: ?*const Link };
 
+/// What `name` of the module at `index` of the dependencies stands for.
+fn resolveFrom(m: *Module, index: u32, name: ast.Name, chain: ?*const Link) Resolution {
+    const from = m.dependencies[index].?;
+    return switch (name) {
+        .namespace => .{ .namespace = from },
+        .named => |n| from.resolveExport(n, chain),
+    };
+}
+
 fn resolveExport(m: *Module, name: []const u8, chain: ?*const Link) Resolution {
     var at = chain;
     while (at) |l| : (at = l.previous) if (l.module == m and std.mem.eql(u8, l.name, name)) return .missing;
     const link_here: Link = .{ .module = m, .name = name, .previous = chain };
     for (m.program.exports) |e| switch (e) {
         .local => |l| if (std.mem.eql(u8, l.name, name)) {
-            if (m.importOf(l.local)) |i| {
-                const from = m.dependencies[i.module].?;
-                return switch (i.name) {
-                    .namespace => .{ .namespace = from },
-                    .named => |n| from.resolveExport(n, &link_here),
-                };
-            }
-            return if (m.cellOf(l.local)) |c| .{ .cell = c } else .missing;
+            if (m.importOf(l.local)) |i| return m.resolveFrom(i.module, i.name, &link_here);
+            return if (m.indexOf(l.local)) |i| .{ .cell = m.cells[i] } else .missing;
         },
-        .from => |f| if (std.mem.eql(u8, f.as, name)) {
-            const from = m.dependencies[f.module].?;
-            return switch (f.name) {
-                .namespace => .{ .namespace = from },
-                .named => |n| from.resolveExport(n, &link_here),
-            };
-        },
+        .from => |f| if (std.mem.eql(u8, f.as, name)) return m.resolveFrom(f.module, f.name, &link_here),
         .all => {},
     };
     if (std.mem.eql(u8, name, "default")) return .missing;
@@ -264,15 +259,8 @@ fn bindImports(m: *Module, vm: *Vm) Error!void {
     m.status = .linked;
     for (m.dependencies) |d| try d.?.bindImports(vm);
     for (m.program.imports) |i| {
-        const from = m.dependencies[i.module].?;
-        const index = for (m.names, 0..) |n, k| {
-            if (std.mem.eql(u8, n, i.local)) break k;
-        } else unreachable;
-        const r: Resolution = switch (i.name) {
-            .namespace => .{ .namespace = from },
-            .named => |n| from.resolveExport(n, null),
-        };
-        switch (r) {
+        const index = m.indexOf(i.local).?;
+        switch (m.resolveFrom(i.module, i.name, null)) {
             .cell => |c| m.cells[index] = c,
             .namespace => |x| m.cells[index].closed = .object(try x.getNamespace(vm)),
             else => return vm.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ m.requests[i.module], i.name.named }),
@@ -282,25 +270,14 @@ fn bindImports(m: *Module, vm: *Vm) Error!void {
     vm.realm = m.realm;
     defer vm.realm = saved;
     const size = m.cells.len * @sizeOf(*Upvalue);
-    if (size > Heap.max_cell - @sizeOf(bytecode.Closure)) return m.linkLarge(vm);
-    const c = try vm.heap.createWithTail(bytecode.Closure, size);
-    c.* = .{ .code = m.code, .realm = m.realm, .module = m };
-    c.upvalue_count = @intCast(m.cells.len);
-    @memcpy(c.upvalues(), m.cells);
-    try m.hoist(vm, c);
-}
-
-fn linkLarge(m: *Module, vm: *Vm) Error!void {
-    const c = try vm.heap.create(bytecode.Closure);
-    c.* = .{ .code = m.code, .realm = m.realm, .module = m, .external = m.cells.ptr, .upvalue_count = @intCast(m.cells.len) };
-    try m.hoist(vm, c);
-}
-
-fn hoist(m: *Module, vm: *Vm, c: *bytecode.Closure) Error!void {
+    const large = size > Heap.max_cell - @sizeOf(bytecode.Closure);
+    const c = try vm.heap.createWithTail(bytecode.Closure, if (large) 0 else size);
+    c.* = .{ .code = m.code, .realm = m.realm, .module = m, .external = if (large) m.cells.ptr else null, .upvalue_count = @intCast(m.cells.len) };
+    if (!large) @memcpy(c.upvalues(), m.cells);
     m.callee = try vm.functionObject(c);
     m.generator = try generators.create(vm, m.callee.?, .undefined, &.{});
     m.generator.?.promise = try promises.new(vm);
-    try generators.hoistModule(vm, m.generator.?);
+    _ = try generators.continueFrame(vm, m.generator.?, .next, .undefined);
 }
 
 pub fn evaluate(m: *Module, vm: *Vm) Error!*Object {

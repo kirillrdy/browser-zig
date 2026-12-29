@@ -97,19 +97,17 @@ pub const Counts = struct {
     }
 };
 
-fn weighted(old: u8, counts: [2]u32, saturation: u32, max_factor: u32, comptime rounded: bool) u8 {
+fn weighted(old: u8, counts: [2]u32, saturation: u32, max_factor: u32) u8 {
     const total = counts[0] + counts[1];
     if (total == 0) return old;
     const p: u32 = @intCast(std.math.clamp((@as(u64, counts[0]) * 256 + (total >> 1)) / total, 1, 255));
     const count = @min(total, saturation);
-    const factor = if (rounded) mode_factors[count] else max_factor * count / saturation;
+    const factor = max_factor * count / saturation;
     return @intCast((old * (256 - factor) + p * factor + 128) >> 8);
 }
 
-const mode_factors = [21]u32{ 0, 6, 12, 19, 25, 32, 38, 44, 51, 57, 64, 70, 76, 83, 89, 96, 102, 108, 115, 121, 128 };
-
 fn mergeOne(old: u8, counts: [2]u32) u8 {
-    return weighted(old, counts, 20, 128, true);
+    return weighted(old, counts, 20, 128);
 }
 
 fn mergeTree(comptime nodes: []const i8, new: []u8, old: []const u8, counts: []const u32) void {
@@ -130,7 +128,7 @@ pub fn adaptCoefficients(new: *Probabilities, old: *const Probabilities, counts:
         const c = &counts.coefficients[tx][plane][ref][band][ctx];
         const branches = [3][2]u32{ .{ c[3], counts.ends[tx][plane][ref][band][ctx] -% c[3] }, .{ c[0], c[1] + c[2] }, .{ c[1], c[2] } };
         const from = &old.coefficients[tx][plane][ref][band][ctx];
-        for (&new.coefficients[tx][plane][ref][band][ctx], from, branches) |*p, o, b| p.* = weighted(o, b, 24, max_factor, false);
+        for (&new.coefficients[tx][plane][ref][band][ctx], from, branches) |*p, o, b| p.* = weighted(o, b, 24, max_factor);
     };
 }
 

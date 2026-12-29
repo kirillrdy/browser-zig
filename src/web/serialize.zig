@@ -3,7 +3,6 @@ const Allocator = std.mem.Allocator;
 const js = @import("../js/js.zig");
 const regexp = @import("../js/regexp.zig");
 const collections = @import("../js/collections.zig");
-const BigInt = @import("../js/bigint.zig").BigInt;
 const typed_array = js.typed_array;
 const b = @import("bind.zig");
 const Vm = b.Vm;
@@ -94,6 +93,10 @@ const Encoder = struct {
         try e.out.appendSlice(e.a, &bytes);
     }
 
+    fn size(e: *Encoder, n: usize) Error!void {
+        try e.number(u32, std.math.cast(u32, n) orelse return e.vm.throwRange("The value is too large to store", .{}));
+    }
+
     fn string(e: *Encoder, s: *String) Error!void {
         switch (try s.slice(&e.vm.heap)) {
             .narrow => |n| {
@@ -129,7 +132,6 @@ const Encoder = struct {
         }
         if (v.isObject()) return e.object(v.asObject());
         if (v.isSymbol() and e.transfer != null) return e.refuse("The symbol");
-        if (e.transfer != null) try e.raw("");
         try e.tag(switch (v) {
             .null => .null,
             .true => .true,
@@ -187,15 +189,15 @@ const Encoder = struct {
             .array_buffer => {
                 const data = typed_array.bytesOf(.object(o)).?;
                 try e.tag(.buffer);
-                try e.number(u32, std.math.cast(u32, data.len) orelse return vm.throwRange("The value is too large to store", .{}));
+                try e.size(data.len);
                 try e.raw(data);
             },
             .typed_array, .data_view => {
                 const v = o.cell(typed_array.View);
                 try e.tag(.view);
                 try e.number(u8, if (o.class == .data_view) data_view else @backingInt(v.kind));
-                try e.number(u32, std.math.cast(u32, v.offset) orelse return vm.throwRange("The value is too large to store", .{}));
-                try e.number(u32, std.math.cast(u32, v.length()) orelse return vm.throwRange("The value is too large to store", .{}));
+                try e.size(v.offset);
+                try e.size(v.length());
                 try e.object(v.buffer);
             },
             .boolean, .number, .string, .bigint => {

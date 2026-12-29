@@ -10,6 +10,8 @@ arena: Allocator,
 input: []const u8,
 pos: usize = 0,
 raw: ?Raw = null,
+/// Those of the tag being read.
+attributes: std.ArrayList(dom.Attribute) = .empty,
 
 pub const Raw = struct {
     end_tag: []const u8,
@@ -180,16 +182,16 @@ fn skipWhitespace(t: *Tokenizer) void {
     while (t.pos < t.input.len and Set(whitespace).has[t.input[t.pos]]) t.pos += 1;
 }
 
-fn endTag(t: *Tokenizer) Allocator.Error!Token {
-    const name_start = t.pos;
-    t.pos = Set(whitespace ++ "/>").find(t.input, t.pos);
-    const written = t.input[name_start..t.pos];
+fn tagName(t: *Tokenizer) Allocator.Error!struct { []const u8, dom.Tag } {
+    const start = t.pos;
+    t.pos = Set(whitespace ++ "/>").find(t.input, start);
+    const written = t.input[start..t.pos];
     const known: dom.Tag = .fromName(written);
-    const name = if (known != .unknown) @tagName(known) else try std.ascii.allocLowerString(t.arena, written);
-    if (t.pos < t.input.len and t.input[t.pos] == '>') {
-        t.pos += 1;
-        return .{ .end_tag = name };
-    }
+    return .{ if (known != .unknown) @tagName(known) else try std.ascii.allocLowerString(t.arena, written), known };
+}
+
+fn endTag(t: *Tokenizer) Allocator.Error!Token {
+    const name, _ = try t.tagName();
     while (true) {
         t.skipWhitespace();
         if (t.pos >= t.input.len) return .eof;
@@ -199,105 +201,64 @@ fn endTag(t: *Tokenizer) Allocator.Error!Token {
                 return .{ .end_tag = name };
             },
             '/' => t.pos += 1,
-            else => {
-                t.pos = @min(Set(whitespace ++ "/>=").find(t.input, t.pos + 1), t.input.len);
-                t.skipWhitespace();
-                if (t.pos < t.input.len and t.input[t.pos] == '=') {
-                    t.pos += 1;
-                    t.skipWhitespace();
-                    if (t.pos >= t.input.len) return .eof;
-                    const quote = t.input[t.pos];
-                    if (quote == '"' or quote == '\'') {
-                        const end = std.mem.findScalarPos(u8, t.input, t.pos + 1, quote) orelse t.input.len;
-                        t.pos = @min(end + 1, t.input.len);
-                    } else {
-                        t.pos = Set(whitespace ++ ">").find(t.input, t.pos);
-                    }
-                }
-            },
+            else => _ = t.rawAttribute(),
         }
     }
 }
 
 fn startTag(t: *Tokenizer) Allocator.Error!Token {
-    const name_start = t.pos;
-    t.pos = Set(whitespace ++ "/>").find(t.input, t.pos);
-    const written = t.input[name_start..t.pos];
-    const known: dom.Tag = .fromName(written);
-    var tag: Token.StartTag = .{
-        .name = if (known != .unknown) @tagName(known) else try std.ascii.allocLowerString(t.arena, written),
-        .tag = known,
-        .attributes = .empty,
-        .self_closing = false,
-    };
-    if (t.pos < t.input.len and t.input[t.pos] == '>') {
-        t.pos += 1;
-        return .{ .start_tag = tag };
-    }
-    var stack_attrs: [8]dom.Attribute = undefined;
-    var stack_len: usize = 0;
-    var spilled = false;
+    const name, const tag = try t.tagName();
+    var self_closing = false;
+    t.attributes.clearRetainingCapacity();
     while (true) {
         t.skipWhitespace();
         if (t.pos >= t.input.len) return .eof;
         switch (t.input[t.pos]) {
             '>' => {
                 t.pos += 1;
-                if (!spilled and stack_len > 0) {
-                    const slice = try t.arena.dupe(dom.Attribute, stack_attrs[0..stack_len]);
-                    tag.attributes = .fromOwnedSlice(slice);
-                }
-                return .{ .start_tag = tag };
+                return .{ .start_tag = .{
+                    .name = name,
+                    .tag = tag,
+                    .attributes = .fromOwnedSlice(try t.arena.dupe(dom.Attribute, t.attributes.items)),
+                    .self_closing = self_closing,
+                } };
             },
             '/' => {
                 t.pos += 1;
-                if (t.pos < t.input.len and t.input[t.pos] == '>') tag.self_closing = true;
+                if (t.pos < t.input.len and t.input[t.pos] == '>') self_closing = true;
             },
-            else => try t.attributeBuffered(&tag, &stack_attrs, &stack_len, &spilled),
+            else => try t.attribute(),
         }
     }
 }
 
-fn attributeBuffered(t: *Tokenizer, tag: *Token.StartTag, stack_attrs: *[8]dom.Attribute, stack_len: *usize, spilled: *bool) Allocator.Error!void {
+fn attribute(t: *Tokenizer) Allocator.Error!void {
+    const raw = t.rawAttribute();
+    const name = for (raw.name) |c| {
+        if (std.ascii.isUpper(c)) break try std.ascii.allocLowerString(t.arena, raw.name);
+    } else raw.name;
+    const value = try t.decode(raw.value, true);
+    for (t.attributes.items) |a| if (dom.same(a.name, name)) return;
+    try t.attributes.append(t.arena, .{ .name = name, .value = value });
+}
+
+/// Reads an attribute as it is written.
+fn rawAttribute(t: *Tokenizer) dom.Attribute {
     const start = t.pos;
     t.pos = @min(Set(whitespace ++ "/>=").find(t.input, start + 1), t.input.len);
-    const written = t.input[start..t.pos];
-    const name = for (written) |c| {
-        if (std.ascii.isUpper(c)) break try std.ascii.allocLowerString(t.arena, written);
-    } else written;
+    const name = t.input[start..t.pos];
     t.skipWhitespace();
-
-    var value: []const u8 = "";
-    if (t.pos < t.input.len and t.input[t.pos] == '=') {
-        t.pos += 1;
-        t.skipWhitespace();
-        if (t.pos >= t.input.len) return;
-        const quote = t.input[t.pos];
-        if (quote == '"' or quote == '\'') {
-            const from = t.pos + 1;
-            const end = std.mem.findScalarPos(u8, t.input, from, quote) orelse t.input.len;
-            value = t.input[from..end];
-            t.pos = @min(end + 1, t.input.len);
-        } else {
-            const from = t.pos;
-            t.pos = Set(whitespace ++ ">").find(t.input, from);
-            value = t.input[from..t.pos];
-        }
-        value = try t.decode(value, true);
+    if (t.pos >= t.input.len or t.input[t.pos] != '=') return .{ .name = name, .value = "" };
+    t.pos += 1;
+    t.skipWhitespace();
+    const from = t.pos;
+    if (from < t.input.len and (t.input[from] == '"' or t.input[from] == '\'')) {
+        const end = std.mem.findScalarPos(u8, t.input, from + 1, t.input[from]) orelse t.input.len;
+        t.pos = @min(end + 1, t.input.len);
+        return .{ .name = name, .value = t.input[from + 1 .. end] };
     }
-    const existing = if (spilled.*) tag.attributes.items else stack_attrs[0..stack_len.*];
-    for (existing) |a| if (dom.same(a.name, name)) return;
-    if (!spilled.*) {
-        if (stack_len.* < stack_attrs.len) {
-            stack_attrs[stack_len.*] = .{ .name = name, .value = value };
-            stack_len.* += 1;
-            return;
-        }
-        try tag.attributes.ensureTotalCapacity(t.arena, 16);
-        tag.attributes.appendSliceAssumeCapacity(stack_attrs[0..stack_len.*]);
-        spilled.* = true;
-    }
-    try tag.attributes.append(t.arena, .{ .name = name, .value = value });
+    t.pos = Set(whitespace ++ ">").find(t.input, from);
+    return .{ .name = name, .value = t.input[from..t.pos] };
 }
 
 fn findDecodeTrigger(text: []const u8) ?usize {

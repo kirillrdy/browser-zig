@@ -13,6 +13,7 @@ const threads = @import("threads/threads.zig");
 const Databases = @import("threads/Databases.zig");
 const Mailbox = @import("threads/Mailbox.zig");
 const url_parser = @import("url.zig");
+const workers = @import("workers.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Call = b.Call;
@@ -146,7 +147,7 @@ fn storeOf(vm: *Vm) *Store {
     return &b.engineOf(vm).threads.shared.root.data.store;
 }
 
-fn isOpaque(origin: []const u8) bool {
+pub fn isOpaque(origin: []const u8) bool {
     return std.mem.eql(u8, origin, "null");
 }
 
@@ -333,8 +334,7 @@ fn dropMirrors(e: *Engine, origin: []const u8) Error!void {
 
 pub fn siteName(a: Allocator, page: *const Page) Allocator.Error!?[]const u8 {
     const u = try url_parser.parse(a, page.ownUrl(), null) orelse return null;
-    const is_web = std.mem.eql(u8, u.scheme, "http:") or std.mem.eql(u8, u.scheme, "https:");
-    return if (is_web) Cookies.siteOf(u.host) else null;
+    return if (workers.isRemote(u.scheme)) Cookies.siteOf(u.host) else null;
 }
 
 pub fn clearSite(e: *Engine, page: *Page) Error!void {

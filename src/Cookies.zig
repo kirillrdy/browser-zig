@@ -191,9 +191,7 @@ pub fn set(c: *Cookies, url: *const Url, text: []const u8, access: Access) Alloc
 
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
-    const old = for (c.list.items, 0..) |*o, i| {
-        if (o.isSameAs(&x)) break i;
-    } else null;
+    const old = c.find(&x);
     if (old) |i| if (c.list.items[i].http_only and access.is_script) return;
     if (!isSecure(url)) for (c.list.items) |*o| {
         const overlaps = isWithin(o.domain, x.domain) or isWithin(x.domain, o.domain) or std.mem.eql(u8, o.domain, x.domain);

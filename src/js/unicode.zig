@@ -3,7 +3,7 @@ const Allocator = std.mem.Allocator;
 const tables = @import("unicode_tables.zig");
 const String = @import("string.zig").String;
 
-fn findRange(list: anytype, c: u21) ?std.meta.Elem(@TypeOf(list)) {
+pub fn findRange(list: anytype, c: u21) ?std.meta.Elem(@TypeOf(list)) {
     var low: usize = 0;
     var high: usize = list.len;
     while (low < high) {
@@ -52,7 +52,7 @@ pub fn canonicalize(c: u21, unicode: bool) u21 {
     return u;
 }
 
-fn appendCodePoint(gpa: Allocator, out: *std.ArrayList(u16), c: u21) Allocator.Error!void {
+pub fn appendCodePoint(gpa: Allocator, out: *std.ArrayList(u16), c: u21) Allocator.Error!void {
     if (c < 0x10000) return out.append(gpa, @intCast(c));
     try out.append(gpa, @intCast(0xD800 + ((c - 0x10000) >> 10)));
     try out.append(gpa, @intCast(0xDC00 + ((c - 0x10000) & 0x3FF)));
@@ -242,7 +242,7 @@ pub fn normalize(gpa: Allocator, text: String.Slice, form: Form) Allocator.Error
         count = 0;
         for (p) |c| {
             const class = combiningClass(c);
-            if (starter) |s| if (last == 0 and count == s + 1 or last < class and last != 0 or last == 0 and class == 0 and count == s + 1) if (compose(p[s], c)) |x| {
+            if (starter) |s| if (last == 0 and count == s + 1 or last < class and last != 0) if (compose(p[s], c)) |x| {
                 p[s] = x;
                 continue;
             };

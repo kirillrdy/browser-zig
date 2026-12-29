@@ -106,20 +106,15 @@ const Job = struct {
         const c = &p.planes[plane];
         if (p.half_x == 0) return j.sample(plane, x, y);
         if (j.is_nearest) return repeat(c.at(x / 2, y / 2));
-        const far_y = if (p.half_y == 0) y else if (y & 1 == 0) (y / 2) -| 1 else @min(y / 2 + 1, c.height - 1);
-        const near = blended(c.at(0, y >> p.half_y), x, p.width, j.excess, false);
-        const far = blended(c.at(0, far_y), x, p.width, j.excess, false);
+        const near, const far = blendedRows(p, c, x, y, j.excess, false);
         if (p.half_y == 0) return (near +% splat(2)) >> @splat(2);
         return (near *% splat(3) +% far +% splat(8)) >> @splat(4);
     }
 
     fn exactChroma(j: *const Job, plane: usize, x: usize, y: usize) F {
         const p = j.picture;
-        const c = &p.planes[plane];
         if (p.half_x == 0) return @floatFromInt(j.sample(plane, x, y));
-        const far_y = if (p.half_y == 0) y else if (y & 1 == 0) (y / 2) -| 1 else @min(y / 2 + 1, c.height - 1);
-        const near = blended(c.at(0, y >> p.half_y), x, p.width, 0, true);
-        const far = blended(c.at(0, far_y), x, p.width, 0, true);
+        const near, const far = blendedRows(p, &p.planes[plane], x, y, 0, true);
         return @as(F, @floatFromInt(near *% splat(3) +% far)) / @as(F, @splat(16));
     }
 
@@ -214,6 +209,11 @@ fn limit(v: V) V {
 
 fn clamped(v: V) V {
     return limit(v >> @splat(6));
+}
+
+inline fn blendedRows(p: *const Picture, c: *const Picture.Plane, x: usize, y: usize, excess: u5, mixes_last: bool) [2]V {
+    const far_y = if (p.half_y == 0) y else if (y & 1 == 0) (y / 2) -| 1 else @min(y / 2 + 1, c.height - 1);
+    return .{ blended(c.at(0, y >> p.half_y), x, p.width, excess, mixes_last), blended(c.at(0, far_y), x, p.width, excess, mixes_last) };
 }
 
 fn blended(row: [*]const u16, x: usize, width: usize, excess: u5, mixes_last: bool) V {

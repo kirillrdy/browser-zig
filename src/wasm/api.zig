@@ -29,7 +29,7 @@ fn Cell(comptime class: object.Class) type {
 }
 
 fn unwrap(comptime class: object.Class, v: Value) ?*Cell(class) {
-    if (!v.isObject() or v.asObject().class != class) return null;
+    if (!v.hasClass(class)) return null;
     return v.asObject().cell(Cell(class));
 }
 
@@ -96,7 +96,7 @@ fn describe(vm: *Vm, list: *Object, module: ?[]const u8, name: []const u8, kind:
     const o = try vm.newObject();
     if (module) |m| try vm.putNamed(o, "module", try vm.newString(m));
     try vm.putNamed(o, "name", try vm.newString(name));
-    try vm.putNamed(o, "kind", try vm.newString(kind.title()));
+    try vm.putNamed(o, "kind", try vm.newString(@tagName(kind)));
     try list.push(&vm.heap, .object(o));
 }
 
@@ -143,14 +143,14 @@ fn limitsFit(size: usize, max: ?u32, wanted: Module.Limits) bool {
 const Linker = struct {
     vm: *Vm,
     what: []const u8,
-    index: usize = 0,
-    import: Module.Import = undefined,
+    index: usize,
+    import: Module.Import,
 
     fn fail(l: *const Linker, comptime format: []const u8, args: anytype) Error {
         return l.vm.throwError(.link_error, "{s}: Import #{d} \"{s}\" \"{s}\": " ++ format, .{ l.what, l.index, l.import.module, l.import.name } ++ args);
     }
 
-    fn link(l: *Linker, n: *store.Instance, v: Value) Error!void {
+    fn link(l: *const Linker, n: *store.Instance, v: Value) Error!void {
         const vm = l.vm;
         switch (l.import.type) {
             .function => |t| {
@@ -254,10 +254,8 @@ fn instantiate(vm: *Vm, compiled: *store.Compiled, imports: Value, what: []const
     n.data = try vm.gpa.alloc([]const u8, m.data.len);
     for (n.data, m.data) |*to, d| to.* = d.bytes;
 
-    var linker: Linker = .{ .vm = vm, .what = what };
     for (m.imports, values.items(), 0..) |i, v, index| {
-        linker.index = index;
-        linker.import = i;
+        const linker: Linker = .{ .vm = vm, .what = what, .index = index, .import = i };
         try linker.link(n, v);
     }
 
@@ -415,9 +413,9 @@ fn typeNamed(vm: *Vm, v: Value) Error!?ValType {
     return if (t == .bottom or t == .funcref) null else t;
 }
 
-fn defaultReference(vm: *Vm, t: ValType, c: *const Call, i: usize) Error!u64 {
-    if (t == .funcref and (i >= c.args.len or c.arg(i) == .undefined)) return 0;
-    return convert.fromValue(vm, t, c.arg(i));
+fn referenceArgument(vm: *Vm, t: ValType, c: *const Call) Error!u64 {
+    if (t == .funcref and c.arg(1) == .undefined) return 0;
+    return convert.fromValue(vm, t, c.arg(1));
 }
 
 fn tableConstructor(vm: *Vm, c: *const Call) Error!Value {
@@ -426,7 +424,7 @@ fn tableConstructor(vm: *Vm, c: *const Call) Error!Value {
     const t = try typeNamed(vm, try vm.getNamed(c.arg(0), "element"));
     if (t == null or !t.?.isReference()) return vm.throwType("WebAssembly.Table(): Descriptor property 'element' must be a WebAssembly reference type", .{});
     const limits = try descriptorLimits(vm, c.arg(0), std.math.maxInt(u32));
-    const fill = try defaultReference(vm, t.?, c, 1);
+    const fill = try referenceArgument(vm, t.?, c);
     const table = store.Table.create(&vm.heap, .{ .element = t.?, .limits = limits }, fill) catch return vm.throwRange("WebAssembly.Table(): could not allocate table", .{});
     table.object = try vm.newCellObject(p, .wasm_table, table);
     return .object(table.object.?);
@@ -446,14 +444,14 @@ fn tableGet(vm: *Vm, c: *const Call) Error!Value {
 fn tableSet(vm: *Vm, c: *const Call) Error!Value {
     const t = try receiver(vm, .wasm_table, c);
     const i = try tableIndex(vm, t, c.arg(0));
-    t.elements.items[i] = if (c.args.len < 2) try defaultReference(vm, t.type, c, 1) else try convert.fromValue(vm, t.type, c.arg(1));
+    t.elements.items[i] = if (c.args.len < 2) try referenceArgument(vm, t.type, c) else try convert.fromValue(vm, t.type, c.arg(1));
     return .undefined;
 }
 
 fn tableGrow(vm: *Vm, c: *const Call) Error!Value {
     const t = try receiver(vm, .wasm_table, c);
     const more = try toSize(vm, c.arg(0), "delta", std.math.maxInt(u32));
-    const fill = try defaultReference(vm, t.type, c, 1);
+    const fill = try referenceArgument(vm, t.type, c);
     return .from(t.grow(&vm.heap, more, fill) orelse return vm.throwRange("WebAssembly.Table.grow(): failed to grow table by {d}", .{more}));
 }
 
@@ -466,7 +464,7 @@ fn globalConstructor(vm: *Vm, c: *const Call) Error!Value {
     if (!c.arg(0).isObject()) return vm.throwType("WebAssembly.Global(): Argument 0 must be a global descriptor", .{});
     const mutable = (try vm.getNamed(c.arg(0), "mutable")).truthy();
     const t = try typeNamed(vm, try vm.getNamed(c.arg(0), "value")) orelse return vm.throwType("WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type", .{});
-    const v = if (!t.isReference() and c.arg(1) == .undefined) 0 else try defaultReference(vm, t, c, 1);
+    const v = if (!t.isReference() and c.arg(1) == .undefined) 0 else try referenceArgument(vm, t, c);
     const g = try vm.heap.create(store.Global);
     g.* = .{ .value = v, .type = t, .mutable = mutable };
     g.object = try vm.newCellObject(p, .wasm_global, g);
@@ -493,13 +491,12 @@ pub fn install(vm: *Vm) Error!void {
     try helpers.methods(vm, namespace, &.{ .{ "validate", validate, 1 }, .{ "compile", compileAsync, 1 }, .{ "instantiate", instantiateAsync, 1 } });
     try @import("../js/builtins/object.zig").installWasmErrors(vm, namespace);
 
-    var constructors: [5]*Object = undefined;
-    inline for (.{ .wasm_module, .wasm_instance, .wasm_memory, .wasm_table, .wasm_global }, .{ moduleConstructor, instanceConstructor, memoryConstructor, tableConstructor, globalConstructor }, 0..) |class, f, i| {
+    inline for (.{ .wasm_module, .wasm_instance, .wasm_memory, .wasm_table, .wasm_global }, .{ moduleConstructor, instanceConstructor, memoryConstructor, tableConstructor, globalConstructor }) |class, f| {
         const p = vm.realm.get(prototype(class));
-        constructors[i] = try helpers.constructorOn(vm, namespace, title(class), f, 1, p, 0);
+        const o = try helpers.constructorOn(vm, namespace, title(class), f, 1, p, 0);
         try helpers.tag(vm, p, "WebAssembly." ++ comptime title(class));
+        if (class == .wasm_module) try helpers.methods(vm, o, &.{ .{ "exports", moduleExports, 1 }, .{ "imports", moduleImports, 1 }, .{ "customSections", moduleCustomSections, 2 } });
     }
-    try helpers.methods(vm, constructors[0], &.{ .{ "exports", moduleExports, 1 }, .{ "imports", moduleImports, 1 }, .{ "customSections", moduleCustomSections, 2 } });
     try helpers.getter(vm, vm.realm.get(.wasm_instance_prototype), "exports", instanceExports);
     const memory = vm.realm.get(.wasm_memory_prototype);
     try helpers.methods(vm, memory, &.{.{ "grow", memoryGrow, 1 }});

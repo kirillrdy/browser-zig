@@ -21,7 +21,9 @@ const Sheet = @import("declarations.zig").Sheet;
 const Engine = @import("Engine.zig");
 const Resource = Engine.Resource;
 const events = @import("events.zig");
+const forms = @import("forms.zig");
 const media = @import("media.zig");
+const tabs = @import("tabs.zig");
 
 pub const Loader = struct {
     phase: enum { waiting, parsing, deferred, loading, complete } = .waiting,
@@ -61,11 +63,7 @@ pub const Loader = struct {
     }
 
     pub fn canRender(l: *const Loader) bool {
-        return switch (l.phase) {
-            .waiting => false,
-            .parsing => l.pending_sheets == 0,
-            else => l.pending_sheets == 0,
-        };
+        return l.phase != .waiting and l.pending_sheets == 0;
     }
 };
 
@@ -108,6 +106,14 @@ const Picture = struct { page: *Page, url: []const u8, done: bool = false, ok: b
 const SheetLoad = struct { page: *Page, node: ?*Node, sheet: *Sheet, blocks: bool };
 
 const FrameLoad = struct { page: *Page, node: *Node, url: []const u8, blocks_load: bool };
+
+fn frameLoadOf(node: *const Node) ?*FrameLoad {
+    return @ptrCast(@alignCast((node.state orelse return null).load orelse return null));
+}
+
+pub fn currentSheet(node: *const Node) ?*Sheet {
+    return @ptrCast(@alignCast((node.state orelse return null).sheet orelse return null));
+}
 
 pub fn hold(page: *Page, r: *Resource) Allocator.Error!void {
     r.refs += 1;
@@ -295,12 +301,11 @@ fn pump(page: *Page) Error!void {
             if (page.detached) return;
             const parent = page.parent orelse return;
             const node = page.frame_element orelse return;
-            if (node.state) |s| if (s.load) |x| {
-                const load: *FrameLoad = @ptrCast(@alignCast(x));
-                s.load = null;
+            if (frameLoadOf(node)) |load| {
+                node.state.?.load = null;
                 if (load.blocks_load) try unblock(parent);
                 try fireAt(parent, node, "load");
-            };
+            }
             return;
         },
     };
@@ -321,10 +326,9 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
     const is_module = std.ascii.eqlIgnoreCase(kind, "module");
     if (std.ascii.eqlIgnoreCase(kind, "importmap")) {
         const a = page.arena.allocator();
-        var text: std.ArrayList(u8) = .empty;
-        try node.appendTextContent(a, &text);
+        const text = try forms.textContent(a, node);
         state.script_done = true;
-        if (!try page.loader.import_map.add(a, text.items, page.base_url)) page.engine.print("error", "Failed to parse import map");
+        if (!try page.loader.import_map.add(a, text, page.base_url)) page.engine.print("error", "Failed to parse import map");
         return;
     }
     if (!is_module) for (script_types) |t| {
@@ -345,9 +349,8 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
     s.* = .{ .page = page, .node = node, .is_module = is_module, .is_external = source != null, .url = page.base_url, .text = text.items };
     try l.scripts.append(a, s);
     s.is_async = node.attr("async") != null or (!from_parser and !state.indeterminate);
-    const ordered_dynamic = !from_parser and !s.is_async and source != null and !is_module;
-    s.is_ordered = ordered_dynamic;
-    if (ordered_dynamic) try l.ordered.append(a, s);
+    s.is_ordered = !from_parser and !s.is_async and source != null and !is_module;
+    if (s.is_ordered) try l.ordered.append(a, s);
     const defers = from_parser and !s.is_async and (is_module or (source != null and node.attr("defer") != null));
     if (source) |reference| {
         const url = net.resolve(a, page.base_url, std.mem.trim(u8, reference, " \t\r\n")) catch "";
@@ -376,18 +379,12 @@ fn prepareScript(page: *Page, node: *Node, from_parser: bool) Error!void {
         l.parser_script = s;
         return;
     }
-    if (ordered_dynamic) {
-        if (!s.done and l.phase != .complete) {
-            s.blocks_load = true;
-            l.blockers += 1;
-        }
-        return flushOrdered(page);
-    }
-    if (s.state != .loading and !s.is_module) return execute(s);
+    if (!s.is_ordered and s.state != .loading and !s.is_module) return execute(s);
     if (l.phase != .complete) {
         s.blocks_load = true;
         l.blockers += 1;
     }
+    if (s.is_ordered) return flushOrdered(page);
     if (s.state != .loading) try executeAsync(s);
 }
 
@@ -477,15 +474,13 @@ fn moduleLoaded(context: *anyopaque, r: *Resource) Error!void {
     if (!r.ok()) {
         e.state = .failed;
         e.failure = .object(try vm.newError(.type_error, try std.fmt.allocPrint(page.engine.scratch.allocator(), "Failed to fetch dynamically imported module: {s}", .{e.url})));
+    } else if (r.module) |compiled| {
+        try parseModule(e, .{ .compiled = compiled }, r.url());
     } else {
-        if (r.module) |compiled| {
-            try parseModule(e, .{ .compiled = compiled }, r.url());
-        } else {
-            var text = r.body();
-            if (std.mem.endsWith(u8, net.splitFragment(e.url)[0], ".json")) text = try std.fmt.allocPrint(page.engine.scratch.allocator(), "export default {s};", .{text});
-            try parseModule(e, .{ .text = text }, r.url());
-            if (e.module) |m| r.module = m.compiled;
-        }
+        var text = r.body();
+        if (std.mem.endsWith(u8, net.splitFragment(e.url)[0], ".json")) text = try std.fmt.allocPrint(page.engine.scratch.allocator(), "export default {s};", .{text});
+        try parseModule(e, .{ .text = text }, r.url());
+        if (e.module) |m| r.module = m.compiled;
     }
     try checkGraphs(page);
 }
@@ -655,9 +650,7 @@ fn settleImport(vm: *Vm, c: *const Vm.Call) Error!Value {
 }
 
 pub fn styleText(page: *Page, node: *Node) Allocator.Error![]const u8 {
-    var text: std.ArrayList(u8) = .empty;
-    try node.appendTextContent(page.arena.allocator(), &text);
-    return text.items;
+    return forms.textContent(page.arena.allocator(), node);
 }
 
 fn isStylesheetLink(node: *const Node) bool {
@@ -677,7 +670,7 @@ fn newSheet(page: *Page, owner: ?*Node) Allocator.Error!*Sheet {
 }
 
 pub fn sheetOf(page: *Page, node: *Node) Allocator.Error!?*Sheet {
-    if (node.state) |s| if (s.sheet) |x| return @ptrCast(@alignCast(x));
+    if (currentSheet(node)) |s| return s;
     if (!node.isTag(.style)) return null;
     const s = try newSheet(page, node);
     s.media = node.attr("media") orelse "";
@@ -689,16 +682,19 @@ pub fn sheetOf(page: *Page, node: *Node) Allocator.Error!?*Sheet {
 fn startSheet(page: *Page, node: *Node, from_parser: bool) Error!void {
     if (!isStylesheetLink(node)) return;
     const a = page.arena.allocator();
-    const state = try node.ensureState();
-    state.sheet = null;
+    (try node.ensureState()).sheet = null;
     const url = net.resolve(a, page.base_url, node.attr("href") orelse return) catch return;
     if (!net.mayAccess(page.ownUrl(), url)) return;
     const sheet = try newSheet(page, node);
     sheet.media = try page.keep(node.attr("media") orelse "");
-    const load = try a.create(SheetLoad);
-    load.* = .{ .page = page, .node = node, .sheet = sheet, .blocks = from_parser };
-    state.load = load;
-    if (load.blocks) page.loader.pending_sheets += 1 else page.loader.blockers += 1;
+    try loadSheet(page, node, sheet, url, from_parser);
+}
+
+fn loadSheet(page: *Page, node: ?*Node, sheet: *Sheet, url: []const u8, blocks: bool) Allocator.Error!void {
+    const load = try page.arena.allocator().create(SheetLoad);
+    load.* = .{ .page = page, .node = node, .sheet = sheet, .blocks = blocks };
+    if (node) |n| (try n.ensureState()).load = load;
+    if (blocks) page.loader.pending_sheets += 1 else page.loader.blockers += 1;
     try hold(page, try page.engine.fetch(.{ .url = url, .destination = .style }, .{ .page = page, .context = load, .notify = sheetLoaded }, true));
 }
 
@@ -736,53 +732,20 @@ pub fn loadImports(sheet: *Sheet, parsed: *const css_parser.Stylesheet) Allocato
         const s = try newSheet(page, null);
         s.media = i.media;
         try sheet.imported.append(a, s);
-        const load = try a.create(SheetLoad);
-        load.* = .{ .page = page, .node = null, .sheet = s, .blocks = true };
-        page.loader.pending_sheets += 1;
-        try hold(page, try page.engine.fetch(.{ .url = url, .destination = .style }, .{ .page = page, .context = load, .notify = sheetLoaded }, true));
+        try loadSheet(page, null, s, url, true);
     }
 }
 
-fn addSheet(a: Allocator, out: *std.ArrayList(*const css_parser.Stylesheet), s: *Sheet, depth: u32) Allocator.Error!void {
+fn addSheet(a: Allocator, out: *std.ArrayList(*Sheet), s: *Sheet, depth: u32) Allocator.Error!void {
     if (s.disabled or depth > 8) return;
-    const parsed = try s.ensure();
+    _ = try s.ensure();
     for (s.imported.items) |i| try addSheet(a, out, i, depth + 1);
-    try out.append(a, parsed);
+    try out.append(a, s);
 }
 
-pub fn syncFonts(page: *Page) Allocator.Error!void {
+fn activeSheets(page: *Page, root: *Node) Allocator.Error![]const *Sheet {
     const a = page.rules_arena.allocator();
-    var rules: std.ArrayList(@import("../font/WebFonts.zig").Rule) = .empty;
-    var it: ?*Node = page.document.root;
-    while (it) |n| : (it = n.following(page.document.root)) {
-        if (!n.isTag(.style) and !n.isTag(.link)) continue;
-        if (n.isTag(.link) and n.attr("disabled") != null) continue;
-        if (try sheetOf(page, n)) |s| try addFonts(page, a, &rules, s, 0);
-    }
-    if (page.document.root.state) |s| if (s.adopted) |x| {
-        const list: *std.ArrayList(*Sheet) = @ptrCast(@alignCast(x));
-        for (list.items) |sheet| try addFonts(page, a, &rules, sheet, 0);
-    };
-    if (rules.items.len > 0 or page.fonts.entries.items.len > 0) try page.fonts.sync(rules.items);
-}
-
-fn addFonts(page: *Page, a: Allocator, out: *std.ArrayList(@import("../font/WebFonts.zig").Rule), s: *Sheet, depth: u32) Allocator.Error!void {
-    if (s.disabled or depth > 8) return;
-    const parsed = try s.ensure();
-    for (s.imported.items) |i| try addFonts(page, a, out, i, depth + 1);
-    for (parsed.fonts) |f| {
-        var query = f.media;
-        const is_active = while (query) |m| {
-            if (!@import("../css/media.zig").matches(parsed.media[m].query, page.viewport)) break false;
-            query = parsed.media[m].parent;
-        } else true;
-        if (is_active) try out.append(a, .{ .body = f.body, .base = s.base_url orelse page.base_url });
-    }
-}
-
-pub fn sheetsIn(page: *Page, root: *Node) Allocator.Error![]const *const css_parser.Stylesheet {
-    const a = page.rules_arena.allocator();
-    var out: std.ArrayList(*const css_parser.Stylesheet) = .empty;
+    var out: std.ArrayList(*Sheet) = .empty;
     var it: ?*Node = root;
     while (it) |n| : (it = n.following(root)) {
         if (!n.isTag(.style) and !n.isTag(.link)) continue;
@@ -794,6 +757,30 @@ pub fn sheetsIn(page: *Page, root: *Node) Allocator.Error![]const *const css_par
         for (list.items) |sheet| try addSheet(a, &out, sheet, 0);
     };
     return out.items;
+}
+
+pub fn syncFonts(page: *Page) Allocator.Error!void {
+    const a = page.rules_arena.allocator();
+    var rules: std.ArrayList(@import("../font/WebFonts.zig").Rule) = .empty;
+    for (try activeSheets(page, page.document.root)) |s| {
+        const parsed = try s.ensure();
+        for (parsed.fonts) |f| {
+            var query = f.media;
+            const is_active = while (query) |m| {
+                if (!@import("../css/media.zig").matches(parsed.media[m].query, page.viewport)) break false;
+                query = parsed.media[m].parent;
+            } else true;
+            if (is_active) try rules.append(a, .{ .body = f.body, .base = s.base_url orelse page.base_url });
+        }
+    }
+    if (rules.items.len > 0 or page.fonts.entries.items.len > 0) try page.fonts.sync(rules.items);
+}
+
+pub fn sheetsIn(page: *Page, root: *Node) Allocator.Error![]const *const css_parser.Stylesheet {
+    const sheets = try activeSheets(page, root);
+    const out = try page.rules_arena.allocator().alloc(*const css_parser.Stylesheet, sheets.len);
+    for (out, sheets) |*to, s| to.* = try s.ensure();
+    return out;
 }
 
 pub fn shadowSheets(context: *anyopaque, root: *Node) Allocator.Error![]const *const css_parser.Stylesheet {
@@ -863,9 +850,7 @@ fn pictureFor(page: *Page, url: []const u8) Allocator.Error!*Picture {
 }
 
 fn restart(page: *Page, animation: *Animation) void {
-    var top = page;
-    while (top.parent) |parent| top = parent;
-    if (!animation.is_shown or top != page.engine.top) animation.started = page.engine.now();
+    if (!animation.is_shown or tabs.topOf(page) != page.engine.top) animation.started = page.engine.now();
 }
 
 fn pictureLoaded(context: *anyopaque, r: *Resource) Error!void {
@@ -894,14 +879,19 @@ fn updateImage(page: *Page, node: *Node) Error!void {
     Cascade.markLayout(node);
     page.needs_layout = true;
     if (!p.done) return p.nodes.append(a, node);
-    const vm = page.engine.vm;
-    const f = try vm.newNative(vm.name(.empty), imageEvent, .{ .magic = @intFromBool(p.ok), .captures = .{ try b.wrap(node), .undefined, .undefined } });
-    try page.engine.queueCallback(page, .object(f), .empty);
+    if (p.ok) try queueEvent(page, node, "load") else try queueEvent(page, node, "error");
 }
 
-fn imageEvent(vm: *Vm, c: *const Vm.Call) Error!Value {
-    _ = try events.fire(b.pageOf(vm), c.native().captures[0], "Event", if (c.native().magic == 1) "load" else "error", .{});
-    return .undefined;
+pub fn queueEvent(page: *Page, node: *Node, comptime name: []const u8) Error!void {
+    const fire = struct {
+        fn fire(vm: *Vm, c: *const Vm.Call) Error!Value {
+            _ = try events.fire(b.pageOf(vm), c.native().captures[0], "Event", name, .{});
+            return .undefined;
+        }
+    }.fire;
+    const vm = page.engine.vm;
+    const f = try vm.newNative(vm.name(.empty), fire, .{ .captures = .{ try b.wrap(node), .undefined, .undefined } });
+    try page.engine.queueCallback(page, .object(f), .empty);
 }
 
 pub fn isImageLoading(page: *Page, node: *const Node) bool {
@@ -914,8 +904,7 @@ pub fn navigateFrame(page: *Page, node: *Node, to: Engine.Destination) Error!voi
     const a = page.arena.allocator();
     const state = try node.ensureState();
     var blocks = page.loader.phase != .complete;
-    if (state.load) |x| {
-        const old: *FrameLoad = @ptrCast(@alignCast(x));
+    if (frameLoadOf(node)) |old| {
         if (old.blocks_load) page.loader.blockers -= 1;
         blocks = blocks or old.blocks_load;
     }
@@ -936,7 +925,7 @@ fn openBlankFrames(page: *Page) Error!void {
     var it: ?*Node = page.document.root;
     while (it) |n| : (it = n.following(page.document.root)) {
         if (!n.isTag(.iframe)) continue;
-        const load: *FrameLoad = @ptrCast(@alignCast((n.state orelse continue).load orelse continue));
+        const load = frameLoadOf(n) orelse continue;
         if (!std.mem.startsWith(u8, load.url, "about:")) continue;
         const child = try replaceFrame(page, n);
         try child.open(.{ .url = load.url });
@@ -971,6 +960,14 @@ fn replaceFrame(page: *Page, node: *Node) Error!*Page {
     return child;
 }
 
+pub fn finishBlank(page: *Page) Error!void {
+    const l = &page.loader;
+    l.builder = .init(page.document, "");
+    while (try l.builder.?.step() != .end) {}
+    l.builder = null;
+    l.phase = .complete;
+}
+
 pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void {
     switch (node.tag().?) {
         .script => if (!page.parsing) try prepareScript(page, node, false),
@@ -984,10 +981,7 @@ pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void 
         .source => if (node.parent) |parent| if (parent.isTag(.video) or parent.isTag(.audio)) try media.startLoading(page, parent, false),
         .iframe => {
             const child = try replaceFrame(page, node);
-            child.loader.builder = .init(child.document, "");
-            while (try child.loader.builder.?.step() != .end) {}
-            child.loader.builder = null;
-            child.loader.phase = .complete;
+            try finishBlank(child);
             const reference = node.attr("src") orelse "";
             if (reference.len > 0) {
                 const url = net.resolve(page.arena.allocator(), page.base_url, reference) catch return;
@@ -998,7 +992,7 @@ pub fn elementConnected(page: *Page, node: *Node, from_parser: bool) Error!void 
                 const fresh = try replaceFrame(page, node);
                 return fresh.show("about:srcdoc", html);
             }
-            if (!from_parser) try fireAt(page, node, "load") else try page.engine.queueCallback(page, .object(try page.engine.vm.newNative(page.engine.vm.name(.empty), imageEvent, .{ .magic = 1, .captures = .{ try b.wrap(node), .undefined, .undefined } })), .empty);
+            if (!from_parser) try fireAt(page, node, "load") else try queueEvent(page, node, "load");
         },
         else => {},
     }
@@ -1012,8 +1006,7 @@ pub fn elementDisconnected(page: *Page, node: *Node) Error!void {
         },
         .iframe => {
             const state = node.state orelse return;
-            if (state.load) |x| {
-                const load: *FrameLoad = @ptrCast(@alignCast(x));
+            if (frameLoadOf(node)) |load| {
                 state.load = null;
                 if (load.blocks_load) try unblock(page);
             }
@@ -1034,11 +1027,10 @@ pub fn attributeChanged(page: *Page, node: *Node, name: []const u8, value: ?[]co
         .link => if (node.isConnected()) {
             if (eql(u8, name, "href") or eql(u8, name, "rel")) try startSheet(page, node, false);
             if (eql(u8, name, "disabled") or eql(u8, name, "media")) {
-                if (node.state) |s| if (s.sheet) |x| {
-                    const sheet: *Sheet = @ptrCast(@alignCast(x));
+                if (currentSheet(node)) |sheet| {
                     sheet.media = try page.keep(node.attr("media") orelse "");
                     sheet.parsed = null;
-                };
+                }
                 page.sheetsChanged();
             }
         },

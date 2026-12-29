@@ -163,13 +163,18 @@ fn popRead(c: *Compiler, wanted: ValType) Error!u16 {
     return c.read(v, c.here());
 }
 
-fn popThree(c: *Compiler, types: [3]ValType) Error![3]u16 {
+/// Emits an instruction with three operands of the given types and no result.
+fn emitThree(c: *Compiler, types: [3]ValType, given: Instruction) Error!void {
     const z = try c.pop(types[2]);
     const at = c.here();
     const y = try c.pop(types[1]);
     const between = c.here();
     const x = try c.pop(types[0]);
-    return .{ try c.read(x, c.here()), try c.read(y, between), try c.read(z, at) };
+    var i = given;
+    i.a = try c.read(x, c.here());
+    i.b = try c.read(y, between);
+    i.c = try c.read(z, at);
+    try c.emit(i);
 }
 
 fn load(c: *Compiler, slot: u16, k: u64) Error!void {
@@ -194,6 +199,11 @@ fn settle(c: *Compiler, position: usize) Error!void {
 
 fn settleTop(c: *Compiler, count: usize) Error!void {
     for (c.here() -| count..c.here()) |i| try c.settle(i);
+}
+
+/// Settles those of the top `count` operands that belong to the current block.
+fn settleOwn(c: *Compiler, count: usize) Error!void {
+    try c.settleTop(@min(count, c.here() - c.block().height));
 }
 
 fn settleLocals(c: *Compiler) Error!void {
@@ -306,15 +316,19 @@ fn jumpConstant(n: Numeric, form: code.Form, i: *const Instruction) ?u32 {
 
 fn jumpTo(c: *Compiler, jump: Instruction, target: *Block) Error!void {
     if (!c.live) return;
-    var i = jump;
-    const at: u32 = @intCast(c.out.items.len);
+    try c.emit(jump);
+    c.aim(c.out.items.len - 1, target);
+}
+
+fn aim(c: *Compiler, position: usize, target: *Block) void {
+    const at: u32 = @intCast(position);
+    const jump = &c.out.items[at];
     if (target.kind == .loop) {
-        i.x = target.start -% at;
+        jump.x = target.start -% at;
     } else {
-        i.x = target.jumps;
+        jump.x = target.jumps;
         target.jumps = at;
     }
-    try c.emit(i);
 }
 
 fn land(c: *Compiler, jumps: u32) void {
@@ -421,16 +435,12 @@ fn branchIf(c: *Compiler, target: *Block) Error!void {
 fn branchTable(c: *Compiler) Error!void {
     const count = try c.r.u32leb();
     if (count > c.r.bytes.len - c.r.at) return c.fail("invalid table count: {d}", .{count});
-    const v = try c.pop(.i32);
-    const from = try c.read(v, c.here());
+    const from = try c.popRead(.i32);
     const first = c.r.at;
-    const arity = blk: {
-        var last: usize = 0;
-        for (0..count + 1) |_| last = (try c.label()).labelTypes().len;
-        break :blk last;
-    };
+    var arity: usize = 0;
+    for (0..count + 1) |_| arity = (try c.label()).labelTypes().len;
     c.r.at = first;
-    try c.settleTop(@min(arity, c.here() - c.block().height));
+    try c.settleOwn(arity);
     try c.emit(.{ .op = .jump_table, .a = from, .x = count });
     const jumps = c.out.items.len;
     for (0..count + 1) |_| try c.emit(.{ .op = .jump, .x = none });
@@ -441,14 +451,7 @@ fn branchTable(c: *Compiler) Error!void {
         try c.checkTop(types);
         if (!c.live) continue;
         if (arity == 0 or c.here() - arity == target.height) {
-            const jump = &c.out.items[jumps + i];
-            const at: u32 = @intCast(jumps + i);
-            if (target.kind == .loop) {
-                jump.x = target.start -% at;
-            } else {
-                jump.x = target.jumps;
-                target.jumps = at;
-            }
+            c.aim(jumps + i, target);
             continue;
         }
         c.land(@intCast(jumps + i));
@@ -491,7 +494,7 @@ fn enter(c: *Compiler, kind: @FieldType(Block, "kind"), t: FuncType, jump_past: 
 
 fn finish(c: *Compiler) Error!void {
     const b = c.block();
-    try c.settleTop(@min(b.results.len, c.here() - b.height));
+    try c.settleOwn(b.results.len);
     try c.popAll(b.results);
     if (c.here() != b.height) return c.fail("expected {d} elements on the stack for fallthru, found {d}", .{ b.results.len, b.results.len + c.here() - b.height });
 }
@@ -541,7 +544,7 @@ fn returnNow(c: *Compiler) Error!void {
 }
 
 fn callAny(c: *Compiler, t: FuncType, call: Instruction) Error!void {
-    try c.settleTop(@min(t.params.len, c.here() - c.block().height));
+    try c.settleOwn(t.params.len);
     try c.popAll(t.params);
     var i = call;
     i.a = c.slotOf(c.here());
@@ -557,6 +560,12 @@ fn memory(c: *Compiler) Error!void {
 
 fn needMemory(c: *Compiler) Error!void {
     if (c.module.memories.len == 0) return c.fail("memory index 0 exceeds number of declared memories (0)", .{});
+}
+
+fn functionIndex(c: *Compiler) Error!u32 {
+    const i = try c.r.u32leb();
+    if (i >= c.module.functions.len) return c.fail("function index #{d} is out of bounds", .{i});
+    return i;
 }
 
 fn table(c: *Compiler) Error!u16 {
@@ -577,8 +586,7 @@ fn access(c: *Compiler, a: Access) Error!void {
     if (a.isStore()) {
         const v = try c.pop(a.valueType());
         const at = c.here();
-        const address = try c.pop(.i32);
-        const base = try c.read(address, c.here());
+        const base = try c.popRead(.i32);
         return c.emit(.{ .op = code.accessOp(a), .a = base, .b = try c.read(v, at), .x = offset });
     }
     const base = try c.popRead(.i32);
@@ -632,14 +640,14 @@ fn instruction(c: *Compiler) Error!void {
         0x02, 0x03 => {
             const t = try c.blockType();
             try c.settleLocals();
-            try c.settleTop(@min(t.params.len, c.here() - c.block().height));
+            try c.settleOwn(t.params.len);
             try c.enter(if (op == 0x02) .block else .loop, t, none);
         },
         0x04 => {
             const t = try c.blockType();
             var jump = try c.popCondition(false);
             try c.settleLocals();
-            try c.settleTop(@min(t.params.len, c.here() - c.block().height));
+            try c.settleOwn(t.params.len);
             jump.x = none;
             const at: u32 = @intCast(c.out.items.len);
             try c.emit(jump);
@@ -652,8 +660,7 @@ fn instruction(c: *Compiler) Error!void {
         0x0E => try c.branchTable(),
         0x0F => try c.returnNow(),
         0x10 => {
-            const i = try c.r.u32leb();
-            if (i >= c.module.functions.len) return c.fail("function index #{d} is out of bounds", .{i});
+            const i = try c.functionIndex();
             const t = c.types.get(c.module.functions[i]);
             const imported = c.module.imported.functions;
             try c.callAny(t, if (i < imported) .{ .op = .call_import, .x = i } else .{ .op = .call, .x = i - imported });
@@ -663,8 +670,7 @@ fn instruction(c: *Compiler) Error!void {
             if (i >= c.module.types.len) return c.fail("invalid signature index: #{d}", .{i});
             const t = try c.table();
             if (c.tableElement(t) != .funcref) return c.fail("call_indirect: immediate table #{d} is not of function type", .{t});
-            const by = try c.pop(.i32);
-            const from = try c.read(by, c.here());
+            const from = try c.popRead(.i32);
             try c.callAny(c.types.get(c.module.types[i]), .{ .op = .call_indirect, .b = from, .c = t, .x = c.module.types[i] });
         },
         0x1A => _ = try c.popAny(),
@@ -730,8 +736,7 @@ fn instruction(c: *Compiler) Error!void {
             try c.emit(i);
         },
         0xD2 => {
-            const i = try c.r.u32leb();
-            if (i >= c.module.functions.len) return c.fail("function index #{d} is out of bounds", .{i});
+            const i = try c.functionIndex();
             if (!c.module.declared.isSet(i)) return c.fail("undeclared reference to function #{d}", .{i});
             try c.emit(.{ .op = .ref_func, .a = try c.result(.funcref), .x = i });
         },
@@ -749,30 +754,26 @@ fn prefixed(c: *Compiler) Error!void {
         8 => {
             const segment = try c.dataSegment();
             try c.memory();
-            const s = try c.popThree(i32_three);
-            try c.emit(.{ .op = .memory_init, .a = s[0], .b = s[1], .c = s[2], .x = segment });
+            try c.emitThree(i32_three, .{ .op = .memory_init, .x = segment });
         },
         9 => try c.emit(.{ .op = .data_drop, .x = try c.dataSegment() }),
         10, 11 => {
             try c.memory();
             if (op == 10) try c.memory();
-            const s = try c.popThree(i32_three);
-            try c.emit(.{ .op = if (op == 10) .memory_copy else .memory_fill, .a = s[0], .b = s[1], .c = s[2] });
+            try c.emitThree(i32_three, .{ .op = if (op == 10) .memory_copy else .memory_fill });
         },
         12 => {
             const segment = try c.elementSegment();
             const t = try c.table();
             if (c.tableElement(t) != c.module.elements[segment].type) return c.fail("table.init: type mismatch between table and segment", .{});
-            const s = try c.popThree(i32_three);
-            try c.emit(.{ .op = .table_init, .a = s[0], .b = s[1], .c = s[2], .x = segment, .y = t });
+            try c.emitThree(i32_three, .{ .op = .table_init, .x = segment, .y = t });
         },
         13 => try c.emit(.{ .op = .elem_drop, .x = try c.elementSegment() }),
         14 => {
             const to = try c.table();
             const from = try c.table();
             if (c.tableElement(to) != c.tableElement(from)) return c.fail("table.copy: type mismatch between tables", .{});
-            const s = try c.popThree(i32_three);
-            try c.emit(.{ .op = .table_copy, .a = s[0], .b = s[1], .c = s[2], .x = to, .y = from });
+            try c.emitThree(i32_three, .{ .op = .table_copy, .x = to, .y = from });
         },
         15 => {
             const t = try c.table();
@@ -788,8 +789,7 @@ fn prefixed(c: *Compiler) Error!void {
         },
         17 => {
             const t = try c.table();
-            const s = try c.popThree(.{ .i32, c.tableElement(t), .i32 });
-            try c.emit(.{ .op = .table_fill, .a = s[0], .b = s[1], .c = s[2], .x = t });
+            try c.emitThree(.{ .i32, c.tableElement(t), .i32 }, .{ .op = .table_fill, .x = t });
         },
         else => return c.fail("invalid numeric opcode 0xfc{x:0>2}", .{op}),
     }

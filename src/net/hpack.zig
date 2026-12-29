@@ -8,6 +8,10 @@ pub const max_table_size = 4096;
 const max_list_size = 256 << 10;
 const entry_overhead = 32;
 
+fn sizeOf(header: Header) usize {
+    return header.name.len + header.value.len + entry_overhead;
+}
+
 const static_table = [_]Header{
     .{ .name = ":authority", .value = "" },
     .{ .name = ":method", .value = "GET" },
@@ -168,7 +172,7 @@ pub const Decoder = struct {
                 if (is_indexed) try d.insert(header);
                 break :literal header;
             };
-            total += header.name.len + header.value.len + entry_overhead;
+            total += sizeOf(header);
             if (total > max_list_size) return error.InvalidHeaderBlock;
             try out.append(arena, header);
         }
@@ -185,7 +189,7 @@ pub const Decoder = struct {
     }
 
     fn insert(d: *Decoder, header: Header) Allocator.Error!void {
-        const size = header.name.len + header.value.len + entry_overhead;
+        const size = sizeOf(header);
         d.evict(size);
         if (size > d.capacity) return;
         const name = try d.gpa.dupe(u8, header.name);
@@ -200,7 +204,7 @@ pub const Decoder = struct {
         var n: usize = 0;
         while (n < d.entries.items.len and d.size + wanted > d.capacity) : (n += 1) {
             const e = d.entries.items[n];
-            d.size -= e.name.len + e.value.len + entry_overhead;
+            d.size -= sizeOf(e);
             d.free(e);
         }
         d.entries.replaceRangeAssumeCapacity(0, n, &.{});

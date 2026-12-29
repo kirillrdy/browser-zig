@@ -271,12 +271,10 @@ fn ligate(r: *Run, mask: u32, comptime count: usize, comptime list: []const [cou
     var glyphs: [list.len][(count + 1) * 2]u8 = undefined;
     var found: usize = 0;
     for (list) |l| {
-        const usable = for (l) |cp| {
-            if (r.font.glyph(cp) == null) break false;
-        } else true;
-        if (!usable) continue;
-        for (l, 0..) |cp, i| std.mem.writeInt(u16, glyphs[found][i * 2 ..][0..2], @intCast(r.font.glyph(cp).?), .big);
-        found += 1;
+        for (l, 0..) |cp, i| {
+            const glyph = r.font.glyph(cp) orelse break;
+            std.mem.writeInt(u16, glyphs[found][i * 2 ..][0..2], @intCast(glyph), .big);
+        } else found += 1;
     }
     if (found == 0) return;
     const b = r.b;

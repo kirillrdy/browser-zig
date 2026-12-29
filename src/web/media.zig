@@ -10,6 +10,7 @@ const Mp4 = @import("../media/Mp4.zig");
 const WebM = @import("../media/WebM.zig");
 const b = @import("bind.zig");
 const Engine = @import("Engine.zig");
+const tabs = @import("tabs.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Object = b.Object;
@@ -210,23 +211,15 @@ pub fn update(e: *Engine) Error!void {
             if (p.advance()) {
                 const frame = p.shown.?.frame;
                 if (m.size[0] != frame.width or m.size[1] != frame.height) {
-                    m.size = .{ frame.width, frame.height };
+                    m.describe(.{ frame.width, frame.height });
                     m.due = 0;
-                    if (m.node.isConnected()) {
-                        Cascade.markLayout(m.node);
-                        page.needs_layout = true;
-                    }
                 }
-                var top = page;
-                while (top.parent) |parent| top = parent;
-                top.has_new_frame = true;
+                tabs.topOf(page).has_new_frame = true;
             }
             const shows_controls = m.showsControls();
             if (shows_controls != m.has_controls) {
                 m.has_controls = shows_controls;
-                var top = page;
-                while (top.parent) |parent| top = parent;
-                top.needs_paint = true;
+                tabs.topOf(page).needs_paint = true;
             }
             const has_news = p.news.swap(false, .acquire);
             const is_over = if (m.limit) |limit| p.time() >= limit else false;
@@ -255,7 +248,7 @@ pub fn nextUpdate(e: *const Engine) ?f64 {
 }
 
 fn this(vm: *Vm, c: *const Call) Error!*Media {
-    return @ptrCast(@alignCast(b.hostPointer(c.this, &media_class) orelse return vm.throwType("Illegal invocation", .{})));
+    return b.thisHost(Media, vm, c.this, &media_class);
 }
 
 fn bufferOf(vm: *Vm, c: *const Call) Error!?*Buffer {
@@ -297,8 +290,7 @@ pub fn create(vm: *Vm, c: *const Call) Error!Value {
         .{ "time", getTime },        .{ "seek", seek },      .{ "run", run },               .{ "setRate", setRate },
         .{ "setVolume", setVolume }, .{ "state", getState }, .{ "wakeIn", wakeIn },
     }) |entry| {
-        const key = try vm.keyFrom(entry[0]);
-        try vm.define(o, key, .object(try vm.newNative(key, entry[1], .{})), .method);
+        _ = try vm.defineNative(o, try vm.keyFrom(entry[0]), entry[1], .{});
     }
     return .object(o);
 }
@@ -306,12 +298,8 @@ pub fn create(vm: *Vm, c: *const Call) Error!Value {
 fn reset(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     m.stop();
-    m.size = .{ 0, 0 };
     m.known_duration = 0;
-    if (m.node.isConnected()) {
-        Cascade.markLayout(m.node);
-        m.page.needs_layout = true;
-    }
+    m.describe(.{ 0, 0 });
     return .undefined;
 }
 
@@ -346,10 +334,13 @@ fn received(context: *anyopaque, r: *Engine.Resource) Error!void {
     _ = try m.page.engine.callback(f, .undefined, &.{ .boolean(is_playable), try m.page.engine.vm.newString(r.url()) });
 }
 
+fn demuxerFor(vm: *Vm, kind: Value) Error!Demuxer {
+    return if (std.mem.eql(u8, try b.string(vm, kind), "mp4")) .{ .mp4 = .{} } else .{ .webm = .{} };
+}
+
 fn addBuffer(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
-    const is_mp4 = c.args.len > 0 and std.mem.eql(u8, try b.string(vm, c.arg(0)), "mp4");
-    try m.buffers.append(m.page.gpa, .{ .demuxer = if (is_mp4) .{ .mp4 = .{} } else .{ .webm = .{} } });
+    try m.buffers.append(m.page.gpa, .{ .demuxer = try demuxerFor(vm, c.arg(0)) });
     return .int(@intCast(m.buffers.items.len - 1));
 }
 
@@ -466,9 +457,9 @@ fn abort(vm: *Vm, c: *const Call) Error!Value {
 fn changeType(vm: *Vm, c: *const Call) Error!Value {
     const m = try this(vm, c);
     const x = try bufferOf(vm, c) orelse return .undefined;
-    const is_mp4 = c.args.len > 1 and std.mem.eql(u8, try b.string(vm, c.arg(1)), "mp4");
+    const demuxer = try demuxerFor(vm, c.arg(1));
     x.demuxer.deinit(m.page.gpa);
-    x.demuxer = if (is_mp4) .{ .mp4 = .{} } else .{ .webm = .{} };
+    x.demuxer = demuxer;
     for (m.tracks(x)) |track| if (track) |t| t.interrupt();
     return .undefined;
 }

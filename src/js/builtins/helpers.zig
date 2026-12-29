@@ -9,7 +9,7 @@ const Object = object.Object;
 
 pub const Method = struct { []const u8, function.NativeFn, u32 };
 
-pub fn keyOf(vm: *Vm, name: []const u8) Error!Value {
+fn keyOf(vm: *Vm, name: []const u8) Error!Value {
     if (std.mem.startsWith(u8, name, "@@")) return vm.wellKnown(std.meta.stringToEnum(Vm.WellKnown, name[2..]).?);
     return vm.keyFrom(name);
 }
@@ -20,11 +20,14 @@ fn displayName(vm: *Vm, name: []const u8) Error!Value {
     return .string(try vm.internLatin1(std.fmt.bufPrint(&buffer, "[Symbol.{s}]", .{name[2..]}) catch unreachable));
 }
 
+pub fn method(vm: *Vm, o: *Object, name: []const u8, f: function.NativeFn, length: u32, magic: u32) Error!*Object {
+    const n = try vm.newNative(try displayName(vm, name), f, .{ .length = length, .magic = magic });
+    try vm.define(o, try keyOf(vm, name), .object(n), .method);
+    return n;
+}
+
 pub fn methods(vm: *Vm, o: *Object, list: []const Method) Error!void {
-    for (list) |m| {
-        const f = try vm.newNative(try displayName(vm, m[0]), m[1], .{ .length = m[2] });
-        try vm.define(o, try keyOf(vm, m[0]), .object(f), .method);
-    }
+    for (list) |m| _ = try method(vm, o, m[0], m[1], m[2], 0);
 }
 
 pub fn constructor(vm: *Vm, name: []const u8, f: function.NativeFn, length: u32, prototype: *Object) Error!*Object {
@@ -55,6 +58,19 @@ pub fn accessor(vm: *Vm, o: *Object, name: []const u8, get: function.NativeFn, s
     const g = try vm.newNative(.string(try vm.concat(try String.fromLatin1(h, "get "), own)), get, .{ .magic = magic });
     const s: ?*Object = if (set) |f| try vm.newNative(.string(try vm.concat(try String.fromLatin1(h, "set "), own)), f, .{ .length = 1, .magic = magic }) else null;
     try vm.defineAccessor(o, try keyOf(vm, name), g, s, .{ .configurable = true });
+}
+
+/// Defines a global that `load` makes when it is first used. `load` gets `value` as its first capture.
+pub fn lazyGlobal(vm: *Vm, name: []const u8, load: function.NativeFn, value: Value) Error!void {
+    const key = try vm.keyFrom(name);
+    const get = try vm.newNative(key, load, .{ .captures = .{ value, .undefined, .undefined } });
+    const set = try vm.newNative(key, replaceGlobal, .{ .length = 1, .captures = .{ key, .undefined, .undefined } });
+    try vm.defineAccessor(vm.realm.global, key, get, set, .{ .configurable = true });
+}
+
+fn replaceGlobal(vm: *Vm, c: *const Call) Error!Value {
+    try vm.define(vm.realm.global, c.native().captures[0], c.arg(0), .method);
+    return .undefined;
 }
 
 pub fn tag(vm: *Vm, o: *Object, text: []const u8) Error!void {
@@ -103,22 +119,33 @@ pub fn speciesConstructor(vm: *Vm, o: Value, fallback: Value) Error!Value {
     return s;
 }
 
+/// Puts everything that `iterable` gives into an array.
+pub fn listFromIterable(vm: *Vm, iterable: Value) Error!*Object {
+    const list = try vm.newArray(&.{});
+    const Context = struct { vm: *Vm, list: *Object };
+    try vm.iterate(iterable, Context{ .vm = vm, .list = list }, struct {
+        fn each(x: Context, v: Value) Error!void {
+            try x.list.push(&x.vm.heap, v);
+        }
+    }.each);
+    return list;
+}
+
+fn field(vm: *Vm, v: Value, name: Vm.Name) Error!?Value {
+    return if (try vm.hasProperty(v.asObject(), vm.name(name))) try vm.get(v, vm.name(name)) else null;
+}
+
 pub fn toDescriptor(vm: *Vm, v: Value) Error!Vm.Descriptor {
     if (!v.isObject()) return vm.throwType("Property description must be an object", .{});
-    const o = v.asObject();
     var d: Vm.Descriptor = .{};
-    if (try vm.hasProperty(o, vm.name(.enumerable))) d.enumerable = (try vm.get(v, vm.name(.enumerable))).truthy();
-    if (try vm.hasProperty(o, vm.name(.configurable))) d.configurable = (try vm.get(v, vm.name(.configurable))).truthy();
-    if (try vm.hasProperty(o, vm.name(.value))) d.value = try vm.get(v, vm.name(.value));
-    if (try vm.hasProperty(o, vm.name(.writable))) d.writable = (try vm.get(v, vm.name(.writable))).truthy();
-    if (try vm.hasProperty(o, vm.name(.get))) {
-        d.getter = try vm.get(v, vm.name(.get));
-        if (d.getter.? != .undefined and !Vm.isCallable(d.getter.?)) return vm.throwType("Getter must be a function", .{});
-    }
-    if (try vm.hasProperty(o, vm.name(.set))) {
-        d.setter = try vm.get(v, vm.name(.set));
-        if (d.setter.? != .undefined and !Vm.isCallable(d.setter.?)) return vm.throwType("Setter must be a function", .{});
-    }
+    if (try field(vm, v, .enumerable)) |x| d.enumerable = x.truthy();
+    if (try field(vm, v, .configurable)) |x| d.configurable = x.truthy();
+    d.value = try field(vm, v, .value);
+    if (try field(vm, v, .writable)) |x| d.writable = x.truthy();
+    d.getter = try field(vm, v, .get);
+    if (d.getter) |g| if (g != .undefined and !Vm.isCallable(g)) return vm.throwType("Getter must be a function", .{});
+    d.setter = try field(vm, v, .set);
+    if (d.setter) |s| if (s != .undefined and !Vm.isCallable(s)) return vm.throwType("Setter must be a function", .{});
     if (d.isAccessor() and (d.value != null or d.writable != null)) return vm.throwType("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute", .{});
     return d;
 }

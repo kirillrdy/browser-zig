@@ -43,6 +43,11 @@ pub fn destroy(p: *Program, gpa: Allocator) void {
     gpa.destroy(p);
 }
 
+/// The registers `by` further on.
+fn shifted(regs: [2]?u16, by: u16) [2]?u16 {
+    return .{ if (regs[0]) |x| x + by else null, if (regs[1]) |x| x + by else null };
+}
+
 fn addUniform(p: *Program, name: []const u8, t: Compiler.Type, regs: [2]?u16) Allocator.Error!void {
     const a = p.arena.allocator();
     const r = t.record orelse {
@@ -53,7 +58,7 @@ fn addUniform(p: *Program, name: []const u8, t: Compiler.Type, regs: [2]?u16) Al
     var from: u16 = 0;
     for (0..@max(1, t.len)) |i| for (r.fields) |f| {
         const path = if (t.len > 0) try std.fmt.allocPrint(a, "{s}[{d}].{s}", .{ name, i, f.name }) else try std.fmt.allocPrint(a, "{s}.{s}", .{ name, f.name });
-        try p.addUniform(path, f.type, .{ if (regs[0]) |x| x + from else null, if (regs[1]) |x| x + from else null });
+        try p.addUniform(path, f.type, shifted(regs, from));
         from += @intCast(f.type.size());
     };
 }
@@ -67,23 +72,22 @@ fn isSame(a: Compiler.Type, b: Compiler.Type) bool {
     return true;
 }
 
-fn addMembers(p: *Program, prefix: []const u8, r: *const Compiler.Record, start: u32, by_rows: bool, block: u32, regs: [2]?u16, adds: bool) Allocator.Error!struct { u32, u32 } {
+fn addMembers(p: *Program, prefix: []const u8, r: *const Compiler.Record, start: u32, by_rows: bool, block: u32, regs: [2]?u16) Allocator.Error!u32 {
     const a = p.arena.allocator();
     var offset = start;
-    var alignment: u32 = 16;
     var reg: u16 = 0;
     for (r.fields) |f| {
         const rows_first = f.by_rows or by_rows;
-        const name = if (!adds) "" else if (prefix.len == 0) f.name else try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, f.name });
+        const name = if (prefix.len == 0) f.name else try std.fmt.allocPrint(a, "{s}.{s}", .{ prefix, f.name });
         const count = @max(1, f.type.len);
         const each: u16 = @intCast(f.type.size() / count);
-        const here: [2]?u16 = .{ if (regs[0]) |x| x + reg else null, if (regs[1]) |x| x + reg else null };
+        const here = shifted(regs, reg);
         if (f.type.record) |inner| {
             offset = std.mem.alignForward(u32, offset, 16);
             for (0..count) |i| {
-                const path = if (f.type.len == 0 or !adds) name else try std.fmt.allocPrint(a, "{s}[{d}]", .{ name, i });
+                const path = if (f.type.len == 0) name else try std.fmt.allocPrint(a, "{s}[{d}]", .{ name, i });
                 const from: u16 = @intCast(i * each);
-                const end, _ = try p.addMembers(path, inner, offset, rows_first, block, .{ if (here[0]) |x| x + from else null, if (here[1]) |x| x + from else null }, adds);
+                const end = try p.addMembers(path, inner, offset, rows_first, block, shifted(here, from));
                 offset = std.mem.alignForward(u32, end, 16);
             }
         } else {
@@ -91,15 +95,14 @@ fn addMembers(p: *Program, prefix: []const u8, r: *const Compiler.Record, start:
             const parts: u32 = if (f.type.cols == 1) f.type.rows else if (rows_first) f.type.cols else f.type.rows;
             const is_wide = f.type.len > 0 or f.type.cols > 1;
             const own: u32 = if (is_wide or parts > 2) 16 else parts * 4;
-            alignment = @max(alignment, own);
             offset = std.mem.alignForward(u32, offset, own);
             const stride = vectors * 16;
-            if (adds) try p.members.append(a, .{ .name = name, .type = f.type, .block = block, .offset = offset, .array_stride = if (f.type.len > 0) stride else 0, .matrix_stride = if (f.type.cols > 1) 16 else 0, .by_rows = rows_first and f.type.cols > 1, .regs = here });
+            try p.members.append(a, .{ .name = name, .type = f.type, .block = block, .offset = offset, .array_stride = if (f.type.len > 0) stride else 0, .matrix_stride = if (f.type.cols > 1) 16 else 0, .by_rows = rows_first and f.type.cols > 1, .regs = here });
             offset += if (is_wide) stride * count else parts * 4;
         }
         reg += @intCast(f.type.size());
     }
-    return .{ offset, alignment };
+    return offset;
 }
 
 fn addBlock(p: *Program, g: Compiler.Global, regs: [2]?u16) Allocator.Error!void {
@@ -109,7 +112,7 @@ fn addBlock(p: *Program, g: Compiler.Global, regs: [2]?u16) Allocator.Error!void
     for (0..@max(1, g.type.len)) |i| {
         const from: u16 = @intCast(i * each);
         const index: u32 = @intCast(p.blocks.items.len);
-        const end, _ = try p.addMembers(if (g.is_named) g.name else "", r, 0, false, index, .{ if (regs[0]) |x| x + from else null, if (regs[1]) |x| x + from else null }, true);
+        const end = try p.addMembers(if (g.is_named) g.name else "", r, 0, false, index, shifted(regs, from));
         try p.blocks.append(a, .{
             .name = if (g.type.len > 0) try std.fmt.allocPrint(a, "{s}[{d}]", .{ g.name, i }) else g.name,
             .size = std.mem.alignForward(u32, end, 16),

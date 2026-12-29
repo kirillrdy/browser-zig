@@ -20,7 +20,7 @@ pub const window_class: HostClass = .{ .name = "Window", .trace = traceWindow, .
 pub const target_class: HostClass = .{ .name = "EventTarget", .trace = traceTarget, .finalize = finalizeTarget };
 
 fn traceNode(o: *Object, h: *Heap) void {
-    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const node = hostData(Node, o);
     const page: *Page = @ptrCast(@alignCast(node.document.page orelse return));
     if (page.window) |w| h.markCell(w);
     if (!node.isConnected()) {
@@ -83,8 +83,32 @@ pub fn hostPointer(v: Value, class: *const HostClass) ?*anyopaque {
     return o.data.host.ptr;
 }
 
+pub fn hostFrom(T: type, v: Value, class: *const HostClass) ?*T {
+    return @ptrCast(@alignCast(hostPointer(v, class) orelse return null));
+}
+
+pub fn thisHost(T: type, vm: *Vm, v: Value, class: *const HostClass) Error!*T {
+    return hostFrom(T, v, class) orelse vm.throwType("Illegal invocation", .{});
+}
+
+pub fn hostData(T: type, o: *const Object) *T {
+    return @ptrCast(@alignCast(o.data.host.ptr.?));
+}
+
+pub fn newHost(vm: *Vm, prototype: ?*Object, kind: js.object.Class, class: *const HostClass, ptr: *anyopaque) Error!*Object {
+    const o = try vm.newObjectWith(prototype, kind);
+    o.data = .{ .host = .{ .class = class, .ptr = ptr } };
+    return o;
+}
+
+/// The value kept on a wrapper under one of the engine's private symbols.
+pub fn kept(wrapper: *Object, key: Value) ?Value {
+    const e = wrapper.shape.find(key) orelse return null;
+    return wrapper.slot(e.slot).*;
+}
+
 pub fn nodeFrom(v: Value) ?*Node {
-    return @ptrCast(@alignCast(hostPointer(v, &node_class) orelse return null));
+    return hostFrom(Node, v, &node_class);
 }
 
 pub fn thisNode(vm: *Vm, c: *const Call) Error!*Node {

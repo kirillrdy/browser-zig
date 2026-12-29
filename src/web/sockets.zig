@@ -11,6 +11,7 @@ const b = @import("bind.zig");
 const Engine = @import("Engine.zig");
 const events = @import("events.zig");
 const url_parser = @import("url.zig");
+const window = @import("window.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Call = b.Call;
@@ -192,13 +193,10 @@ fn reap(e: *Engine) void {
     var i: usize = 0;
     while (i < e.channels.list.items.len) {
         const c = e.channels.list.items[i];
-        const is_finished = c.state == .over or (c.page == null and c.isDone());
-        if (!is_finished) {
-            i += 1;
-            continue;
-        }
-        _ = e.channels.list.orderedRemove(i);
-        c.destroy(e);
+        if (c.state == .over or (c.page == null and c.isDone())) {
+            _ = e.channels.list.orderedRemove(i);
+            c.destroy(e);
+        } else i += 1;
     }
 }
 
@@ -208,17 +206,10 @@ fn step(e: *Engine, c: *Channel) Error!bool {
     e.enter(page);
     const is_done = c.isDone();
     if (!c.is_aborted) switch (c.link) {
-        .socket => |*l| if (nextEvent(c, e.client.gpa, l)) |event| {
+        inline else => |*l, kind| if (nextEvent(c, e.client.gpa, l)) |event| {
             var owned = event;
             defer owned.deinit(e.client.gpa);
-            try socketEvent(e, page, c, &owned);
-            try e.checkpoint();
-            return true;
-        },
-        .stream => |*l| if (nextEvent(c, e.client.gpa, l)) |event| {
-            var owned = event;
-            defer owned.deinit(e.client.gpa);
-            try streamEvent(e, page, c, &owned);
+            if (kind == .socket) try socketEvent(e, page, c, &owned) else try streamEvent(e, page, c, &owned);
             try e.checkpoint();
             return true;
         },
@@ -243,9 +234,7 @@ fn socketEvent(e: *Engine, page: *Page, c: *Channel, event: *const WebSocket.Eve
         },
         .text => |bytes| if (try tell(e, c, "text", .undefined) == .true) try message(page, c, "message", try b.text(vm, bytes), ""),
         .binary => |bytes| {
-            const array = try js.typed_array.newArray(vm, .uint8, bytes.len);
-            if (bytes.len > 0) @memcpy(js.typed_array.bytesOf(.object(array)).?[0..bytes.len], bytes);
-            const data = try tell(e, c, "binary", .object(array));
+            const data = try tell(e, c, "binary", try window.newBytes(vm, bytes));
             if (data.isObject()) try message(page, c, "message", data, "");
         },
         .closing => _ = try tell(e, c, "closing", .undefined),
@@ -285,7 +274,7 @@ fn streamEvent(e: *Engine, page: *Page, c: *Channel, event: *const EventStream.E
             if (!try isEventStream(e, page, l.credentials, &response)) return giveUp(e, page, c);
             c.state = .open;
             l.is_accepted = true;
-            c.origin = try originOf(c.arena.allocator(), o.url);
+            c.origin = try url_parser.originOf(c.arena.allocator(), o.url);
             _ = try tell(e, c, "open", .undefined);
             _ = try events.fire(page, c.target, "Event", "open", .{});
         },
@@ -302,7 +291,7 @@ fn isEventStream(e: *Engine, page: *const Page, credentials: net.Credentials, re
     if (response.status != 200 and response.status != 0) return false;
     const kind = response.content_type[0 .. std.mem.findScalar(u8, response.content_type, ';') orelse response.content_type.len];
     if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, kind, " \t"), "text/event-stream")) return false;
-    return e.mayRead(try originOf(e.scratch.allocator(), page.ownUrl()), .cors, credentials, null, response.*);
+    return e.mayRead(try url_parser.originOf(e.scratch.allocator(), page.ownUrl()), .cors, credentials, null, response.*);
 }
 
 fn giveUp(e: *Engine, page: *Page, c: *Channel) Error!void {
@@ -327,16 +316,11 @@ fn reconnect(e: *Engine, page: *Page, c: *Channel) Error!void {
     _ = try events.fire(page, c.target, "Event", "error", .{});
 }
 
-fn originOf(a: Allocator, url: []const u8) Allocator.Error![]const u8 {
-    const u = try url_parser.parse(a, url, null) orelse return "null";
-    return u.origin(a);
-}
-
 pub fn isFromSecurePage(a: Allocator, page: *const Page) Allocator.Error!bool {
     var it: ?*const Page = page;
     while (it) |p| : (it = p.parent) {
         if (p.context) |x| if (x.is_from_secure_page) return true;
-        if (std.mem.startsWith(u8, try originOf(a, p.ownUrl()), "https:")) return true;
+        if (std.mem.startsWith(u8, try url_parser.originOf(a, p.ownUrl()), "https:")) return true;
     }
     return false;
 }
@@ -397,7 +381,7 @@ fn openSocket(vm: *Vm, c: *const Call) Error!Value {
     const own = try url_parser.parse(a, page.ownUrl(), null);
     const is_same_site = if (own) |*o| Cookies.isSameSite(o, &url) and !try page.isThirdParty() else false;
     if (page.detached) return .object(try vm.newArray(&.{ .int(0), try b.text(vm, href) }));
-    const socket = try WebSocket.create(e.client, e.jar(), e.wake, .{ .url = try url.format(a), .origin = try originOf(a, page.ownUrl()), .protocols = protocols, .is_same_site = is_same_site });
+    const socket = try WebSocket.create(e.client, e.jar(), e.wake, .{ .url = try url.format(a), .origin = try url_parser.originOf(a, page.ownUrl()), .protocols = protocols, .is_same_site = is_same_site });
     errdefer socket.destroy();
     const channel = try add(e, page, c.arg(0), c.arg(3), &url, origin, .{ .socket = .{ .net = socket } });
     if (isBadPort(&url)) channel.is_aborted = true;
@@ -479,7 +463,7 @@ fn buffered(vm: *Vm, c: *const Call) Error!Value {
     return .double(@floatFromInt(channel.buffered));
 }
 
-pub const functions = [_]@import("window.zig").NativeEntry{
+pub const functions = [_]window.NativeEntry{
     .{ "socketOpen", .{}, openSocket },
     .{ "socketSend", .{}, send },
     .{ "socketClose", .{}, close },

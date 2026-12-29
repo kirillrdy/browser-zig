@@ -70,7 +70,7 @@ pub fn decode(gpa: Allocator, io: Io, data: []const u8) Error!Result {
             continue;
         }
         const s = &(sequence orelse continue);
-        if (unit.layer) |layer| if (!isWanted(s, layer)) continue;
+        if (unit.layer) |layer| if (!s.operating_points[0].includes(layer)) continue;
         if (unit.kind != 3 and unit.kind != 6) continue;
         var bits: Header.Bits = .{ .data = unit.data };
         const header: Header = try .parse(&bits, s, unit.layer orelse .{});
@@ -85,15 +85,10 @@ pub fn decode(gpa: Allocator, io: Io, data: []const u8) Error!Result {
 fn hasMoreFrames(s: *const Header.Sequence, following: []const u8) Header.Error!bool {
     var rest = following;
     while (try Unit.next(&rest)) |unit| {
-        if (unit.layer) |layer| if (!isWanted(s, layer)) continue;
+        if (unit.layer) |layer| if (!s.operating_points[0].includes(layer)) continue;
         if (unit.kind == 3 or unit.kind == 6) return true;
     }
     return false;
-}
-
-fn isWanted(s: *const Header.Sequence, layer: Header.Layer) bool {
-    const layers = s.operating_points[0].layers;
-    return layers == 0 or (layers >> layer.temporal & 1 != 0 and layers >> (@as(u4, layer.spatial) + 8) & 1 != 0);
 }
 
 const TileJob = struct {

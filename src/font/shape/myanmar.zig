@@ -39,7 +39,7 @@ pub fn findSyllables(b: *Buffer) void {
 }
 
 pub fn reorder(r: *Run) Error!bool {
-    const inserted = try syllables.insertCircles(r, broken, category.circle, null, null);
+    const inserted = try syllables.insertCircles(r, broken, category.circle, null, 0);
     const b = r.b;
     var it: Buffer.Syllables = .{ .buffer = b };
     while (it.next()) |syllable| {

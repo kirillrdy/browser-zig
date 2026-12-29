@@ -62,7 +62,6 @@ pub const Sequence = struct {
     width: u32 = 0,
     height: u32 = 0,
     id_bits: u6 = 0,
-    delta_id_bits: u6 = 0,
     has_wide_blocks: bool = false,
     filters_intra: bool = false,
     filters_edges: bool = false,
@@ -83,10 +82,21 @@ pub const Sequence = struct {
     full_range: bool = false,
     separate_uv_delta: bool = false,
 
-    pub const OperatingPoint = struct { layers: u16 = 0, has_model: bool = false };
+    pub const OperatingPoint = struct {
+        layers: u16 = 0,
+        has_model: bool = false,
+
+        pub fn includes(p: OperatingPoint, layer: Layer) bool {
+            return p.layers == 0 or (p.layers >> layer.temporal & 1 != 0 and p.layers >> (@as(u4, layer.spatial) + 8) & 1 != 0);
+        }
+    };
 
     pub fn planes(s: *const Sequence) u2 {
         return if (s.is_gray) 1 else 3;
+    }
+
+    pub fn chromaSize(s: *const Sequence, w: usize, h: usize) [2]usize {
+        return .{ (w + s.half_x) >> s.half_x, (h + s.half_y) >> s.half_y };
     }
 
     pub fn parse(data: []const u8) Error!Sequence {
@@ -102,8 +112,8 @@ pub const Sequence = struct {
         s.width = try b.take(s.width_bits) + 1;
         s.height = try b.take(s.height_bits) + 1;
         if (!s.reduced and try b.flag()) {
-            s.delta_id_bits = @intCast(try b.take(4) + 2);
-            s.id_bits = @intCast(try b.take(3) + s.delta_id_bits + 1);
+            const delta_id_bits = try b.take(4) + 2;
+            s.id_bits = @intCast(try b.take(3) + delta_id_bits + 1);
             if (s.id_bits > 16) return error.InvalidAv1;
         }
         s.has_wide_blocks = try b.flag();
@@ -230,9 +240,7 @@ pub const Grain = struct {
     clips: bool = false,
 };
 
-shows: bool = true,
 is_showable: bool = true,
-is_key: bool = true,
 adapts: bool = true,
 screen_content: bool = false,
 block_copy: bool = false,
@@ -282,16 +290,17 @@ pub fn segmentQuantizer(h: *const Header, segment: usize, base: i32) u8 {
 
 pub fn parse(b: *Bits, s: *const Sequence, layer: Layer) Error!Header {
     var h: Header = .{};
+    var is_shown_key = true;
     var resilient = true;
     if (!s.reduced) {
         if (try b.flag()) return error.UnsupportedAv1;
         const kind = try b.take(2);
         if (kind == 1 or kind == 3) return error.UnsupportedAv1;
-        h.is_key = kind == 0;
-        h.shows = try b.flag();
-        if (h.shows and s.has_decoder_model and !s.equal_interval) _ = try b.take(s.presentation_time_bits);
-        h.is_showable = h.shows or try b.flag();
-        resilient = if (h.is_key and h.shows) true else try b.flag();
+        const shows = try b.flag();
+        is_shown_key = kind == 0 and shows;
+        if (shows and s.has_decoder_model and !s.equal_interval) _ = try b.take(s.presentation_time_bits);
+        h.is_showable = shows or try b.flag();
+        resilient = is_shown_key or try b.flag();
     }
     h.adapts = !try b.flag();
     h.screen_content = s.screen_content orelse try b.flag();
@@ -301,11 +310,10 @@ pub fn parse(b: *Bits, s: *const Sequence, layer: Layer) Error!Header {
     _ = try b.take(s.order_bits);
     if (s.has_decoder_model and try b.flag()) {
         for (s.operating_points[0..s.operating_point_count]) |point| {
-            const applies = point.layers == 0 or (point.layers >> layer.temporal & 1 != 0 and point.layers >> (@as(u4, layer.spatial) + 8) & 1 != 0);
-            if (point.has_model and applies) _ = try b.take(s.removal_time_bits);
+            if (point.has_model and point.includes(layer)) _ = try b.take(s.removal_time_bits);
         }
     }
-    const refresh = if (h.is_key and h.shows) 0xFF else try b.take(8);
+    const refresh = if (is_shown_key) 0xFF else try b.take(8);
     if (refresh != 0xFF and resilient and s.order_bits > 0) {
         for (0..8) |_| _ = try b.take(s.order_bits);
     }

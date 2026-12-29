@@ -32,7 +32,16 @@ pub const Limits = struct { threads: u32 = 128, memory: usize = 2 << 30, blobs: 
 
 const Blob = struct { bytes: []const u8, content_type: []const u8, owner: ?*const Engine };
 const Scope = struct { url: []const u8, worker: u32 };
-const Listener = struct { mailbox: *Mailbox, page: u32, origin: []const u8, name: []const u8 };
+const Listener = struct {
+    mailbox: *Mailbox,
+    page: u32,
+    origin: []const u8,
+    name: []const u8,
+
+    fn hears(x: Listener, origin: []const u8, name: []const u8) bool {
+        return std.mem.eql(u8, x.name, name) and std.mem.eql(u8, x.origin, origin);
+    }
+};
 
 const startup_memory = 64 << 20;
 
@@ -140,17 +149,13 @@ pub fn revokeBlob(s: *Shared, url: []const u8) void {
 }
 
 fn revokeAllOf(s: *Shared, owner: *const Engine) void {
-    var is_done = false;
-    while (!is_done) {
-        var it = s.blobs.iterator();
-        is_done = while (it.next()) |x| {
-            if (x.value_ptr.owner != owner) continue;
-            const key = x.key_ptr.*;
-            const value = x.value_ptr.*;
-            s.blobs.removeByPtr(x.key_ptr);
-            s.freeBlob(key, value);
-            break false;
-        } else true;
+    var it = s.blobs.iterator();
+    while (it.next()) |x| {
+        if (x.value_ptr.owner != owner) continue;
+        const key = x.key_ptr.*;
+        const value = x.value_ptr.*;
+        s.blobs.removeByPtr(x.key_ptr);
+        s.freeBlob(key, value);
     }
 }
 
@@ -212,14 +217,14 @@ pub fn unlisten(s: *Shared, mailbox: *const Mailbox, page: u32, name: ?[]const u
 pub fn hasListeners(s: *Shared, except: *const Mailbox, origin: []const u8, name: []const u8) bool {
     s.lock();
     defer s.unlock();
-    for (s.listeners.items) |x| if (x.mailbox != except and std.mem.eql(u8, x.name, name) and std.mem.eql(u8, x.origin, origin)) return true;
+    for (s.listeners.items) |x| if (x.mailbox != except and x.hears(origin, name)) return true;
     return false;
 }
 
 pub fn listenerIn(s: *Shared, mailbox: *const Mailbox, origin: []const u8, name: []const u8) ?u32 {
     s.lock();
     defer s.unlock();
-    for (s.listeners.items) |x| if (x.mailbox == mailbox and std.mem.eql(u8, x.name, name) and std.mem.eql(u8, x.origin, origin)) return x.page;
+    for (s.listeners.items) |x| if (x.mailbox == mailbox and x.hears(origin, name)) return x.page;
     return null;
 }
 
@@ -231,7 +236,7 @@ pub fn broadcast(s: *Shared, from: *const Mailbox, origin: []const u8, name: []c
         s.lock();
         defer s.unlock();
         for (s.listeners.items) |x| {
-            if (x.mailbox == from or !std.mem.eql(u8, x.name, name) or !std.mem.eql(u8, x.origin, origin)) continue;
+            if (x.mailbox == from or !x.hears(origin, name)) continue;
             if (std.mem.findScalar(*Mailbox, targets.items, x.mailbox) != null) continue;
             try targets.append(arena.allocator(), x.mailbox);
             _ = x.mailbox.retain();

@@ -10,8 +10,6 @@ pub const Op = struct {
     padding: u32 = 0,
 };
 
-pub const Error = error{ InvalidRecord, OutOfMemory };
-
 pub const record_header = 12;
 const op_header = 13;
 const seed = 0x6273_6974_6501;

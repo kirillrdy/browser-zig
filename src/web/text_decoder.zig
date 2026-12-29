@@ -1,7 +1,9 @@
 const std = @import("std");
 const js = @import("../js/js.zig");
+const unicode = @import("../js/unicode.zig");
 const encodings = @import("encodings.zig");
 const b = @import("bind.zig");
+const window = @import("window.zig");
 const Allocator = std.mem.Allocator;
 const Vm = b.Vm;
 const Value = b.Value;
@@ -56,12 +58,6 @@ fn validPrefix(bytes: []const u8) usize {
     return n;
 }
 
-fn appendScalar(a: Allocator, out: *Units, c: u21) Allocator.Error!void {
-    if (c < 0x10000) return out.append(a, @intCast(c));
-    try out.append(a, @intCast(0xD800 + ((c - 0x10000) >> 10)));
-    try out.append(a, @intCast(0xDC00 + ((c - 0x10000) & 0x3FF)));
-}
-
 fn decodeUtf8(a: Allocator, out: *Units, bytes: []const u8) Allocator.Error!bool {
     var clean = true;
     var i: usize = 0;
@@ -75,7 +71,7 @@ fn decodeUtf8(a: Allocator, out: *Units, bytes: []const u8) Allocator.Error!bool
         const n = validPrefix(bytes[i..]);
         const wanted = utf8Length(lead);
         if (wanted > 1 and n == wanted) {
-            try appendScalar(a, out, std.unicode.utf8Decode(bytes[i..][0..n]) catch unreachable);
+            try unicode.appendCodePoint(a, out, std.unicode.utf8Decode(bytes[i..][0..n]) catch unreachable);
         } else {
             clean = false;
             try out.append(a, 0xFFFD);
@@ -184,12 +180,11 @@ fn decodeText(vm: *Vm, c: *const Call) Error!Value {
     if (!clean and is_fatal) return vm.throwType("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.", .{});
     const text = units.items[if (drops_mark and hasMark(units.items, encoding)) 1 else 0..];
 
-    const rest = try js.typed_array.newArray(vm, .uint8, @intCast(tail.len));
-    if (tail.len > 0) @memcpy(js.typed_array.bytesOf(.object(rest)).?[0..tail.len], tail);
-    return .object(try vm.newArray(&.{ try vm.newStringSlice(.{ .wide = text }), .object(rest), .boolean(units.items.len > 0) }));
+    const rest = try window.newBytes(vm, tail);
+    return .object(try vm.newArray(&.{ try vm.newStringSlice(.{ .wide = text }), rest, .boolean(units.items.len > 0) }));
 }
 
-pub const functions = [_]@import("window.zig").NativeEntry{
+pub const functions = [_]window.NativeEntry{
     .{ "textEncoding", .{}, textEncoding },
     .{ "decodeText", .{}, decodeText },
 };

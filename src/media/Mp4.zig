@@ -557,10 +557,12 @@ fn parseStsd(data: []const u8, track: *Track) Error!void {
     if (try r.int(u32) == 0) return;
     var entries: Children = .{ .rest = r.rest };
     const entry = try entries.next() orelse return error.InvalidMp4;
-    if (!track.is_audio and entry.kind == .vp09) {
-        if (entry.data.len < 78) return error.InvalidMp4;
+    if (!track.is_audio and entry.data.len >= 28) {
         track.width = std.mem.readInt(u16, entry.data[24..26], .big);
         track.height = std.mem.readInt(u16, entry.data[26..28], .big);
+    }
+    if (!track.is_audio and entry.kind == .vp09) {
+        if (entry.data.len < 78) return error.InvalidMp4;
         track.codec = .vp9;
         var children: Children = .{ .rest = entry.data[78..] };
         while (try children.next()) |c| if (c.kind == .vpcC and !try isSupportedVpcc(c.data)) {
@@ -591,8 +593,6 @@ fn parseStsd(data: []const u8, track: *Track) Error!void {
         };
     } else if (!track.is_audio and (entry.kind == .avc1 or entry.kind == .avc3)) {
         if (entry.data.len < 78) return error.InvalidMp4;
-        track.width = std.mem.readInt(u16, entry.data[24..26], .big);
-        track.height = std.mem.readInt(u16, entry.data[26..28], .big);
         var children: Children = .{ .rest = entry.data[78..] };
         while (try children.next()) |c| if (c.kind == .avcC) {
             track.codec = .h264;
@@ -615,10 +615,6 @@ fn parseStsd(data: []const u8, track: *Track) Error!void {
         };
     } else {
         track.codec = .other;
-        if (!track.is_audio and entry.data.len >= 28) {
-            track.width = std.mem.readInt(u16, entry.data[24..26], .big);
-            track.height = std.mem.readInt(u16, entry.data[26..28], .big);
-        }
     }
 }
 

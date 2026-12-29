@@ -130,7 +130,7 @@ fn work(t: *Thread) !void {
     if (t.is_stopping.load(.seq_cst)) return;
     try t.shared.register(t.mailbox);
     e.vm.enterNative();
-    const page = try Page.createDedicated(e, &t.context);
+    const page = try Page.createWorker(e, t.context.url, &t.context);
     t.page = page;
     e.enter(page);
     var job = t.job.?;

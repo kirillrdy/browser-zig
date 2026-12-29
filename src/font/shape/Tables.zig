@@ -11,7 +11,6 @@ const Tables = @This();
 
 arena: Allocator,
 sides: [2]Side,
-gdef: Table,
 classes: Table,
 attachments: Table,
 mark_sets: Table,
@@ -30,15 +29,15 @@ pub const Side = struct {
 
     fn init(arena: Allocator, table: Table, coordinates: *const [Variations.max_axes]f32) Allocator.Error!Side {
         if (table.u16At(0) != 1) return .{};
-        const list = table.from(table.u16At(8));
-        const lookups = try arena.alloc(?*const Lookup, if (table.u16At(8) == 0) 0 else @min(list.u16At(0), list.bytes.len / 2));
+        const list = child(table, 8);
+        const lookups = try arena.alloc(?*const Lookup, @min(list.u16At(0), list.bytes.len / 2));
         @memset(lookups, null);
         return .{
             .table = table,
-            .scripts = if (table.u16At(4) == 0) .{} else table.from(table.u16At(4)),
-            .features = if (table.u16At(6) == 0) .{} else table.from(table.u16At(6)),
+            .scripts = child(table, 4),
+            .features = child(table, 6),
             .list = list,
-            .substitutions = if (table.u16At(2) >= 1 and table.u32At(10) != 0) varied(table.from(table.u32At(10)), coordinates) else .{},
+            .substitutions = if (table.u16At(2) >= 1) varied(farChild(table, 10), coordinates) else .{},
             .lookups = lookups,
         };
     }
@@ -47,8 +46,7 @@ pub const Side = struct {
         for (0..@min(table.u32At(4), 1024)) |i| {
             const conditions = table.u32At(8 + i * 8);
             if (conditions != 0 and !allHold(table.from(conditions), coordinates)) continue;
-            const place = table.u32At(12 + i * 8);
-            return if (place == 0) .{} else table.from(place);
+            return farChild(table, 12 + i * 8);
         }
         return .{};
     }
@@ -69,27 +67,20 @@ pub const Side = struct {
     }
 
     pub fn script(s: *const Side, tag: u32) ?Table {
-        return tagged(s.scripts, s.scripts, 0, tag);
+        return tagged(s.scripts, 0, tag);
     }
 
-    fn tagged(from: Table, records: Table, at: usize, tag: u32) ?Table {
+    fn tagged(records: Table, at: usize, tag: u32) ?Table {
         for (0..records.u16At(at)) |i| {
             const place = at + 2 + i * 6;
             if (place + 6 > records.bytes.len) return null;
-            if (records.u32At(place) == tag) return from.from(records.u16At(place + 4));
+            if (records.u32At(place) == tag) return records.from(records.u16At(place + 4));
         }
         return null;
     }
 
-    pub fn hasLanguage(_: *const Side, found: ?Table, tag: u32) bool {
-        const t = found orelse return false;
-        return tagged(t, t, 2, tag) != null;
-    }
-
-    pub fn language(_: *const Side, found: ?Table, tag: u32) Table {
-        const t = found orelse return .{};
-        if (tag != 0) if (tagged(t, t, 2, tag)) |l| return l;
-        return if (t.u16At(0) == 0) .{} else t.from(t.u16At(0));
+    pub fn language(of: Table, tag: u32) ?Table {
+        return tagged(of, 2, tag);
     }
 
     pub fn featureTag(s: *const Side, index: u16) u32 {
@@ -249,6 +240,11 @@ pub fn child(t: Table, at: usize) Table {
     return if (place == 0) .{} else t.from(place);
 }
 
+fn farChild(t: Table, at: usize) Table {
+    const place = t.u32At(at);
+    return if (place == 0) .{} else t.from(place);
+}
+
 fn rangeOf(t: Table, count: usize, glyph: u32) ?Table {
     var low: usize = 0;
     var high = count;
@@ -301,11 +297,10 @@ pub fn init(arena: Allocator, gsub: Table, gpos: Table, gdef: Table, coordinates
     return .{
         .arena = arena,
         .sides = .{ try .init(arena, gsub, &coordinates), try .init(arena, gpos, &coordinates) },
-        .gdef = gdef,
-        .classes = if (known and gdef.u16At(4) != 0) gdef.from(gdef.u16At(4)) else .{},
-        .attachments = if (known and gdef.u16At(10) != 0) gdef.from(gdef.u16At(10)) else .{},
-        .mark_sets = if (known and minor >= 2 and gdef.u16At(12) != 0) gdef.from(gdef.u16At(12)) else .{},
-        .variations = .{ .store = if (known and minor >= 3 and gdef.u32At(14) != 0) gdef.from(gdef.u32At(14)) else .{}, .coordinates = coordinates },
+        .classes = if (known) child(gdef, 4) else .{},
+        .attachments = if (known) child(gdef, 10) else .{},
+        .mark_sets = if (known and minor >= 2) child(gdef, 12) else .{},
+        .variations = .{ .store = if (known and minor >= 3) farChild(gdef, 14) else .{}, .coordinates = coordinates },
     };
 }
 
@@ -324,8 +319,7 @@ pub fn propsOf(t: *const Tables, glyph: u32) u16 {
 
 pub fn inMarkSet(t: *const Tables, set: usize, glyph: u32) bool {
     if (t.mark_sets.u16At(0) != 1 or set >= t.mark_sets.u16At(2)) return false;
-    const place = t.mark_sets.u32At(4 + set * 4);
-    return place != 0 and coverage(t.mark_sets.from(place), glyph) != null;
+    return coverage(farChild(t.mark_sets, 4 + set * 4), glyph) != null;
 }
 
 pub fn cleanFlags(t: *const Tables, flags: u32) u32 {

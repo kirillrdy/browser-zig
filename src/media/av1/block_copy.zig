@@ -177,8 +177,7 @@ fn fit(f: *const Frame, p: Place, from_left: i32, from_top: i32, wide: u1) error
 }
 
 pub fn copy(picture: *const Picture, plane: u2, x: usize, y: usize, width: usize, height: usize, v: Vector, columns: usize, rows: usize) void {
-    const half_x: u1 = if (plane > 0) picture.half_x else 0;
-    const half_y: u1 = if (plane > 0) picture.half_y else 0;
+    const half_x, const half_y = picture.halves(plane);
     const p = &picture.planes[plane];
     const from_x = @as(i64, @intCast(x)) + (v.x >> (@as(u5, 3) + half_x));
     const from_y = @as(i64, @intCast(y)) + (v.y >> (@as(u5, 3) + half_y));

@@ -3,7 +3,6 @@ const Vm = @import("../Vm.zig");
 const Error = Vm.Error;
 const Call = Vm.Call;
 const Value = @import("../value.zig").Value;
-const Object = @import("../object.zig").Object;
 const numbers = @import("number.zig");
 const dates = @import("date.zig");
 const strings = @import("string.zig");
@@ -23,6 +22,11 @@ fn group(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+fn fractionDigits(vm: *Vm, options: Value, name: []const u8) Error!?u32 {
+    const v = try vm.getNamed(options, name);
+    return if (v == .undefined) null else @trunc(std.math.clamp(try vm.toInteger(v), 0, 100));
+}
+
 fn formatNumber(vm: *Vm, c: *const Call) Error!Value {
     const options = c.arg(1);
     const v = try vm.toNumeric(c.arg(0));
@@ -35,10 +39,8 @@ fn formatNumber(vm: *Vm, c: *const Call) Error!Value {
     var percent = false;
     var currency = false;
     if (options.isObject()) {
-        const a = try vm.getNamed(options, "minimumFractionDigits");
-        if (a != .undefined) minimum = @trunc(std.math.clamp(try vm.toInteger(a), 0, 100));
-        const b = try vm.getNamed(options, "maximumFractionDigits");
-        if (b != .undefined) maximum = @trunc(std.math.clamp(try vm.toInteger(b), 0, 100));
+        minimum = try fractionDigits(vm, options, "minimumFractionDigits");
+        maximum = try fractionDigits(vm, options, "maximumFractionDigits");
         const g = try vm.getNamed(options, "useGrouping");
         if (g != .undefined) grouping = g.truthy();
         const style = try vm.getNamed(options, "style");
@@ -66,13 +68,10 @@ fn formatNumber(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn localeNumber(vm: *Vm, c: *const Call) Error!Value {
-    const v = if (c.this.isObject() and c.this.asObject().class == .number) c.this.asObject().data.value else c.this;
+    const v = if (c.this.hasClass(.number)) c.this.asObject().data.value else c.this;
     if (!v.isNumber()) return vm.throwType("Number.prototype.toLocaleString requires that 'this' be a Number", .{});
     return formatNumber(vm, &.{ .this = .undefined, .args = &.{ v, c.arg(1) }, .callee = c.callee });
 }
-
-const month_names = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
-const day_names = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
 
 const Style = enum { none, numeric, @"2-digit", short, long, narrow };
 
@@ -85,12 +84,16 @@ fn styleOf(vm: *Vm, options: Value, name: []const u8) Error!Style {
     return std.meta.stringToEnum(Style, text) orelse .numeric;
 }
 
+fn writeNumber(gpa: std.mem.Allocator, out: *std.ArrayList(u8), n: i64, two_digits: bool) error{OutOfMemory}!void {
+    if (two_digits) try out.print(gpa, "{d:0>2}", .{@as(u64, @intCast(n))}) else try out.print(gpa, "{d}", .{n});
+}
+
 fn formatDate(vm: *Vm, c: *const Call) Error!Value {
     const options = c.arg(1);
     const defaults = c.native().magic;
     var t: f64 = undefined;
     const v = c.arg(0);
-    if (v.isObject() and v.asObject().class == .date) t = v.asObject().data.value.asNumber() else if (v == .undefined) t = @floor(if (vm.host.now_ms) |f| f(vm.host.context.?) else 0) else t = try vm.toNumber(v);
+    if (v.hasClass(.date)) t = v.asObject().data.value.asNumber() else if (v == .undefined) t = dates.now(vm) else t = try vm.toNumber(v);
     if (t != t) {
         if (defaults & 4 != 0) return try vm.newString("Invalid Date");
         return vm.throwRange("Invalid time value", .{});
@@ -117,13 +120,14 @@ fn formatDate(vm: *Vm, c: *const Call) Error!Value {
             const text = try vm.utf8(vm.gpa, s);
             defer vm.gpa.free(text);
             const kind: Style = if (std.mem.eql(u8, text, "short")) .numeric else if (std.mem.eql(u8, text, "medium")) .short else .long;
-            if (i == 0) date_style = kind else time_style = kind;
             if (i == 0) {
+                date_style = kind;
                 month = kind;
                 day = .numeric;
                 year = if (kind == .numeric) .@"2-digit" else .numeric;
                 if (std.mem.eql(u8, text, "full")) weekday = .long;
             } else {
+                time_style = kind;
                 hour = .numeric;
                 minute = .@"2-digit";
                 if (kind != .numeric) second = .@"2-digit";
@@ -147,31 +151,35 @@ fn formatDate(vm: *Vm, c: *const Call) Error!Value {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(vm.gpa);
     const gpa = vm.gpa;
+    const shown_year = if (year == .@"2-digit") @mod(f.year, 100) else f.year;
     const textual = month == .short or month == .long or month == .narrow;
-    if (weekday != .none) try out.appendSlice(gpa, if (weekday == .long) day_names[f.weekday] else day_names[f.weekday][0..if (weekday == .narrow) 1 else 3]);
+    if (weekday != .none) try out.appendSlice(gpa, if (weekday == .long) dates.day_names[f.weekday] else dates.day_names[f.weekday][0..if (weekday == .narrow) 1 else 3]);
     if (textual) {
         if (out.items.len > 0) try out.appendSlice(gpa, ", ");
-        try out.appendSlice(gpa, if (month == .long) month_names[f.month] else month_names[f.month][0..if (month == .narrow) 1 else 3]);
-        if (day != .none) if (day == .@"2-digit") try out.print(gpa, " {d:0>2}", .{f.day}) else try out.print(gpa, " {d}", .{f.day});
+        try out.appendSlice(gpa, if (month == .long) dates.month_names[f.month] else dates.month_names[f.month][0..if (month == .narrow) 1 else 3]);
+        if (day != .none) {
+            try out.append(gpa, ' ');
+            try writeNumber(gpa, &out, f.day, day == .@"2-digit");
+        }
         if (year != .none) {
             try out.appendSlice(gpa, if (day != .none) ", " else " ");
-            if (year == .@"2-digit") try out.print(gpa, "{d:0>2}", .{@as(u64, @intCast(@mod(f.year, 100)))}) else try out.print(gpa, "{d}", .{f.year});
+            try writeNumber(gpa, &out, shown_year, year == .@"2-digit");
         }
     } else {
         var first = true;
         if (month != .none) {
             if (out.items.len > 0) try out.appendSlice(gpa, ", ");
-            if (month == .@"2-digit") try out.print(gpa, "{d:0>2}", .{f.month + 1}) else try out.print(gpa, "{d}", .{f.month + 1});
+            try writeNumber(gpa, &out, f.month + 1, month == .@"2-digit");
             first = false;
         }
         if (day != .none) {
             if (!first) try out.append(gpa, '/') else if (out.items.len > 0) try out.append(gpa, ' ');
-            if (day == .@"2-digit") try out.print(gpa, "{d:0>2}", .{f.day}) else try out.print(gpa, "{d}", .{f.day});
+            try writeNumber(gpa, &out, f.day, day == .@"2-digit");
             first = false;
         }
         if (year != .none) {
             if (!first) try out.append(gpa, '/') else if (out.items.len > 0) try out.append(gpa, ' ');
-            if (year == .@"2-digit") try out.print(gpa, "{d:0>2}", .{@as(u64, @intCast(@mod(f.year, 100)))}) else try out.print(gpa, "{d}", .{f.year});
+            try writeNumber(gpa, &out, shown_year, year == .@"2-digit");
         }
     }
     if (hour != .none or minute != .none or second != .none) {
@@ -186,15 +194,15 @@ fn formatDate(vm: *Vm, c: *const Call) Error!Value {
         }
         if (hour != .none) {
             const h: u8 = if (twelve) (if (f.hour % 12 == 0) 12 else f.hour % 12) else f.hour;
-            if (hour == .@"2-digit" or !twelve) try out.print(gpa, "{d:0>2}", .{h}) else try out.print(gpa, "{d}", .{h});
+            try writeNumber(gpa, &out, h, hour == .@"2-digit" or !twelve);
         }
         if (minute != .none) {
             if (hour != .none) try out.append(gpa, ':');
-            if (hour != .none or second != .none) try out.print(gpa, "{d:0>2}", .{f.minute}) else try out.print(gpa, "{d}", .{f.minute});
+            try writeNumber(gpa, &out, f.minute, hour != .none or second != .none);
         }
         if (second != .none) {
             if (minute != .none) try out.append(gpa, ':');
-            if (minute != .none) try out.print(gpa, "{d:0>2}", .{f.second}) else try out.print(gpa, "{d}", .{f.second});
+            try writeNumber(gpa, &out, f.second, minute != .none);
         }
         if (hour != .none and twelve) try out.appendSlice(gpa, if (f.hour < 12) " AM" else " PM");
     }
@@ -202,8 +210,7 @@ fn formatDate(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn localeDate(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .date) return vm.throwType("this is not a Date object.", .{});
-    return formatDate(vm, &.{ .this = .undefined, .args = &.{ c.this, c.arg(1) }, .callee = c.callee });
+    return formatDate(vm, &.{ .this = .undefined, .args = &.{ .number(try dates.thisTime(vm, c)), c.arg(1) }, .callee = c.callee });
 }
 
 fn compare(vm: *Vm, c: *const Call) Error!Value {
@@ -253,19 +260,8 @@ fn load(vm: *Vm, c: *const Call) Error!Value {
     return n.captures[0];
 }
 
-fn replace(vm: *Vm, c: *const Call) Error!Value {
-    try vm.define(vm.realm.global, try vm.keyFrom("Intl"), c.arg(0), .method);
-    return .undefined;
-}
-
 pub fn install(vm: *Vm) Error!void {
-    const key = try vm.keyFrom("Intl");
-    const getter = try vm.newNative(key, load, .{});
-    const setter = try vm.newNative(key, replace, .{ .length = 1 });
-    try vm.defineAccessor(vm.realm.global, key, getter, setter, .{ .configurable = true });
+    try helpers.lazyGlobal(vm, "Intl", load, .undefined);
     try helpers.methods(vm, vm.realm.get(.number_prototype), &.{.{ "toLocaleString", localeNumber, 0 }});
-    inline for (.{ .{ "toLocaleString", 7 }, .{ "toLocaleDateString", 5 }, .{ "toLocaleTimeString", 6 } }) |m| {
-        const name = try vm.keyFrom(m[0]);
-        try vm.define(vm.realm.get(.date_prototype), name, .object(try vm.newNative(name, localeDate, .{ .magic = m[1] })), .method);
-    }
+    inline for (.{ .{ "toLocaleString", 7 }, .{ "toLocaleDateString", 5 }, .{ "toLocaleTimeString", 6 } }) |m| _ = try helpers.method(vm, vm.realm.get(.date_prototype), m[0], localeDate, 0, m[1]);
 }

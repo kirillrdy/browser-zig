@@ -7,7 +7,8 @@ const Program = @import("Program.zig");
 const Texture = @import("Texture.zig");
 const V = lane.V;
 const lanes = lane.count;
-const Mask = @Vector(lanes, bool);
+const Mask = Machine.Mask;
+const both = Machine.both;
 const Edges = @Vector(lanes, i64);
 const Color = @Vector(4, f32);
 
@@ -140,7 +141,12 @@ fn component(kind: u32, bytes: []const u8, normalized: bool) f32 {
     }
 }
 
-fn wholeComponent(kind: u32, bytes: []const u8) f32 {
+/// The bits of a whole number, signed or not.
+pub fn wholeBits(x: f64) u32 {
+    return @truncate(@as(u64, @bitCast(@as(i64, @intFromFloat(std.math.clamp(x, -2147483648, 4294967295))))));
+}
+
+pub fn wholeComponent(kind: u32, bytes: []const u8) f32 {
     const x: i32 = switch (kind) {
         0x1400 => @as(i8, @bitCast(bytes[0])),
         0x1401 => bytes[0],
@@ -168,7 +174,7 @@ fn fetch(d: *const Drawing, slot: usize, index: u64) [4]f32 {
     const is_whole = isOn(a.whole);
     var out: [4]f32 = .{ 0, 0, 0, if (is_whole) @bitCast(@as(i32, 1)) else 1 };
     if (!isOn(a.enabled)) {
-        for (&out, a.value) |*o, v| o.* = if (is_whole) @bitCast(@as(u32, @truncate(@as(u64, @bitCast(@as(i64, @intFromFloat(std.math.clamp(v, -2147483648, 4294967295)))))))) else @floatCast(v);
+        for (&out, a.value) |*o, v| o.* = if (is_whole) @bitCast(wholeBits(v)) else @floatCast(v);
         return out;
     }
     const kind: u32 = @intCast(int(a.type));
@@ -602,10 +608,6 @@ const Edge = struct {
         return @as(Edges, @splat(e.dx)) * (y - @as(Edges, @splat(e.y))) - @as(Edges, @splat(e.dy)) * (x - @as(Edges, @splat(e.x)));
     }
 };
-
-fn both(a: Mask, b: Mask) Mask {
-    return @select(bool, a, b, @as(Mask, @splat(false)));
-}
 
 fn compare(func: i32, a: V, b: V) Mask {
     return switch (func & 7) {

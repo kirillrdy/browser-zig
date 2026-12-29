@@ -11,6 +11,7 @@ const site_data = @import("site_data.zig");
 const serialize = @import("serialize.zig");
 const tabs = @import("tabs.zig");
 const url_parser = @import("url.zig");
+const window = @import("window.zig");
 const Thread = @import("threads/Thread.zig");
 const Vm = b.Vm;
 const Value = b.Value;
@@ -80,15 +81,17 @@ fn restore(e: *Engine, url: []const u8) Allocator.Error!void {
 }
 
 fn revive(e: *Engine, scope: []const u8, url: []const u8) Error!void {
-    const page = try Page.createWorker(e, url);
+    const page = try Page.createWorker(e, url, null);
     page.is_starting = true;
-    const kept = try e.gpa.dupe(u8, scope);
-    e.active.append(e.gpa, .{ .scope = kept, .page = page }) catch |err| {
-        e.gpa.free(kept);
-        return err;
-    };
+    try addActive(e, scope, page);
     try e.threads.shared.publishScopes(e.active.items);
     _ = try e.callback(try e.vm.getNamed(page.prelude, "revive"), .undefined, &.{try b.text(e.vm, scope)});
+}
+
+fn addActive(e: *Engine, scope: []const u8, page: *Page) Allocator.Error!void {
+    const kept = try e.gpa.dupe(u8, scope);
+    errdefer e.gpa.free(kept);
+    try e.active.append(e.gpa, .{ .scope = kept, .page = page });
 }
 
 pub fn send(e: *Engine, page: *Page, name: []const u8, argument: Value) Error!void {
@@ -116,11 +119,7 @@ pub fn deliver(e: *Engine, worker: *Page, id: u32) Error!void {
     const q = r.request;
     const headers = try vm.newArray(&.{});
     for (q.headers) |h| try headers.push(&vm.heap, .object(try vm.newArray(&.{ try b.text(vm, h.name), try b.text(vm, h.value) })));
-    const body: Value = if (q.body) |bytes| blk: {
-        const array = try js.typed_array.newArray(vm, .uint8, bytes.len);
-        @memcpy(js.typed_array.bytesOf(.object(array)).?[0..bytes.len], bytes);
-        break :blk .object(array);
-    } else .null;
+    const body: Value = if (q.body) |bytes| try window.newBytes(vm, bytes) else .null;
     const client: Value = if (r.client) |c| .int(@intCast(c)) else .int(0);
     _ = try e.callback(try vm.getNamed(worker.prelude, "handleFetch"), .undefined, &.{.object(try vm.newArray(&.{
         .int(@intCast(id)),
@@ -128,28 +127,13 @@ pub fn deliver(e: *Engine, worker: *Page, id: u32) Error!void {
         try b.text(vm, q.method),
         .object(headers),
         body,
-        try b.text(vm, switch (q.mode) {
-            .navigate => "navigate",
-            .cors => "cors",
-            .no_cors => "no-cors",
-            .same_origin => "same-origin",
-        }),
+        try dashed(vm, @tagName(q.mode)),
         try b.text(vm, if (q.destination == .empty) "" else @tagName(q.destination)),
-        try b.text(vm, switch (q.credentials) {
-            .include => "include",
-            .same_origin => "same-origin",
-            .omit => "omit",
-        }),
+        try dashed(vm, @tagName(q.credentials)),
         if (isNavigation(q)) .int(0) else client,
         if (q.is_navigation and q.destination == .document) client else .int(0),
         try b.text(vm, net.acceptOf(q.destination)),
-        try b.text(vm, switch (q.cache) {
-            .no_store => "no-store",
-            .no_cache => "no-cache",
-            .force_cache => "force-cache",
-            .only_if_cached => "only-if-cached",
-            inline else => |t| @tagName(t),
-        }),
+        try dashed(vm, @tagName(q.cache)),
     }))});
 }
 
@@ -198,7 +182,10 @@ fn accept(vm: *Vm, r: *Engine.Resource, result: Value, is_hidden: bool) Error!vo
     const headers = try a.dupe(u8, try b.string(vm, try vm.get(result, .int(3))));
     const kind = if (is_hidden) try vm.toUint32(try vm.get(result, .int(6))) else 0;
     const url = if (given.len == 0) own else given;
-    const is_redirect = status >= 301 and status <= 308 and status != 304 and status != 305 and status != 306;
+    const is_redirect = switch (status) {
+        301, 302, 303, 307, 308 => true,
+        else => false,
+    };
     if (is_redirect and kind == 0) if (net.headerOf(headers, "location")) |to| {
         const next = try url_parser.parse(a, to, url) orelse {
             r.failure = error.InvalidUrl;
@@ -263,9 +250,7 @@ pub fn left(page: *Page) Error!void {
 }
 
 fn pageAt(vm: *Vm, c: *const Call, i: usize) Error!?*Page {
-    const id = try vm.toUint32(c.arg(i));
-    for (b.engineOf(vm).pages.items) |p| if (p.id == id and !p.detached) return p;
-    return null;
+    return b.engineOf(vm).pageAt(try vm.toUint32(c.arg(i)));
 }
 
 fn pageId(vm: *Vm, _: *const Call) Error!Value {
@@ -290,7 +275,7 @@ fn setController(vm: *Vm, c: *const Call) Error!Value {
 fn spawn(vm: *Vm, c: *const Call) Error!Value {
     const e = b.engineOf(vm);
     const url = try b.string(vm, c.arg(0));
-    const page = try Page.createWorker(e, url);
+    const page = try Page.createWorker(e, url, null);
     try send(e, page, "boot", c.arg(1));
     return .int(@intCast(page.id));
 }
@@ -317,11 +302,7 @@ fn activate(vm: *Vm, c: *const Call) Error!Value {
         e.gpa.free(e.active.orderedRemove(i).scope);
         break;
     };
-    if (try pageAt(vm, c, 1)) |page| {
-        const kept = try e.gpa.dupe(u8, scope);
-        errdefer e.gpa.free(kept);
-        try e.active.append(e.gpa, .{ .scope = kept, .page = page });
-    }
+    if (try pageAt(vm, c, 1)) |page| try addActive(e, scope, page);
     try e.threads.shared.publishScopes(e.active.items);
     return .undefined;
 }
@@ -383,10 +364,8 @@ fn moduleSources(vm: *Vm, _: *const Call) Error!Value {
         const asked = r.request.url;
         const landed = r.response.?.url;
         const name = if (std.mem.eql(u8, asked, landed)) asked else try std.fmt.allocPrint(b.scratch(vm), "{s} {s}", .{ asked, landed });
-        const array = try js.typed_array.newArray(vm, .uint8, r.body().len);
         try list.push(&vm.heap, try b.text(vm, name));
-        try list.push(&vm.heap, .object(array));
-        @memcpy(js.typed_array.bytesOf(.object(array)).?[0..r.body().len], r.body());
+        try list.push(&vm.heap, try window.newBytes(vm, r.body()));
     }
     return .object(list);
 }
@@ -439,13 +418,17 @@ pub fn underscored(vm: *Vm, v: Value) Error![]const u8 {
     return text;
 }
 
-fn bytesAndType(vm: *Vm, bytes: []const u8, content_type: []const u8) Error!Value {
-    const array = try js.typed_array.newArray(vm, .uint8, bytes.len);
-    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..bytes.len], bytes);
-    return .object(try vm.newArray(&.{ .object(array), try b.text(vm, content_type) }));
+fn dashed(vm: *Vm, name: []const u8) Error!Value {
+    const text = try b.scratch(vm).dupe(u8, name);
+    std.mem.replaceScalar(u8, text, '_', '-');
+    return b.text(vm, text);
 }
 
-pub const functions = [_]@import("window.zig").NativeEntry{
+fn bytesAndType(vm: *Vm, bytes: []const u8, content_type: []const u8) Error!Value {
+    return .object(try vm.newArray(&.{ try window.newBytes(vm, bytes), try b.text(vm, content_type) }));
+}
+
+pub const functions = [_]window.NativeEntry{
     .{ "pageId", .{}, pageId },
     .{ "controller", .{}, controller },
     .{ "setController", .{}, setController },

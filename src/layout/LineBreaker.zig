@@ -11,6 +11,7 @@ const Inline = layout.Inline;
 const Origin = layout.Origin;
 const Floats = layout.Floats;
 const Extent = layout.Extent;
+const Builder = @import("Builder.zig");
 const columns = @import("columns.zig");
 const visual = @import("visual.zig");
 const sizes = @import("sizes.zig");
@@ -203,21 +204,25 @@ fn placeAbsolute(b: *LineBreaker, box: *Box, x: f32) Allocator.Error!void {
     box.static = null;
     box.x = x;
     box.y = b.y;
+    try b.boxFragment(box, .{ 0, 0 }, box.y);
+}
+
+fn boxFragment(b: *LineBreaker, box: *Box, size: [2]f32, baseline: f32) Allocator.Error!void {
     try b.done.append(b.l.scratch, .{
         .x = box.x,
-        .baseline = box.y,
-        .width = 0,
+        .baseline = baseline,
+        .width = size[0],
         .top = box.y,
-        .height = 0,
+        .height = size[1],
         .content = .{ .box = box },
         .origin = .{ .node = box.node.?, .style = box.style },
     });
 }
 
 fn wrapsAround(b: *const LineBreaker, box: *const Box) bool {
-    const parent = box.node.?.flatParent() orelse return b.block.white_space.wraps();
-    const computed: *const css.Computed = @ptrCast(@alignCast(parent.computed orelse return b.block.white_space.wraps()));
-    return computed.style.white_space.wraps();
+    const computed = if (box.node.?.flatParent()) |parent| Builder.computedOf(parent) else null;
+    const style = if (computed) |c| c.style else b.block;
+    return style.white_space.wraps();
 }
 
 fn placeFloat(b: *LineBreaker, box: *Box) Allocator.Error!void {
@@ -247,15 +252,7 @@ fn placeFloat(b: *LineBreaker, box: *Box) Allocator.Error!void {
         .top = y,
         .bottom = y + box.height + margins[0] + margins[2],
     });
-    try b.done.append(b.l.scratch, .{
-        .x = box.x,
-        .baseline = box.y,
-        .width = box.width,
-        .top = box.y,
-        .height = box.height,
-        .content = .{ .box = box },
-        .origin = .{ .node = box.node.?, .style = s },
-    });
+    try b.boxFragment(box, .{ box.width, box.height }, box.y);
     b.startLine();
 }
 
@@ -300,15 +297,13 @@ fn wordsOf(b: *LineBreaker, t: *Inline.Text, m: Layout.FontMetrics) Allocator.Er
         var lead: ?f32 = null;
         if (t.text[pos - 1] != '\n') {
             lead = try glyphs.advancePlain(pos);
-            if (glyphs.pos < pos) {
-                while (glyphs.pos < pos) {
-                    const glyph = try glyphs.next() orelse break;
-                    if (lead == null) lead = glyph.x - before;
-                    if (glyph.face == m.text.face or !measures_faces) continue;
-                    const other = Layout.faceMetrics(m.text, glyph.face, t.origin.style);
-                    above = @max(above, other.above);
-                    below = @max(below, other.below);
-                }
+            while (glyphs.pos < pos) {
+                const glyph = try glyphs.next() orelse break;
+                if (lead == null) lead = glyph.x - before;
+                if (glyph.face == m.text.face or !measures_faces) continue;
+                const other = Layout.faceMetrics(m.text, glyph.face, t.origin.style);
+                above = @max(above, other.above);
+                below = @max(below, other.below);
             }
         }
         try out.append(b.l.scratch, .{ .end = @intCast(pos), .can_break_after = can_break_after, .width = glyphs.x - before, .lead = lead orelse 0, .above = above, .below = below });
@@ -626,15 +621,7 @@ fn emit(b: *LineBreaker, pieces: []const Piece, left: f32, right: f32, baseline:
                 box.x = x + margins[3];
                 box.y = top + margins[0];
                 b.l.shift(box, b.width);
-                try b.done.append(arena, .{
-                    .x = box.x,
-                    .baseline = baseline,
-                    .width = box.width,
-                    .top = box.y,
-                    .height = box.height,
-                    .content = .{ .box = box },
-                    .origin = p.origin,
-                });
+                try b.boxFragment(box, .{ box.width, box.height }, baseline);
             },
         }
     }

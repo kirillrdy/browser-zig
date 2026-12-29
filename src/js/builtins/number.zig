@@ -23,7 +23,7 @@ fn constructor(vm: *Vm, c: *const Call) Error!Value {
 
 fn thisNumber(vm: *Vm, c: *const Call) Error!f64 {
     if (c.this.isNumber()) return c.this.asNumber();
-    if (c.this.isObject() and c.this.asObject().class == .number) return c.this.asObject().data.value.asNumber();
+    if (c.this.hasClass(.number)) return c.this.asObject().data.value.asNumber();
     return vm.throwType("Number.prototype method requires that 'this' be a Number", .{});
 }
 
@@ -115,15 +115,7 @@ pub fn fixed(gpa: std.mem.Allocator, d: f64, places: u32) error{OutOfMemory}![]u
     var x: Decimal = try .init(gpa, @abs(d));
     defer x.deinit(gpa);
     try x.round(gpa, x.point + @as(i32, @intCast(places)));
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    if (d < 0) try out.append(gpa, '-');
-    if (x.point <= 0) try out.append(gpa, '0') else for (0..@intCast(x.point)) |i| try out.append(gpa, x.digit(@intCast(i)));
-    if (places > 0) {
-        try out.append(gpa, '.');
-        for (0..places) |i| try out.append(gpa, x.digit(x.point + @as(i32, @intCast(i))));
-    }
-    return out.toOwnedSlice(gpa);
+    return fixedDigits(gpa, &x, d, x.point, places);
 }
 
 fn toFixed(vm: *Vm, c: *const Call) Error!Value {
@@ -254,8 +246,7 @@ fn parseInt(vm: *Vm, c: *const Call) Error!Value {
     }
     if (i == start) return .number(std.math.nan(f64));
     if (radix == 10 and d > 9007199254740991) {
-        const digits = text.sub(start, i);
-        d = number.parse(digits);
+        d = number.parse(text.sub(start, i));
     } else if (d > 9007199254740991 and @popCount(@as(u32, @intCast(radix))) == 1) d = exactPower(text.sub(start, i), @intCast(radix));
     return .number(if (negative) -d else d);
 }
@@ -300,7 +291,7 @@ fn bigIntConstructor(vm: *Vm, c: *const Call) Error!Value {
 
 fn thisBigInt(vm: *Vm, c: *const Call) Error!*BigInt {
     if (c.this.isBigInt()) return c.this.asBigInt();
-    if (c.this.isObject() and c.this.asObject().class == .bigint) return c.this.asObject().data.value.asBigInt();
+    if (c.this.hasClass(.bigint)) return c.this.asObject().data.value.asBigInt();
     return vm.throwType("BigInt.prototype method requires that 'this' be a BigInt", .{});
 }
 
@@ -557,37 +548,23 @@ pub fn install(vm: *Vm) Error!void {
     };
     for (constants) |k| try helpers.constant(vm, f, k[0], .number(k[1]));
     for ([_][]const u8{ "isFinite", "isNaN", "isInteger", "isSafeInteger" }, 0..) |name, i| {
-        const key = try vm.keyFrom(name);
-        try vm.define(f, key, .object(try vm.newNative(key, numberIs, .{ .length = 1, .magic = @intCast(i) })), .method);
-        if (i < 2) try vm.define(g, key, .object(try vm.newNative(key, globalIs, .{ .length = 1, .magic = @intCast(i) })), .method);
+        _ = try helpers.method(vm, f, name, numberIs, 1, @intCast(i));
+        if (i < 2) _ = try helpers.method(vm, g, name, globalIs, 1, @intCast(i));
     }
     try helpers.methods(vm, g, &.{ .{ "parseFloat", parseFloat, 1 }, .{ "parseInt", parseInt, 2 }, .{ "escape", escape, 1 }, .{ "unescape", unescape, 1 } });
     for ([_][]const u8{ "parseFloat", "parseInt" }) |name| try vm.define(f, try vm.keyFrom(name), try vm.getNamed(.object(g), name), .method);
-    inline for (.{ .{ "encodeURI", encode, 0 }, .{ "encodeURIComponent", encode, 1 }, .{ "decodeURI", decode, 0 }, .{ "decodeURIComponent", decode, 1 } }) |m| {
-        const key = try vm.keyFrom(m[0]);
-        try vm.define(g, key, .object(try vm.newNative(key, m[1], .{ .length = 1, .magic = m[2] })), .method);
-    }
+    inline for (.{ .{ "encodeURI", encode, 0 }, .{ "encodeURIComponent", encode, 1 }, .{ "decodeURI", decode, 0 }, .{ "decodeURIComponent", decode, 1 } }) |m| _ = try helpers.method(vm, g, m[0], m[1], 1, m[2]);
     const bp = vm.realm.get(.bigint_prototype);
     const b = try helpers.constructor(vm, "BigInt", bigIntConstructor, 1, bp);
     try helpers.methods(vm, bp, &.{ .{ "toString", bigIntToString, 0 }, .{ "valueOf", bigIntValueOf, 0 } });
-    const locale = try vm.keyFrom("toLocaleString");
-    try vm.define(bp, locale, .object(try vm.newNative(locale, bigIntToString, .{ .magic = 1 })), .method);
+    _ = try helpers.method(vm, bp, "toLocaleString", bigIntToString, 0, 1);
     try helpers.tag(vm, bp, "BigInt");
-    inline for (.{ "asUintN", "asIntN" }, 0..) |name, i| {
-        const key = try vm.keyFrom(name);
-        try vm.define(b, key, .object(try vm.newNative(key, bigIntTruncate, .{ .length = 2, .magic = i })), .method);
-    }
+    inline for (.{ "asUintN", "asIntN" }, 0..) |name, i| _ = try helpers.method(vm, b, name, bigIntTruncate, 2, i);
     const math = try vm.newObject();
     try vm.define(g, try vm.keyFrom("Math"), .object(math), .method);
     try helpers.tag(vm, math, "Math");
     inline for (.{ .{ "E", std.math.e }, .{ "LN10", std.math.ln10 }, .{ "LN2", std.math.ln2 }, .{ "LOG10E", 0.4342944819032518 }, .{ "LOG2E", 1.4426950408889634 }, .{ "PI", std.math.pi }, .{ "SQRT1_2", 0.7071067811865476 }, .{ "SQRT2", 1.4142135623730951 } }) |k| try helpers.constant(vm, math, k[0], .number(k[1]));
-    for (std.enums.values(Unary)) |u| {
-        const key = try vm.keyFrom(@tagName(u));
-        try vm.define(math, key, .object(try vm.newNative(key, unary, .{ .length = 1, .magic = @backingInt(u) })), .method);
-    }
-    inline for (.{ "min", "max" }, 0..) |name, i| {
-        const key = try vm.keyFrom(name);
-        try vm.define(math, key, .object(try vm.newNative(key, extreme, .{ .length = 2, .magic = i })), .method);
-    }
+    for (std.enums.values(Unary)) |u| _ = try helpers.method(vm, math, @tagName(u), unary, 1, @backingInt(u));
+    inline for (.{ "min", "max" }, 0..) |name, i| _ = try helpers.method(vm, math, name, extreme, 2, i);
     try helpers.methods(vm, math, &.{ .{ "atan2", atan2, 2 }, .{ "hypot", hypot, 2 }, .{ "imul", imul, 2 }, .{ "pow", pow, 2 }, .{ "random", random, 0 } });
 }

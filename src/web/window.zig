@@ -33,8 +33,7 @@ pub fn constructRect(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn thisPage(vm: *Vm, c: *const Call) *Page {
-    if (b.hostPointer(c.this, &b.window_class)) |p| return @ptrCast(@alignCast(p));
-    return b.pageOf(vm);
+    return b.hostFrom(Page, c.this, &b.window_class) orelse b.pageOf(vm);
 }
 
 const TimerKind = enum(u32) { setTimeout, setInterval, setImmediate };
@@ -152,9 +151,7 @@ fn relation(vm: *Vm, c: *const Call) Error!Value {
     switch (@as(Relation, @fromBackingInt(c.native().magic))) {
         .window, .self, .frames => {},
         .parent => page = page.parent orelse page,
-        .top => while (page.parent) |p| {
-            page = p;
-        },
+        .top => page = tabs.topOf(page),
         .frameElement => return if (page.parent != null and try links.mayTouch(viewer, page.parent.?)) b.wrapOptional(page.frame_element) else .null,
         .document => return b.wrap(page.document.root),
     }
@@ -229,9 +226,7 @@ fn reload(vm: *Vm, c: *const Call) Error!Value {
 fn pageOfHistory(vm: *Vm, history: Value) Error!*Page {
     const current = b.pageOf(vm);
     if (try hasHistory(vm, current, history)) return current;
-    var top = current;
-    while (top.parent) |parent| top = parent;
-    return try findHistory(vm, top, history) orelse vm.throwType("Illegal invocation", .{});
+    return try findHistory(vm, tabs.topOf(current), history) orelse vm.throwType("Illegal invocation", .{});
 }
 
 fn findHistory(vm: *Vm, page: *Page, history: Value) Error!?*Page {
@@ -334,10 +329,7 @@ fn revokeBlob(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn encodeUtf8(vm: *Vm, c: *const Call) Error!Value {
-    const string = try b.wellFormed(vm, c.arg(0));
-    const array = try js.typed_array.newArray(vm, .uint8, string.len);
-    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..string.len], string);
-    return .object(array);
+    return newBytes(vm, try b.wellFormed(vm, c.arg(0)));
 }
 
 fn decodeUtf8(vm: *Vm, c: *const Call) Error!Value {
@@ -351,9 +343,9 @@ fn randomBytes(vm: *Vm, c: *const Call) Error!Value {
     return c.arg(0);
 }
 
-fn newBytes(vm: *Vm, bytes: []const u8) Error!Value {
-    const array = try js.typed_array.newArray(vm, .uint8, @intCast(bytes.len));
-    if (bytes.len > 0) @memcpy(js.typed_array.bytesOf(.object(array)).?[0..bytes.len], bytes);
+pub fn newBytes(vm: *Vm, bytes: []const u8) Error!Value {
+    const array = try js.typed_array.newArray(vm, .uint8, bytes.len);
+    @memcpy(js.typed_array.bytesOf(.object(array)).?[0..bytes.len], bytes);
     return .object(array);
 }
 
@@ -432,7 +424,7 @@ fn ecVerify(_: *Vm, c: *const Call) Error!Value {
     if (signature.len != 64) return .false;
     const public = Ecdsa.PublicKey.fromSec1(key) catch return .false;
     Ecdsa.Signature.fromBytes(signature[0..64].*).verify(data, public) catch return .false;
-    return .boolean(true);
+    return .true;
 }
 
 fn ecPublic(vm: *Vm, c: *const Call) Error!Value {
@@ -464,12 +456,7 @@ fn ecGenerateP256(vm: *Vm, _: *const Call) Error!Value {
     var priv: [32]u8 = undefined;
     b.engineOf(vm).io.random(&priv);
     const pub_pt = P256.basePoint.mul(priv, .big) catch return vm.throwType("Key generation failed", .{});
-    const uncomp = pub_pt.toUncompressedSec1();
-    const array = try js.typed_array.newArray(vm, .uint8, 32 + 65);
-    const dst = js.typed_array.bytesOf(.object(array)).?;
-    @memcpy(dst[0..32], &priv);
-    @memcpy(dst[32..97], &uncomp);
-    return .object(array);
+    return newBytes(vm, &(priv ++ pub_pt.toUncompressedSec1()));
 }
 
 fn watchGeometry(vm: *Vm, c: *const Call) Error!Value {
@@ -515,7 +502,7 @@ fn postAcross(vm: *Vm, sender: *Page, page: *Page, data: Value, transfer: Value,
 }
 
 fn deliver(vm: *Vm, sender: *Page, page: *Page, data: Value, ports: Value) Error!void {
-    const origin = if (try url_parser.parse(b.scratch(vm), sender.ownUrl(), null)) |u| try u.origin(b.scratch(vm)) else "null";
+    const origin = try url_parser.originOf(b.scratch(vm), sender.ownUrl());
     const packet = try vm.newArray(&.{ data, try b.text(vm, origin), try links.windowOf(page, sender), ports });
     try page.engine.queueCallback(page, try vm.getNamed(page.prelude, "receive"), .object(packet));
 }
@@ -530,7 +517,7 @@ fn mayReceive(vm: *Vm, sender: *Page, page: *Page, wanted: []const u8) Error!boo
 }
 
 fn isLive(_: *Vm, c: *const Call) Error!Value {
-    const page: *Page = @ptrCast(@alignCast(b.hostPointer(c.arg(0), &b.window_class) orelse return .false));
+    const page = b.hostFrom(Page, c.arg(0), &b.window_class) orelse return .false;
     return .boolean(!page.detached);
 }
 
@@ -561,14 +548,12 @@ fn storageOf(vm: *Vm, c: *const Call) Error!Value {
 const named_class: js.object.HostClass = .{ .name = "WindowProperties", .get = namedElement };
 
 pub fn namedElements(vm: *Vm, page: *Page, parent: ?*Object) Error!*Object {
-    const o = try vm.newObjectWith(parent, .host);
-    o.data = .{ .host = .{ .class = &named_class, .ptr = page } };
-    return o;
+    return b.newHost(vm, parent, .host, &named_class, page);
 }
 
 fn namedElement(vm: *Vm, o: *Object, key: Value) Error!?Value {
     if (!key.isString()) return null;
-    const page: *Page = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const page = b.hostData(Page, o);
     if (!page.document.has_view) return null;
     const node = nodes.elementById(page.document, try b.string(vm, key)) orelse return null;
     return try b.wrap(node);
@@ -576,10 +561,10 @@ fn namedElement(vm: *Vm, o: *Object, key: Value) Error!?Value {
 
 pub const NativeEntry = struct { []const u8, js.Vm.NativeOptions, @import("../js/function.zig").NativeFn };
 
-fn installAll(vm: *Vm, o: *Object, list: []const NativeEntry) Error!void {
+pub fn installAll(vm: *Vm, o: *Object, list: []const NativeEntry) Error!void {
     for (list) |e| {
         const key = try vm.keyFrom(e[0]);
-        try vm.define(o, key, .object(try vm.newNative(key, e[2], e[1])), .{ .writable = true, .configurable = true, .enumerable = true });
+        try vm.define(o, key, .object(try vm.newNative(key, e[2], e[1])), .data);
     }
 }
 

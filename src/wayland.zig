@@ -195,9 +195,7 @@ pub const Window = struct {
     fn readClipboard(w: *Window, fd: posix.fd_t) !bool {
         const deadline = Io.Clock.awake.now(w.io).toMilliseconds() + clipboard_timeout_ms;
         while (w.clipboard.items.len < max_clipboard) {
-            const left = deadline - Io.Clock.awake.now(w.io).toMilliseconds();
-            var poll = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN }};
-            if (left <= 0 or try posix.poll(&poll, @intCast(left)) == 0) return false;
+            if (!try w.isReady(fd, posix.POLL.IN, deadline)) return false;
             try w.clipboard.ensureUnusedCapacity(w.gpa, 16 * 1024);
             const space = w.clipboard.unusedCapacitySlice();
             const rc = linux.read(fd, space.ptr, space.len);
@@ -215,9 +213,7 @@ pub const Window = struct {
         const deadline = Io.Clock.awake.now(w.io).toMilliseconds() + clipboard_timeout_ms;
         var rest: []const u8 = w.clipboard.items;
         while (rest.len > 0) {
-            const left = deadline - Io.Clock.awake.now(w.io).toMilliseconds();
-            var poll = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT }};
-            if (left <= 0 or try posix.poll(&poll, @intCast(left)) == 0) return;
+            if (!try w.isReady(fd, posix.POLL.OUT, deadline)) return;
             const rc = linux.write(fd, rest.ptr, @min(rest.len, 4096));
             switch (linux.errno(rc)) {
                 .SUCCESS => rest = rest[rc..],
@@ -225,6 +221,12 @@ pub const Window = struct {
                 else => return,
             }
         }
+    }
+
+    fn isReady(w: *Window, fd: posix.fd_t, events: i16, deadline: i64) !bool {
+        const left = deadline - Io.Clock.awake.now(w.io).toMilliseconds();
+        var poll = [_]posix.pollfd{.{ .fd = fd, .events = events }};
+        return left > 0 and try posix.poll(&poll, @intCast(left)) != 0;
     }
 
     pub fn acquire(w: *Window) !?*Buffer {
@@ -257,13 +259,10 @@ pub const Window = struct {
         const size: usize = @as(usize, stride) * height;
         if (size > std.math.maxInt(i32)) return error.WindowTooLarge;
         const fd = try posix.memfd_create("browser-frame", linux.MFD.CLOEXEC);
-        {
+        const memory = blk: {
             errdefer _ = linux.close(fd);
             if (linux.errno(linux.ftruncate(fd, @intCast(size))) != .SUCCESS) return error.OutOfMemory;
-        }
-        const memory = posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0) catch |err| {
-            _ = linux.close(fd);
-            return err;
+            break :blk try posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         };
         errdefer posix.munmap(memory);
         try w.out_fds.append(w.gpa, fd);

@@ -91,13 +91,9 @@ pub fn init(gpa: Allocator, io: Io, in: *Io.Reader, out: *Io.Writer, under: ?*Io
 
 pub fn start(h: *Http2) !void {
     try h.out.writeAll(preface);
-    var settings: [12]u8 = undefined;
-    std.mem.writeInt(u16, settings[0..2], 2, .big);
-    std.mem.writeInt(u32, settings[2..6], 0, .big);
-    std.mem.writeInt(u16, settings[6..8], 4, .big);
-    std.mem.writeInt(u32, settings[8..12], stream_window, .big);
-    try h.writeFrame(.settings, 0, 0, &settings);
-    try h.writeFrame(.window, 0, 0, &bigEndian(connection_window - default_window));
+    const settings = [_]u8{ 0, 2 } ++ bigEndian(0) ++ [_]u8{ 0, 4 } ++ bigEndian(stream_window);
+    try writeFrame(h.out, .settings, 0, 0, &settings);
+    try writeFrame(h.out, .window, 0, 0, &bigEndian(connection_window - default_window));
     try h.flush();
     h.reading = try h.io.concurrent(read, .{h});
 }
@@ -189,7 +185,7 @@ fn writeBlock(h: *Http2, id: u31, block: []const u8, is_last: bool) Io.Writer.Er
         const n = @min(rest.len, max_frame);
         var flags: u8 = if (n == rest.len) end_headers else 0;
         if (kind == .headers and is_last) flags |= end_stream;
-        try h.writeFrame(kind, flags, id, rest[0..n]);
+        try writeFrame(h.out, kind, flags, id, rest[0..n]);
         rest = rest[n..];
         kind = .continuation;
         if (rest.len == 0) break;
@@ -229,18 +225,18 @@ fn control(h: *Http2, kind: Kind, flags: u8, id: u31, payload: []const u8) void 
     defer h.writing.unlock(h.io);
     const old = h.io.swapCancelProtection(.blocked);
     defer _ = h.io.swapCancelProtection(old);
-    h.writeFrame(kind, flags, id, payload) catch return h.fail(error.ConnectionLost);
+    writeFrame(h.out, kind, flags, id, payload) catch return h.fail(error.ConnectionLost);
     h.flush() catch h.fail(error.ConnectionLost);
 }
 
-fn writeFrame(h: *Http2, kind: Kind, flags: u8, id: u31, payload: []const u8) Io.Writer.Error!void {
+fn writeFrame(out: *Io.Writer, kind: Kind, flags: u8, id: u31, payload: []const u8) Io.Writer.Error!void {
     var head: [9]u8 = undefined;
     std.mem.writeInt(u24, head[0..3], @intCast(payload.len), .big);
     head[3] = @backingInt(kind);
     head[4] = flags;
     std.mem.writeInt(u32, head[5..9], id, .big);
-    try h.out.writeAll(&head);
-    try h.out.writeAll(payload);
+    try out.writeAll(&head);
+    try out.writeAll(payload);
 }
 
 fn flush(h: *Http2) Io.Writer.Error!void {
@@ -249,9 +245,7 @@ fn flush(h: *Http2) Io.Writer.Error!void {
 }
 
 fn bigEndian(value: u32) [4]u8 {
-    var bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &bytes, value, .big);
-    return bytes;
+    return std.mem.toBytes(std.mem.nativeToBig(u32, value));
 }
 
 fn fail(h: *Http2, err: Error) void {
@@ -449,13 +443,7 @@ const Peer = struct {
     canceled: *std.atomic.Value(u32),
 
     fn frame(p: Peer, kind: Kind, flags: u8, id: u31, payload: []const u8) !void {
-        var head: [9]u8 = undefined;
-        std.mem.writeInt(u24, head[0..3], @intCast(payload.len), .big);
-        head[3] = @backingInt(kind);
-        head[4] = flags;
-        std.mem.writeInt(u32, head[5..9], id, .big);
-        try p.out.writeAll(&head);
-        try p.out.writeAll(payload);
+        try writeFrame(p.out, kind, flags, id, payload);
         try p.out.flush();
     }
 

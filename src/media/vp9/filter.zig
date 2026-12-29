@@ -1,4 +1,5 @@
 const std = @import("std");
+const transpose = @import("../transpose.zig").transpose;
 
 pub const Limits = struct {
     inside: u8,
@@ -94,7 +95,7 @@ pub fn vertical(comptime taps: usize, at: [*]u8, stride: usize, limits: Limits) 
     inline for (0..n / 8) |part| {
         var rows: [8]@Vector(8, u8) = undefined;
         for (&rows, 0..) |*row, r| row.* = first[r * stride + part * 8 ..][0..8].*;
-        for (transpose(rows), p[part * 8 ..][0..8]) |v, *to| to.* = v;
+        for (transpose(u8, 8, rows), p[part * 8 ..][0..8]) |v, *to| to.* = v;
     }
     const before = p;
     smooth(taps, &p, limits);
@@ -104,20 +105,7 @@ pub fn vertical(comptime taps: usize, at: [*]u8, stride: usize, limits: Limits) 
         if (changed) {
             var columns: [8]@Vector(8, u8) = undefined;
             for (&columns, p[part * 8 ..][0..8]) |*c, v| c.* = @intCast(v);
-            for (transpose(columns), 0..) |row, r| first[r * stride + part * 8 ..][0..8].* = row;
+            for (transpose(u8, 8, columns), 0..) |row, r| first[r * stride + part * 8 ..][0..8].* = row;
         }
     }
-}
-
-inline fn transpose(in: [8]@Vector(8, u8)) [8]@Vector(8, u8) {
-    var a = in;
-    inline for (0..3) |_| {
-        var b: [8]@Vector(8, u8) = undefined;
-        inline for (0..4) |i| {
-            b[2 * i] = @shuffle(u8, a[i], a[i + 4], [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
-            b[2 * i + 1] = @shuffle(u8, a[i], a[i + 4], [8]i32{ 4, ~@as(i32, 4), 5, ~@as(i32, 5), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
-        }
-        a = b;
-    }
-    return a;
 }

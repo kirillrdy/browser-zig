@@ -109,16 +109,16 @@ fn page(b: *const Browser) ?*Page {
 }
 
 pub fn openUrl(b: *Browser, url: []const u8) !void {
-    const t = try b.addTab(b.tabs.items.len) orelse return;
+    const t = try b.addTab() orelse return;
     try t.navigate(.{ .url = url }, .push);
     if (b.tabs.items.len == 1) try b.activate(0);
 }
 
-fn addTab(b: *Browser, at: usize) !?*Tab {
+fn addTab(b: *Browser) !?*Tab {
     if (b.engine.tabs.list.items.len >= contexts.max_tabs) return null;
     const core = try contexts.create(b.engine, b.viewport(1), b.scale(1));
     core.is_new = false;
-    return try b.insert(core, at);
+    return try b.insert(core, b.tabs.items.len);
 }
 
 fn insert(b: *Browser, core: *contexts.Tab, at: usize) !*Tab {
@@ -135,7 +135,7 @@ fn insert(b: *Browser, core: *contexts.Tab, at: usize) !*Tab {
 }
 
 fn newTab(b: *Browser) !void {
-    const t = try b.addTab(b.tabs.items.len) orelse return;
+    const t = try b.addTab() orelse return;
     t.address_focused = true;
     try t.navigate(.{ .url = "about:home" }, .push);
     try b.activate(b.tabs.items.len - 1);
@@ -143,13 +143,13 @@ fn newTab(b: *Browser) !void {
 
 fn reopenTab(b: *Browser) !void {
     if (b.closed.items.len == 0) return;
-    const t = try b.addTab(b.tabs.items.len) orelse return;
+    const t = try b.addTab() orelse return;
     const c = b.closed.pop().?;
     t.history = c.history;
     t.history_index = c.index;
     t.core.history_length = c.history.items.len;
     t.zoom = c.zoom;
-    b.size(t);
+    try b.size(t);
     try t.travelTo(c.index);
     try b.activate(b.tabs.items.len - 1);
 }
@@ -207,12 +207,16 @@ fn show(b: *Browser, i: usize) !void {
     b.mouse_down = null;
     b.needs_paint = true;
     try contexts.activate(b.engine, t.core);
-    b.size(t);
-    if (t.core.page) |p| try p.setViewport(t.core.viewport);
-    t.input.modifiers = .{ .shift = b.modifiers.shift, .ctrl = b.modifiers.ctrl, .alt = b.modifiers.alt, .meta = b.modifiers.command };
+    try b.size(t);
+    b.passModifiers(t);
     try t.input.unpause();
     b.strip.reveal(i);
     if (b.mouse) |p| try b.pointerMoved(p) else try b.updateHover();
+}
+
+fn passModifiers(b: *const Browser, t: *Tab) void {
+    const m = b.modifiers;
+    t.input.modifiers = .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt, .meta = m.command };
 }
 
 fn cycle(b: *Browser, forward: bool) !void {
@@ -357,7 +361,7 @@ fn handle(b: *Browser, event: platform.Event) !void {
         },
         .modifiers => |m| {
             b.modifiers = m;
-            t.input.modifiers = .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt, .meta = m.command };
+            b.passModifiers(t);
         },
         .keyboard_leave => b.repeat = null,
         .repeat_info => |info| {
@@ -383,10 +387,11 @@ fn scrolled(b: *Browser, t: *Tab, distance: f32) !void {
     }
 }
 
-fn size(b: *Browser, t: *Tab) void {
+fn size(b: *Browser, t: *Tab) !void {
     t.core.viewport = b.viewport(t.zoom);
     t.core.pixel_ratio = b.scale(t.zoom);
     if (t.core.is_visible) b.engine.pixel_ratio = t.core.pixel_ratio;
+    if (t.core.page) |p| try p.setViewport(t.core.viewport);
 }
 
 fn resized(b: *Browser) !void {
@@ -394,8 +399,7 @@ fn resized(b: *Browser) !void {
     b.sizeStrip();
     const t = b.current() orelse return;
     b.strip.reveal(b.active);
-    b.size(t);
-    if (t.core.page) |p| try p.setViewport(t.core.viewport);
+    try b.size(t);
     if (t.core.next) |p| try p.setViewport(t.core.viewport);
 }
 
@@ -409,8 +413,7 @@ fn adopt(b: *Browser) !void {
         for (b.tabs.items) |from| if (from.core.id == core.placed_by) {
             t.zoom = from.zoom;
         };
-        b.size(t);
-        if (core.page) |p| try p.setViewport(core.viewport);
+        try b.size(t);
     }
 }
 
@@ -805,6 +808,7 @@ fn singleLine(gpa: Allocator, text: []const u8) ![]u8 {
 
 fn paint(b: *Browser, buffer: *platform.Buffer, everything: Canvas.Rect, iframe_only: bool) !void {
     var canvas: Canvas = .init(buffer.pixels(), buffer.width, buffer.height);
+    const is_whole = std.meta.eql(everything, canvas.clip);
     if (!iframe_only) b.video_area = .empty;
     const ui: Ui = .{ .canvas = &canvas, .lib = b.lib, .scale = @floatFromInt(b.window.scale) };
     const width: f32 = @floatFromInt(b.window.width);
@@ -856,7 +860,7 @@ fn paint(b: *Browser, buffer: *platform.Buffer, everything: Canvas.Rect, iframe_
 
     if (iframe_only) return;
 
-    const paint_chrome = buffer.chrome_content != b.chrome_content or !std.meta.eql(everything, Canvas.Rect{ .left = 0, .top = 0, .right = @intCast(buffer.width), .bottom = @intCast(buffer.height) });
+    const paint_chrome = buffer.chrome_content != b.chrome_content or !is_whole;
     if (paint_chrome) {
         ui.fill(width - scrollbar_width, chrome_height, scrollbar_width, height, .rgb(0xf0f0f0));
         if (b.thumb()) |bar| ui.fill(width - scrollbar_width + 2, bar[0], scrollbar_width - 4, bar[1], .rgb(0xa0a0a0));
@@ -892,8 +896,7 @@ fn paintNotice(b: *Browser, ui: Ui, width: f32) !void {
     const text_width = @min(try ui.textWidth(notice.text), width - 40);
     const x = std.math.clamp(at[0] * t.zoom, 4, @max(4, width - text_width - 32));
     const y = @max(chrome_height + 4, chrome_height + at[1] * t.zoom + 6);
-    ui.fill(x, y, text_width + 18, 28, .rgb(0x888888));
-    ui.fill(x + 1, y + 1, text_width + 16, 26, .white);
+    ui.box(x, y, text_width + 18, 28, .rgb(0x888888), .white);
     const saved = ui.canvas.clip;
     defer ui.canvas.clip = saved;
     ui.canvas.clip = ui.rect(x + 1, y + 1, text_width + 12, 26).intersect(saved);
@@ -908,8 +911,7 @@ fn paintBar(b: *Browser, ui: Ui, t: *const Tab, width: f32) !void {
     const site = (if (t.page()) |p| try site_data.siteName(a, p) else null) orelse "";
     if (t.clearing == .done) return ui.text(12, y + 23, try std.fmt.allocPrint(a, "Cleared the cookies and saved data of {s}", .{site}), .rgb(0x222222));
     for (bar_buttons) |x| {
-        ui.fill(x[0], y + 6, bar_button_width, 23, .rgb(0xaaaaaa));
-        ui.fill(x[0] + 1, y + 7, bar_button_width - 2, 21, .rgb(0xf4f4f4));
+        ui.box(x[0], y + 6, bar_button_width, 23, .rgb(0xaaaaaa), .rgb(0xf4f4f4));
         try ui.text(x[0] + (bar_button_width - try ui.textWidth(x[1])) / 2, y + 23, x[1], .rgb(0x222222));
     }
     try ui.text(152, y + 23, try std.fmt.allocPrint(a, "Clear the cookies and saved data of {s}?", .{site}), .rgb(0x222222));
@@ -921,8 +923,7 @@ fn paintMenu(b: *Browser, ui: Ui) !void {
     const select = b.current().?.input.menu.?;
     const list = try Input.options(a, select);
     const selected = forms.selectedOption(select);
-    ui.fill(area.x, area.y, area.width, area.height, .rgb(0x888888));
-    ui.fill(area.x + 1, area.y + 1, area.width - 2, area.height - 2, .white);
+    ui.box(area.x, area.y, area.width, area.height, .rgb(0x888888), .white);
     const saved = ui.canvas.clip;
     defer ui.canvas.clip = saved;
     ui.canvas.clip = ui.rect(area.x + 1, area.y + 1, area.width - 2, area.height - 2).intersect(saved);
@@ -930,9 +931,7 @@ fn paintMenu(b: *Browser, ui: Ui) !void {
         const y = area.y + 1 + @as(f32, @floatFromInt(i)) * menu_row;
         const hovered = if (b.mouse) |p| p[0] >= area.x and p[0] < area.x + area.width and p[1] >= y and p[1] < y + menu_row else false;
         if (hovered or n == selected) ui.fill(area.x, y, area.width, menu_row, .rgb(if (hovered) 0xcfe2ff else 0xe8e8e8));
-        var label: std.ArrayList(u8) = .empty;
-        try n.appendTextContent(a, &label);
-        try ui.text(area.x + 6, y + 16, std.mem.trim(u8, label.items, " \t\r\n"), .rgb(if (forms.isDisabled(n)) 0x999999 else 0x222222));
+        try ui.text(area.x + 6, y + 16, try forms.optionText(a, n), .rgb(if (n.isDisabled()) 0x999999 else 0x222222));
     }
 }
 
@@ -940,8 +939,7 @@ fn paintAddress(b: *Browser, ui: Ui, t: *const Tab, x: f32, width: f32) !void {
     if (width < 30) return;
     const y = TabStrip.height + 6;
     const height = toolbar_height - 13;
-    ui.fill(x, y, width, height, if (t.address_focused) .rgb(0x4a80d0) else .rgb(0xb8b8b8));
-    ui.fill(x + 1, y + 1, width - 2, height - 2, .white);
+    ui.box(x, y, width, height, .rgb(if (t.address_focused) 0x4a80d0 else 0xb8b8b8), .white);
     const saved = ui.canvas.clip;
     defer ui.canvas.clip = saved;
     ui.canvas.clip = ui.rect(x + 1, y + 1, width - 2, height - 2).intersect(saved);

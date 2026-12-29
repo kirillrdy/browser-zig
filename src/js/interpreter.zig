@@ -961,9 +961,7 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
             .generator_return => {
                 if (single) unreachable;
                 frame.pc = @intCast(pc);
-                frame.generator.?.return_value = regs[i.a];
-                vm.exception = .generator_return;
-                return error.JsException;
+                return returnFromGenerator(vm, frame.generator.?, regs[i.a]);
             },
             .yield_star_result => {
                 frame.pc = @intCast(pc);
@@ -978,11 +976,7 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
                     regs[i.a + 1] = value;
                     if (!done) continue;
                 }
-                if (mode >= 2) {
-                    frame.generator.?.return_value = value;
-                    vm.exception = .generator_return;
-                    return error.JsException;
-                }
+                if (mode >= 2) return returnFromGenerator(vm, frame.generator.?, value);
                 pc = @intCast(@as(i64, @intCast(pc)) + i.bc());
             },
             .yield_star => {
@@ -1017,11 +1011,7 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
                 var result: Value = undefined;
                 if (base[1].isInt()) {
                     if (mode == .throw) return vm.throw(received);
-                    if (mode == .return_) {
-                        g.return_value = received;
-                        vm.exception = .generator_return;
-                        return error.JsException;
-                    }
+                    if (mode == .return_) return returnFromGenerator(vm, g, received);
                     const v = try iteratorStep(vm, base) orelse {
                         regs[i.a] = .undefined;
                         i = fetch(single, instructions, pc);
@@ -1040,22 +1030,14 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
                             result = try vm.call(f, base[0], &.{received});
                         },
                         .return_ => {
-                            const f = try vm.getMethod(base[0], vm.name(.@"return")) orelse {
-                                g.return_value = received;
-                                vm.exception = .generator_return;
-                                return error.JsException;
-                            };
+                            const f = try vm.getMethod(base[0], vm.name(.@"return")) orelse return returnFromGenerator(vm, g, received);
                             result = try vm.call(f, base[0], &.{received});
                         },
                     }
                     if (!result.isObject()) return vm.throwType("Iterator result is not an object", .{});
                     if ((try vm.get(result, vm.name(.done))).truthy()) {
                         const v = try vm.get(result, vm.name(.value));
-                        if (mode == .return_) {
-                            g.return_value = v;
-                            vm.exception = .generator_return;
-                            return error.JsException;
-                        }
+                        if (mode == .return_) return returnFromGenerator(vm, g, v);
                         regs[i.a] = v;
                         i = fetch(single, instructions, pc);
                         pc += 1;
@@ -1090,7 +1072,6 @@ fn execute(comptime single: bool, vm: *Vm) Error!Value {
                 regs[i.a] = try importCall(vm, frame.closure, regs[i.b]);
             },
             .import_meta => regs[i.a] = if (vm.host.import_meta) |f| try f(vm.host.context.?, vm, frame.closure.module.?) else .undefined,
-            .get_upvalue_checked, .set_upvalue_checked, .init_upvalue => unreachable,
         }
     }
 }
@@ -1246,9 +1227,7 @@ fn getGlobal(vm: *Vm, cache: *bytecode.Cache, quiet: bool) Error!Value {
     };
     if (!try vm.hasProperty(r.global, cache.key)) {
         if (quiet) return .undefined;
-        const text = try vm.describeKey(cache.key);
-        defer vm.gpa.free(text);
-        return vm.throwError(.reference_error, "{s} is not defined", .{text});
+        return vm.throwKeyError(.reference_error, "{s} is not defined", cache.key);
     }
     return try vm.getFrom(r.global, cache.key, r.this);
 }
@@ -1269,22 +1248,13 @@ fn setGlobal(vm: *Vm, cache: *bytecode.Cache, value: Value, strict: bool) Error!
         cache.* = .{ .key = key, .holder = r.global, .shape = r.global.shape, .slot = e.slot, .epoch = r.global_epoch };
         return;
     };
-    if (strict and !try vm.hasProperty(r.global, key)) {
-        const text = try vm.describeKey(key);
-        defer vm.gpa.free(text);
-        return vm.throwError(.reference_error, "{s} is not defined", .{text});
-    }
+    if (strict and !try vm.hasProperty(r.global, key)) return vm.throwKeyError(.reference_error, "{s} is not defined", key);
     return try vm.setProperty(.object(r.global), key, value, strict);
 }
 
 fn declareGlobal(vm: *Vm, key: Value, kind: u8, value: Value) Error!void {
     const r = vm.realm;
-    const lexical = r.lexicals.shape.find(key) != null;
-    if (lexical) {
-        const text = try vm.describeKey(key);
-        defer vm.gpa.free(text);
-        return vm.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{text});
-    }
+    if (r.lexicals.shape.find(key) != null) return vm.throwKeyError(.syntax_error, "Identifier '{s}' has already been declared", key);
     switch (kind) {
         0 => if (!try vm.hasOwn(r.global, key)) try vm.define(r.global, key, .undefined, .{ .writable = true, .enumerable = true }),
         1, 2 => {
@@ -1421,7 +1391,7 @@ fn bitwiseSlow(vm: *Vm, comptime op: bytecode.Op, a: Value, b: Value) Error!Valu
     const y = try vm.toNumeric(b);
     if (x.isBigInt() or y.isBigInt()) {
         if (op == .ushr) return vm.throwType("BigInts have no unsigned right shift, use >> instead", .{});
-        return arithmetic(vm, @field(BigInt.Op, @tagName(if (op == .ushr) .shr else op)), x, y);
+        return arithmetic(vm, @field(BigInt.Op, @tagName(op)), x, y);
     }
     return bitwise(op, number.toInt32(x.asNumber()), number.toInt32(y.asNumber()));
 }
@@ -1554,6 +1524,13 @@ pub fn createArguments(vm: *Vm, frame: *Vm.Frame) Error!*Object {
         try vm.defineAccessor(o, vm.name(.callee), thrower, thrower, .constant);
     } else try o.addProperty(&vm.heap, vm.name(.callee), .object(frame.callee), .method);
     return o;
+}
+
+/// Unwinds the frame of `g` as an exception does, so that `finally` blocks run.
+fn returnFromGenerator(vm: *Vm, g: *generator.Generator, value: Value) Error {
+    g.return_value = value;
+    vm.exception = .generator_return;
+    return error.JsException;
 }
 
 fn getIterator(vm: *Vm, out: [*]Value, source: Value, is_async: bool) Error!void {

@@ -2,13 +2,10 @@ const std = @import("std");
 const Vm = @import("../js/Vm.zig");
 const code = @import("code.zig");
 const Instruction = code.Instruction;
-const Numeric = code.Numeric;
 const numeric = @import("numeric.zig");
 const store = @import("store.zig");
 const Function = store.Function;
-const Instance = store.Instance;
 const Memory = store.Memory;
-const Module = @import("Module.zig");
 const convert = @import("convert.zig");
 
 pub const Trap = numeric.Trap || error{ Unreachable, OutOfBounds, TableOutOfBounds, ElementOutOfBounds, DataOutOfBounds, BadIndirectCall, StackOverflow };

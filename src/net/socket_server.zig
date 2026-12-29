@@ -15,7 +15,6 @@ accepting: ?Io.Future(void) = null,
 mutex: Io.Mutex = .init,
 last_buffer: [400]u8 = undefined,
 last_len: usize = 0,
-attempts: u32 = 0,
 
 pub fn start(s: *Server, gpa: Allocator, io: Io, root: []const u8, listen_port: u16) !void {
     s.* = .{ .gpa = gpa, .io = io, .root = root, .server = try (try Io.net.IpAddress.parse("127.0.0.1", listen_port)).listen(io, .{ .reuse_address = true }) };

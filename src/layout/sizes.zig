@@ -16,6 +16,21 @@ pub fn snapUp(v: f32) f32 {
     return @ceil(v * 64) / 64;
 }
 
+pub fn sum(values: []const f32) f32 {
+    var total: f32 = 0;
+    for (values) |v| total += v;
+    return total;
+}
+
+pub fn gapsBetween(gap: f32, count: usize) f32 {
+    return gap * @as(f32, @floatFromInt(count -| 1));
+}
+
+/// How much the tracks from `first` take, with the gaps between them.
+pub fn spanOf(tracks: []const f32, first: usize, count: usize, gap: f32) f32 {
+    return sum(tracks[first..][0..count]) + gapsBetween(gap, count);
+}
+
 pub const Distribution = struct {
     start: f32,
     between: f32,
@@ -53,6 +68,12 @@ pub const Edges = struct {
     }
 };
 
+pub fn borderWidths(s: *const Style) [4]f32 {
+    var v: [4]f32 = undefined;
+    for (&v, s.border) |*w, b| w.* = b.used();
+    return v;
+}
+
 pub fn usedMargins(s: *const Style, container_width: f32) [4]f32 {
     var v: [4]f32 = undefined;
     for (&v, s.margin) |*m, margin| m.* = snap(margin.resolve(container_width));
@@ -66,6 +87,11 @@ pub fn isPercent(l: css.Length) bool {
 pub fn contentWidth(s: *const Style, value: css.Length, container_width: f32, edges: Edges) ?f32 {
     const w = snap(value.resolveOrNull(container_width) orelse return null);
     return @max(0, if (s.border_box) w - edges.horizontal() else w);
+}
+
+/// The width that is the same in every container, if there is one.
+pub fn definiteWidth(s: *const Style, value: css.Length, edges: Edges) ?f32 {
+    return if (isPercent(value)) null else contentWidth(s, value, 0, edges);
 }
 
 pub fn contentHeight(s: *const Style, value: css.Length, edges: Edges) ?f32 {

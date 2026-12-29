@@ -5,7 +5,6 @@ const Header = std.http.Header;
 const HostName = Io.net.HostName;
 const Connection = @import("Connection.zig");
 const Http2 = @import("Http2.zig");
-const Tls = @import("Tls.zig");
 const Cache = @import("Cache.zig");
 
 const Pool = @This();
@@ -44,15 +43,17 @@ const Host = struct {
     name: HostName,
     port: u16,
     shared: ?*Shared = null,
-    idle: std.ArrayList(*Link) = .empty,
+    idle: std.ArrayList(Idle) = .empty,
     is_http1: bool = false,
     connecting: bool = false,
     attempts: u32 = 0,
     failure: ?anyerror = null,
 };
 
+const Idle = struct { link: *Connection, since: Io.Timestamp };
+
 const Shared = struct {
-    link: *Link,
+    link: *Connection,
     http2: Http2,
     refs: u32 = 1,
     retired: bool,
@@ -66,7 +67,7 @@ const Shared = struct {
 
 const Lease = union(enum) {
     shared: *Shared,
-    own: struct { link: *Link, reused: bool },
+    own: struct { link: *Connection, reused: bool },
 };
 
 pub fn init(gpa: Allocator, io: Io) Pool {
@@ -78,7 +79,7 @@ pub fn deinit(p: *Pool) void {
     while (it.next()) |entry| {
         const host = entry.value_ptr.*;
         if (host.shared) |s| s.destroy(p.gpa);
-        for (host.idle.items) |link| link.close();
+        for (host.idle.items) |x| x.link.close();
         host.idle.deinit(p.gpa);
         p.gpa.destroy(host);
         p.gpa.free(entry.key_ptr.*);
@@ -106,7 +107,7 @@ pub fn send(p: *Pool, arena: Allocator, request: Request) !Reply {
             },
             .own => |own| {
                 var state: Exchange = .unanswered;
-                const reply = own.link.exchange(arena, request, &state) catch |err| {
+                const reply = exchange(own.link, arena, request, &state) catch |err| {
                     defer own.link.close();
                     if (own.link.wasCanceled()) return error.Canceled;
                     if (may_retry and own.reused and state == .unanswered and request.isSafe()) continue;
@@ -152,9 +153,9 @@ fn reuse(p: *Pool, host: *Host) !?Lease {
             s.retired = true;
             if (s.refs == 0) s.destroy(p.gpa);
         }
-        while (host.idle.pop()) |link| {
-            if (link.used.durationTo(Io.Clock.boot.now(p.io)).nanoseconds < max_idle.nanoseconds) return .{ .own = .{ .link = link, .reused = true } };
-            link.close();
+        while (host.idle.pop()) |x| {
+            if (x.since.durationTo(Io.Clock.boot.now(p.io)).nanoseconds < max_idle.nanoseconds) return .{ .own = .{ .link = x.link, .reused = true } };
+            x.link.close();
         }
         if (host.is_http1) return null;
         if (!host.connecting) {
@@ -190,14 +191,15 @@ fn connect(p: *Pool, host: *Host) !Lease {
 
 fn open(p: *Pool, host: *Host) anyerror!Lease {
     try p.loadCertificates();
-    const link = try Link.open(p, host.name, host.port);
+    const link = try Connection.over(p, try host.name.connect(p.io, host.port, .{ .mode = .stream }));
     errdefer link.close();
-    if (!link.tls.is_http2) return .{ .own = .{ .link = link, .reused = false } };
+    link.secure(p, host.name.bytes, true) catch |err| return if (link.wasCanceled()) error.Canceled else err;
+    if (!link.tls.?.is_http2) return .{ .own = .{ .link = link, .reused = false } };
     const s = try p.gpa.create(Shared);
     errdefer p.gpa.destroy(s);
     s.* = .{
         .link = link,
-        .http2 = .init(p.gpa, p.io, &link.tls.reader, &link.tls.writer, &link.writer.interface, max_body),
+        .http2 = .init(p.gpa, p.io, link.input(), link.output(), &link.socket_writer.interface, max_body),
         .retired = false,
     };
     errdefer s.http2.deinit();
@@ -213,11 +215,11 @@ fn release(p: *Pool, s: *Shared) void {
     if (is_last) s.destroy(p.gpa);
 }
 
-fn keep(p: *Pool, host: *Host, link: *Link) void {
-    link.used = Io.Clock.boot.now(p.io);
+fn keep(p: *Pool, host: *Host, link: *Connection) void {
+    const now = Io.Clock.boot.now(p.io);
     p.mutex.lockUncancelable(p.io);
     defer p.mutex.unlock(p.io);
-    if (host.idle.items.len < max_idle_links) if (host.idle.append(p.gpa, link)) return else |_| {};
+    if (host.idle.items.len < max_idle_links) if (host.idle.append(p.gpa, .{ .link = link, .since = now })) return else |_| {};
     link.close();
 }
 
@@ -241,106 +243,42 @@ pub fn loadCertificates(p: *Pool) !void {
 
 const Exchange = enum { unanswered, answered, reusable };
 
-const Link = struct {
-    gpa: Allocator,
-    io: Io,
-    stream: Io.net.Stream,
-    reader: Io.net.Stream.Reader,
-    writer: Io.net.Stream.Writer,
-    tls: Tls,
-    buffer: []u8,
-    used: Io.Timestamp,
+fn exchange(link: *Connection, arena: Allocator, request: Request, state: *Exchange) !Reply {
+    const w = link.output();
+    try w.print("{t} {f} HTTP/1.1\r\nhost: {f}\r\nuser-agent: {s}\r\naccept-encoding: " ++ accept_encoding ++ "\r\n", .{
+        request.method, request.uri.fmt(.{ .path = true, .query = true }), request.uri.fmt(.{ .authority = true }), request.user_agent,
+    });
+    if (try authorization(arena, request.uri)) |value| try w.print("authorization: {s}\r\n", .{value});
+    for (request.headers) |h| try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+    if (request.body) |body| try w.print("content-length: {d}\r\n", .{body.len});
+    try w.writeAll("\r\n");
+    if (request.body) |body| try w.writeAll(body);
+    try link.flush();
 
-    const socket_read_size = 64 << 10;
-    const tls_read_size = Tls.min_buffer_len + max_head;
-    const tls_write_size = 4096;
-    const socket_write_size = 2 * Tls.min_buffer_len;
-
-    fn open(p: *Pool, name: HostName, port: u16) !*Link {
-        const link = try p.gpa.create(Link);
-        errdefer p.gpa.destroy(link);
-        const buffer = try p.gpa.alloc(u8, socket_read_size + tls_read_size + tls_write_size + socket_write_size);
-        errdefer p.gpa.free(buffer);
-        const stream = try name.connect(p.io, port, .{ .mode = .stream });
-        errdefer stream.close(p.io);
-        std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
-        const tls_read = buffer[socket_read_size..][0..tls_read_size];
-        const tls_write = buffer[socket_read_size + tls_read_size ..][0..tls_write_size];
-        const socket_write = buffer[socket_read_size + tls_read_size + tls_write_size ..];
-        link.* = .{
-            .gpa = p.gpa,
-            .io = p.io,
-            .stream = stream,
-            .reader = stream.reader(p.io, buffer[0..socket_read_size]),
-            .writer = stream.writer(p.io, socket_write),
-            .tls = undefined,
-            .buffer = buffer,
-            .used = Io.Clock.boot.now(p.io),
-        };
-        var entropy: [Tls.Options.entropy_len]u8 = undefined;
-        p.io.random(&entropy);
-        link.tls = Tls.init(&link.reader.interface, &link.writer.interface, .{
-            .host = .{ .explicit = name.bytes },
-            .ca = .{ .bundle = .{ .gpa = p.gpa, .io = p.io, .lock = &p.http.ca_bundle_lock, .bundle = &p.http.ca_bundle } },
-            .read_buffer = tls_read,
-            .write_buffer = tls_write,
-            .entropy = &entropy,
-            .realtime_now = p.http.now.?,
-            .allow_truncation_attacks = true,
-        }) catch |err| return if (err == error.Canceled or link.wasCanceled()) error.Canceled else error.TlsInitializationFailed;
-        return link;
+    var reader: std.http.Reader = .{ .in = link.input(), .interface = undefined, .state = .ready, .max_head_len = max_head, .side = .response };
+    const head = while (true) {
+        const head: std.http.Client.Response.Head = try .parse(try reader.receiveHead());
+        state.* = .answered;
+        if (@backingInt(head.status) >= 200) break head;
+    };
+    const status: u16 = @backingInt(head.status);
+    const headers = try copyHeaders(arena, head);
+    const is_empty = request.method == .HEAD or status == 204 or status == 304;
+    const is_framed = is_empty or head.content_length != null or head.transfer_encoding == .chunked;
+    var body: []const u8 = "";
+    if (!is_empty) {
+        try checkEncoding(head.content_encoding);
+        const window = try arena.alloc(u8, std.compress.flate.max_window_len);
+        var transfer: [4096]u8 = undefined;
+        var inflate: std.http.Decompress = undefined;
+        const from = reader.bodyReaderDecompressing(&transfer, head.transfer_encoding, head.content_length, head.content_encoding, &inflate, window);
+        body = from.allocRemaining(arena, .limited(max_body)) catch |err| return if (err == error.ReadFailed) reader.body_err orelse err else err;
+        if (is_framed and reader.state != .ready) _ = reader.interface.discardRemaining() catch {};
     }
-
-    fn close(link: *Link) void {
-        link.stream.close(link.io);
-        link.gpa.free(link.buffer);
-        link.gpa.destroy(link);
-    }
-
-    fn wasCanceled(link: *const Link) bool {
-        if (link.reader.err) |err| if (err == error.Canceled) return true;
-        if (link.writer.err) |err| if (err == error.Canceled) return true;
-        return false;
-    }
-
-    fn exchange(link: *Link, arena: Allocator, request: Request, state: *Exchange) !Reply {
-        const w = &link.tls.writer;
-        try w.print("{t} {f} HTTP/1.1\r\nhost: {f}\r\nuser-agent: {s}\r\naccept-encoding: " ++ accept_encoding ++ "\r\n", .{
-            request.method, request.uri.fmt(.{ .path = true, .query = true }), request.uri.fmt(.{ .authority = true }), request.user_agent,
-        });
-        if (try authorization(arena, request.uri)) |value| try w.print("authorization: {s}\r\n", .{value});
-        for (request.headers) |h| try w.print("{s}: {s}\r\n", .{ h.name, h.value });
-        if (request.body) |body| try w.print("content-length: {d}\r\n", .{body.len});
-        try w.writeAll("\r\n");
-        if (request.body) |body| try w.writeAll(body);
-        try w.flush();
-        try link.writer.interface.flush();
-
-        var reader: std.http.Reader = .{ .in = &link.tls.reader, .interface = undefined, .state = .ready, .max_head_len = max_head, .side = .response };
-        const head = while (true) {
-            const head: std.http.Client.Response.Head = try .parse(try reader.receiveHead());
-            state.* = .answered;
-            if (@backingInt(head.status) >= 200) break head;
-        };
-        const status: u16 = @backingInt(head.status);
-        const headers = try copyHeaders(arena, head);
-        const is_empty = request.method == .HEAD or status == 204 or status == 304;
-        const is_framed = is_empty or head.content_length != null or head.transfer_encoding == .chunked;
-        var body: []const u8 = "";
-        if (!is_empty) {
-            try checkEncoding(head.content_encoding);
-            const window = try arena.alloc(u8, std.compress.flate.max_window_len);
-            var transfer: [4096]u8 = undefined;
-            var inflate: std.http.Decompress = undefined;
-            const from = reader.bodyReaderDecompressing(&transfer, head.transfer_encoding, head.content_length, head.content_encoding, &inflate, window);
-            body = from.allocRemaining(arena, .limited(max_body)) catch |err| return if (err == error.ReadFailed) reader.body_err orelse err else err;
-            if (is_framed and reader.state != .ready) _ = reader.interface.discardRemaining() catch {};
-        }
-        const has_stray_body = status == 204 and (head.content_length orelse 0) > 0;
-        if (is_framed and head.keep_alive and !has_stray_body and (is_empty or reader.state == .ready)) state.* = .reusable;
-        return .{ .status = status, .headers = headers, .body = body, .is_complete = is_empty or (is_framed and reader.state == .ready) };
-    }
-};
+    const has_stray_body = status == 204 and (head.content_length orelse 0) > 0;
+    if (is_framed and head.keep_alive and !has_stray_body and (is_empty or reader.state == .ready)) state.* = .reusable;
+    return .{ .status = status, .headers = headers, .body = body, .is_complete = is_empty or (is_framed and reader.state == .ready) };
+}
 
 fn hasWholeBody(reply: Reply) bool {
     const text = Cache.valueOf(reply.headers, "content-length") orelse return true;

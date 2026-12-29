@@ -1,10 +1,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const dom = @import("../dom.zig");
 const Page = @import("../Page.zig");
 const svg = @import("../image/svg.zig");
 const loading = @import("loading.zig");
 const geometry = @import("geometry.zig");
+const Transform = @import("../Path.zig").Transform;
 const TreeBuilder = @import("../html/TreeBuilder.zig");
 const net = @import("../net.zig");
 const js = @import("../js/js.zig");
@@ -24,7 +24,6 @@ const serializer = @import("serializer.zig");
 const Interface = @import("interfaces.zig").Interface;
 const Vm = b.Vm;
 const Value = b.Value;
-const Object = b.Object;
 const Call = b.Call;
 const Error = b.Error;
 const Node = b.Node;
@@ -124,12 +123,7 @@ fn getClassList(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn setClassList(vm: *Vm, c: *const Call) Error!Value {
-    const attr: []const u8 = switch (c.native().magic) {
-        0 => "class",
-        1 => "rel",
-        else => "sandbox",
-    };
-    try tree.setAttribute(try b.thisElement(vm, c), attr, try b.string(vm, c.arg(0)));
+    try tree.setAttribute(try b.thisElement(vm, c), collections.token_attributes[c.native().magic], try b.string(vm, c.arg(0)));
     return .undefined;
 }
 
@@ -149,12 +143,8 @@ fn parseInto(vm: *Vm, context: *Node, html: []const u8) Error!*Node {
     const fragment = try TreeBuilder.parseFragment(context.document, context, try page.arena.allocator().dupe(u8, html));
     var it: ?*Node = fragment;
     while (it) |n| : (it = n.following(fragment)) {
-        if (n.element()) |e| {
-            if (e.tag == .script) (try n.ensureState()).script_done = true;
-            for (e.attributes.items) |a| {
-                if (a.name.len > 2 and a.name[0] == 'o' and a.name[1] == 'n') try events.attributeHandler(vm, n, a.name, a.value);
-            }
-        }
+        if (n.isTag(.script)) (try n.ensureState()).script_done = true;
+        try nodes.ownHandlers(vm, n);
     }
     return fragment;
 }
@@ -280,9 +270,7 @@ fn boxMetric(vm: *Vm, c: *const Call) Error!Value {
         };
         return .int(0);
     };
-    const s = box.style;
-    var e: [4]f32 = undefined;
-    for (&e, s.border) |*v, border| v.* = border.used();
+    const e = box.borders();
     return .number(switch (which) {
         .offsetWidth => @round((try geometry.layoutRectOf(page, n)).?.width),
         .offsetHeight => @round((try geometry.layoutRectOf(page, n)).?.height),
@@ -408,7 +396,7 @@ fn setInnerText(vm: *Vm, c: *const Call) Error!Value {
     return .undefined;
 }
 
-const Kind = enum { string, boolean, integer, number, url, enabled };
+const Kind = enum { string, boolean, integer, url, enabled };
 const Reflection = struct { []const u8, []const u8, Kind };
 
 fn reflect(vm: *Vm, c: *const Call) Error!Value {
@@ -420,7 +408,6 @@ fn reflect(vm: *Vm, c: *const Call) Error!Value {
         .boolean => .boolean(value != null),
         .enabled => .boolean(!std.mem.eql(u8, value orelse "true", "false")),
         .integer => .int(if (value) |v| std.fmt.parseInt(i32, std.mem.trim(u8, v, " "), 10) catch defaultInteger(r[0]) else if (std.mem.eql(u8, r[0], "tabIndex") and Page.isFocusable(n)) 0 else defaultInteger(r[0])),
-        .number => .number(if (value) |v| std.fmt.parseFloat(f64, v) catch 0 else 0),
         .url => blk: {
             const v = value orelse break :blk vm.name(.empty);
             break :blk b.text(vm, net.resolve(b.scratch(vm), b.pageOfNode(n).base_url, v) catch v);
@@ -714,9 +701,12 @@ fn addOption(vm: *Vm, c: *const Call) Error!Value {
 
 fn optionText(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    var out: std.ArrayList(u8) = .empty;
-    try n.appendTextContent(b.scratch(vm), &out);
-    return b.text(vm, std.mem.trim(u8, out.items, " \t\r\n"));
+    return b.text(vm, try forms.optionText(b.scratch(vm), n));
+}
+
+/// The number in an attribute, or `default` if there is none.
+fn numberIn(n: *const Node, name: []const u8, default: f64) f64 {
+    return std.fmt.parseFloat(f64, n.attr(name) orelse return default) catch default;
 }
 
 const Gauge = enum(u32) { value, max, min, position };
@@ -726,13 +716,13 @@ fn gauge(vm: *Vm, c: *const Call) Error!Value {
     return .number(gaugeValue(n, @fromBackingInt(c.native().magic)));
 }
 
-pub fn gaugeValue(n: *const Node, which: Gauge) f64 {
-    const max = if (n.attr("max")) |v| std.fmt.parseFloat(f64, v) catch 1 else 1;
-    const value = if (n.attr("value")) |v| std.fmt.parseFloat(f64, v) catch 0 else 0;
+fn gaugeValue(n: *const Node, which: Gauge) f64 {
+    const max = numberIn(n, "max", 1);
+    const value = numberIn(n, "value", 0);
     return switch (which) {
         .value => std.math.clamp(value, 0, @max(0, max)),
         .max => max,
-        .min => if (n.attr("min")) |v| std.fmt.parseFloat(f64, v) catch 0 else 0,
+        .min => numberIn(n, "min", 0),
         .position => if (n.attr("value") == null) -1 else std.math.clamp(value / max, 0, 1),
     };
 }
@@ -828,9 +818,7 @@ fn setAsyncFlag(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn scriptText(vm: *Vm, c: *const Call) Error!Value {
-    var out: std.ArrayList(u8) = .empty;
-    try (try b.thisElement(vm, c)).appendTextContent(b.scratch(vm), &out);
-    return b.text(vm, out.items);
+    return b.text(vm, try forms.textContent(b.scratch(vm), try b.thisElement(vm, c)));
 }
 
 fn setScriptText(vm: *Vm, c: *const Call) Error!Value {
@@ -857,6 +845,11 @@ fn tableSection(vm: *Vm, c: *const Call) Error!Value {
     return b.wrap(new);
 }
 
+/// Whether `x` is one of the cells of the row `n`, or of the rows if `n` is a table or section.
+fn isRow(n: *const Node, x: *const Node) bool {
+    return if (n.isTag(.tr)) x.parent == n and x.data == .element else x.isTag(.tr);
+}
+
 fn insertRow(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
     const is_cell = n.isTag(.tr);
@@ -867,7 +860,7 @@ fn insertRow(vm: *Vm, c: *const Call) Error!Value {
     var last: ?*Node = null;
     var i: i32 = 0;
     var it: ?*Node = n.following(n);
-    while (it) |x| : (it = x.following(n)) if (if (is_cell) (x.parent == n and x.data == .element) else x.isTag(.tr)) {
+    while (it) |x| : (it = x.following(n)) if (isRow(n, x)) {
         last = x;
         if (i == index) {
             reference = x;
@@ -887,11 +880,10 @@ fn insertRow(vm: *Vm, c: *const Call) Error!Value {
 
 fn deleteRow(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisElement(vm, c);
-    const is_cell = n.isTag(.tr);
     var index = try vm.toInt32(c.arg(0));
     var last: ?*Node = null;
     var it: ?*Node = n.following(n);
-    while (it) |x| : (it = x.following(n)) if (if (is_cell) (x.parent == n and x.data == .element) else x.isTag(.tr)) {
+    while (it) |x| : (it = x.following(n)) if (isRow(n, x)) {
         last = x;
         if (index == 0) break;
         index -= 1;
@@ -940,11 +932,9 @@ fn getTotalLength(vm: *Vm, c: *const Call) Error!Value {
     return .number(try svg.lengthOf(b.pageOfNode(n).gpa, n));
 }
 
-fn matrixObject(vm: *Vm, page: *Page, m: [6]f64) Error!Value {
+pub fn matrixObject(vm: *Vm, page: *Page, t: Transform) Error!Value {
     const constructor = try vm.getNamed(.object(page.realm.global), "DOMMatrix");
-    var values: [6]Value = undefined;
-    for (&values, m) |*v, x| v.* = .number(x);
-    return try vm.construct(constructor, &.{.object(try vm.newArray(&values))}, constructor);
+    return try vm.construct(constructor, &.{.object(try vm.newArray(&.{ .number(t.a), .number(t.b), .number(t.c), .number(t.d), .number(t.e), .number(t.f) }))}, constructor);
 }
 
 fn getScreenMatrix(vm: *Vm, c: *const Call) Error!Value {
@@ -1153,7 +1143,7 @@ fn labelControl(vm: *Vm, c: *const Call) Error!Value {
 pub fn gaugeShare(n: *const Node) f64 {
     if (n.isTag(.input)) {
         const min = gaugeValue(n, .min);
-        const max = if (n.attr("max")) |v| std.fmt.parseFloat(f64, v) catch 100 else 100;
+        const max = numberIn(n, "max", 100);
         const text = (if (n.state) |s| s.value else null) orelse n.attr("value") orelse "";
         const value = std.fmt.parseFloat(f64, text) catch (min + max) / 2;
         return if (max > min) std.math.clamp((value - min) / (max - min), 0, 1) else 0;

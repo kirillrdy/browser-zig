@@ -1,4 +1,5 @@
 const std = @import("std");
+const dom = @import("../dom.zig");
 const Allocator = std.mem.Allocator;
 const css = @import("../css/style.zig");
 const net = @import("../net.zig");
@@ -9,8 +10,10 @@ const b = @import("bind.zig");
 const Engine = @import("Engine.zig");
 const events = @import("events.zig");
 const links = @import("window_links.zig");
+const loading = @import("loading.zig");
 const site_data = @import("site_data.zig");
 const url_parser = @import("url.zig");
+const window = @import("window.zig");
 const Vm = b.Vm;
 const Value = b.Value;
 const Object = b.Object;
@@ -47,10 +50,6 @@ pub const Tab = struct {
     sessions: std.StringHashMapUnmanaged(Value) = .empty,
     icon: ?*Engine.Resource = null,
     icon_changed: bool = false,
-
-    fn isLive(t: *const Tab) bool {
-        return !t.wants_close;
-    }
 };
 
 pub const State = struct {
@@ -96,7 +95,7 @@ pub fn trace(e: *Engine, h: *js.Heap) void {
     }
 }
 
-pub fn topOf(page: *const Page) *const Page {
+pub fn topOf(page: anytype) @TypeOf(page) {
     var p = page;
     while (p.parent) |x| p = x;
     return p;
@@ -133,8 +132,7 @@ pub fn load(e: *Engine, t: *Tab, to: Engine.Destination) Error!void {
     const page = try Page.create(e, null, null, t.viewport);
     t.next = page;
     page.tab = t.id;
-    page.is_hidden = !t.is_visible;
-    page.is_throttled = page.is_hidden;
+    markHidden(page, !t.is_visible);
     if (std.mem.startsWith(u8, to.url, "about:blank")) if (to.initiator) |from| {
         page.origin_url = try page.keep(from);
     };
@@ -217,7 +215,7 @@ fn isIdle(vm: *Vm, map: *Object) Error!bool {
     if (map.cell(collections.MapData).index.count() > 0) return false;
     for ([_][]const u8{ "pending", "workers" }) |name| {
         const inner = try vm.getNamed(.object(map), name);
-        if (inner.isObject() and inner.asObject().class == .map and inner.asObject().cell(collections.MapData).index.count() > 0) return false;
+        if (inner.hasClass(.map) and inner.asObject().cell(collections.MapData).index.count() > 0) return false;
     }
     return true;
 }
@@ -293,14 +291,13 @@ pub fn choose(page: *Page, name: []const u8) Error!Choice {
     const same = std.ascii.eqlIgnoreCase;
     if (name.len == 0 or same(name, "_self")) return .{ .page = page };
     if (same(name, "_parent")) return .{ .page = page.parent orelse page };
-    var top = page;
-    while (top.parent) |p| top = p;
+    const top = topOf(page);
     if (same(name, "_top")) return .{ .page = top };
     if (same(name, "_blank")) return .{ .new = "" };
     if (try findFrame(page, top, name)) |p| return .{ .page = p };
     const own = of(page) orelse return .{ .new = name };
     for (page.engine.tabs.list.items) |t| {
-        if (t.group != own.group or !t.isLive()) continue;
+        if (t.group != own.group or t.wants_close) continue;
         const other = t.page orelse continue;
         if (std.mem.eql(u8, t.name.items, name) and try mayNavigate(page, own, t)) return .{ .page = other };
         if (t != own) if (try findFrame(page, other, name)) |p| return .{ .page = p };
@@ -347,7 +344,7 @@ const Relations = struct { has_opener: bool = false, is_cut: bool = false };
 
 fn relationsOf(node: *const Node) Relations {
     var out: Relations = .{};
-    var words = std.mem.tokenizeAny(u8, node.attr("rel") orelse return out, " \t\r\n\x0c");
+    var words = dom.splitWords(node.attr("rel") orelse return out);
     while (words.next()) |w| {
         if (std.ascii.eqlIgnoreCase(w, "noopener") or std.ascii.eqlIgnoreCase(w, "noreferrer")) out.is_cut = true;
         if (std.ascii.eqlIgnoreCase(w, "opener")) out.has_opener = true;
@@ -414,8 +411,8 @@ fn mayOpen(page: *Page) Error!bool {
 fn wasActivated(page: *Page) Error!bool {
     const id = page.engine.tabs.activated_by;
     if (id == 0) return true;
-    for (page.engine.pages.items) |p| if (p.id == id and !p.detached) return holds(page, p) or try links.mayTouch(page, p);
-    return false;
+    const p = page.engine.pageAt(id) orelse return false;
+    return holds(page, p) or try links.mayTouch(page, p);
 }
 
 const Start = struct {
@@ -443,13 +440,13 @@ fn start(from: *Page, options: Start) Error!*Tab {
     }
     const is_blank = options.url.len == 0 or std.mem.startsWith(u8, options.url, "about:blank");
     if (options.has_opener and is_blank) return t;
-    const a = t.arena.allocator();
-    const to: Engine.Destination = .{
-        .url = if (options.url.len == 0) "about:blank" else try a.dupe(u8, options.url),
-        .post = if (options.post) |p| .{ .body = try a.dupe(u8, p.body), .content_type = try a.dupe(u8, p.content_type) } else null,
-        .initiator = if (is_blank) null else try a.dupe(u8, from.ownUrl()),
+    const wanted: Engine.Destination = .{
+        .url = if (options.url.len == 0) "about:blank" else options.url,
+        .post = options.post,
+        .initiator = if (is_blank) null else from.ownUrl(),
         .by_user = true,
     };
+    const to = try wanted.copy(t.arena.allocator());
     t.navigation = if (options.has_opener) .{ .replace = to } else .{ .push = to };
     return t;
 }
@@ -457,17 +454,13 @@ fn start(from: *Page, options: Start) Error!*Tab {
 fn blankPage(from: *Page, t: *Tab) Error!*Page {
     const page = try Page.create(from.engine, null, null, t.viewport);
     page.tab = t.id;
-    page.is_hidden = true;
-    page.is_throttled = true;
+    markHidden(page, true);
     page.origin_url = try page.keep(from.ownUrl());
     page.base_url = try page.keep(from.base_url);
     page.images.base_url = page.base_url;
     page.opener_policy = from.opener_policy;
     page.controller = from.controller;
-    page.loader.builder = .init(page.document, "");
-    while (try page.loader.builder.?.step() != .end) {}
-    page.loader.builder = null;
-    page.loader.phase = .complete;
+    try loading.finishBlank(page);
     return page;
 }
 
@@ -634,10 +627,7 @@ fn putOpener(vm: *Vm, c: *const Call) Error!Value {
 
 pub fn install(vm: *Vm, page: *Page) Error!void {
     const w = page.realm.global;
-    for ([_]struct { []const u8, js.Vm.NativeOptions, @import("../js/function.zig").NativeFn }{ .{ "open", .{}, open }, .{ "close", .{}, closeOwn } }) |x| {
-        const key = try vm.keyFrom(x[0]);
-        try vm.define(w, key, .object(try vm.newNative(key, x[2], x[1])), .data);
-    }
+    try window.installAll(vm, w, &.{ .{ "open", .{}, open }, .{ "close", .{}, closeOwn } });
     const Accessor = struct { []const u8, @import("../js/function.zig").NativeFn, ?@import("../js/function.zig").NativeFn };
     for ([_]Accessor{ .{ "name", getName, putName }, .{ "opener", getOpener, putOpener }, .{ "closed", getClosed, null } }) |x| {
         const key = try vm.keyFrom(x[0]);

@@ -9,10 +9,6 @@ coordinates: [max_axes]f32 = @splat(0),
 pub const max_axes = 8;
 pub const max_regions = 64;
 
-fn fraction(t: Table, at: usize) f32 {
-    return @as(f32, @floatFromInt(t.i16At(at))) / 16384;
-}
-
 pub fn isMoved(v: *const Variations) bool {
     if (v.store.bytes.len == 0) return false;
     for (v.coordinates) |c| if (c != 0) return true;
@@ -30,9 +26,9 @@ fn regionScalar(v: *const Variations, index: usize) f32 {
     const region = regions.from(4 + index * axes * 6);
     var scalar: f32 = 1;
     for (0..axes) |axis| {
-        const start = fraction(region, axis * 6);
-        const peak = fraction(region, axis * 6 + 2);
-        const end = fraction(region, axis * 6 + 4);
+        const start = region.fractionAt(axis * 6);
+        const peak = region.fractionAt(axis * 6 + 2);
+        const end = region.fractionAt(axis * 6 + 4);
         const at = if (axis < max_axes) v.coordinates[axis] else 0;
         if (peak == 0 or start > peak or peak > end or (start < 0 and end > 0) or at == peak) continue;
         scalar *= if (at <= start or at >= end) 0 else if (at < peak) (at - start) / (peak - start) else (end - at) / (end - peak);

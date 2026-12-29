@@ -35,8 +35,7 @@ fn limitsOf(level: u8, sharpness: u3, depth: u4) Limits {
 pub const Direction = enum { across, down };
 
 pub fn run(f: *const Frame, comptime direction: Direction, plane: u2, from: usize, to: usize) void {
-    const half_x: u1 = if (plane > 0) f.sequence.half_x else 0;
-    const half_y: u1 = if (plane > 0) f.sequence.half_y else 0;
+    const half_x, const half_y = f.picture.halves(plane);
     const columns = (f.picture.width + 3) / 4 + half_x >> half_x;
     const rows = @min((f.picture.height + 3) / 4, to) + half_y >> half_y;
     const sizes = if (plane == 0) f.luma_sizes else f.chroma_sizes;

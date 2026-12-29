@@ -1,5 +1,6 @@
 const std = @import("std");
 const String = @import("string.zig").String;
+const Lexer = @import("Lexer.zig");
 
 pub fn format(buffer: *[128]u8, d: f64) []const u8 {
     if (d != d) return "NaN";
@@ -114,7 +115,7 @@ pub fn toRadix(gpa: std.mem.Allocator, value: f64, radix: u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-pub fn isSpace(c: u16) bool {
+pub fn isSpace(c: u21) bool {
     return switch (c) {
         9...13, ' ', 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
         else => false,
@@ -147,18 +148,10 @@ pub fn parse(text: String.Slice) f64 {
         buffer[i] = @intCast(t.at(i));
     }
     const s = buffer[0..n];
-    if (n > 2 and s[0] == '0') {
-        const base: u8 = switch (s[1]) {
-            'x', 'X' => 16,
-            'o', 'O' => 8,
-            'b', 'B' => 2,
-            else => 0,
-        };
-        if (base != 0) {
-            for (s[2..]) |c| _ = std.fmt.charToDigit(c, base) catch return std.math.nan(f64);
-            return @import("Lexer.zig").parseRadix(s[2..], base);
-        }
-    }
+    if (n > 2 and s[0] == '0') if (Lexer.radixOf(s[1])) |base| {
+        for (s[2..]) |c| _ = std.fmt.charToDigit(c, base) catch return std.math.nan(f64);
+        return Lexer.parseRadix(s[2..], base);
+    };
     const end = decimalPrefix(s);
     if (end == 0 or end != n) return std.math.nan(f64);
     return decimal(s);

@@ -231,9 +231,7 @@ const Decoder = struct {
         if (!d.progressive) return d.sequential(bits, c, out);
         if (p.first == 0) {
             if (p.high == 0) {
-                const size = try bits.symbol(&d.dc[c.dc].?);
-                if (size > 15) return error.InvalidJpeg;
-                c.prediction += bits.signed(@intCast(size));
+                try d.predict(bits, c);
                 out[0] = @truncate(c.prediction << p.low);
             } else if (bits.take(1) == 1) out[0] |= @as(i16, 1) << p.low;
             return;
@@ -243,10 +241,14 @@ const Decoder = struct {
         return d.refine(bits, table, out, p);
     }
 
-    fn sequential(d: *Decoder, bits: *Bits, c: *Component, out: *[64]i16) Error!void {
+    inline fn predict(d: *const Decoder, bits: *Bits, c: *Component) Error!void {
         const size = try bits.symbol(&d.dc[c.dc].?);
         if (size > 15) return error.InvalidJpeg;
         c.prediction += bits.signed(@intCast(size));
+    }
+
+    fn sequential(d: *Decoder, bits: *Bits, c: *Component, out: *[64]i16) Error!void {
+        try d.predict(bits, c);
         out[0] = @truncate(c.prediction);
         const table = &d.ac[c.ac].?;
         var k: usize = 1;

@@ -77,6 +77,12 @@ fn direct(comptime width: u5, comptime codes: []const [2]u8) [1 << width]Entry {
     return out;
 }
 
+fn directAll(comptime width: u5, comptime lists: []const []const [2]u8) [lists.len][1 << width]Entry {
+    var out: [lists.len][1 << width]Entry = undefined;
+    for (&out, lists) |*o, codes| o.* = direct(width, codes);
+    return out;
+}
+
 fn byZeros(comptime codes: []const [2]u8) [16 * 8]Entry {
     @setEvalBranchQuota(20000);
     var out: [16 * 8]Entry = @splat(.{});
@@ -93,21 +99,9 @@ fn byZeros(comptime codes: []const [2]u8) [16 * 8]Entry {
 
 const tokens = [3][16 * 8]Entry{ byZeros(tables.coefficient_tokens[0]), byZeros(tables.coefficient_tokens[1]), byZeros(tables.coefficient_tokens[2]) };
 const chroma_tokens = direct(8, tables.coefficient_tokens[3]);
-const zeros_tables = blk: {
-    var out: [15][512]Entry = undefined;
-    for (&out, tables.total_zeros) |*o, codes| o.* = direct(9, codes);
-    break :blk out;
-};
-const chroma_zeros = blk: {
-    var out: [3][8]Entry = undefined;
-    for (&out, tables.chroma_total_zeros) |*o, codes| o.* = direct(3, codes);
-    break :blk out;
-};
-const runs = blk: {
-    var out: [6][8]Entry = undefined;
-    for (&out, tables.run_before[0..6]) |*o, codes| o.* = direct(3, codes);
-    break :blk out;
-};
+const zeros_tables = directAll(9, &tables.total_zeros);
+const chroma_zeros = directAll(3, &tables.chroma_total_zeros);
+const runs = directAll(3, tables.run_before[0..6]);
 
 fn use(b: *Bits, e: Entry) u8 {
     if (e.length == 0) b.overrun = true;

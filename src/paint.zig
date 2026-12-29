@@ -10,6 +10,8 @@ const Path = @import("Path.zig");
 const css = @import("css/style.zig");
 const layout = @import("layout.zig");
 const columns = @import("layout/columns.zig");
+const table = @import("layout/table.zig");
+const borderWidths = @import("layout/sizes.zig").borderWidths;
 const Slice = columns.Slice;
 const Box = layout.Box;
 const Page = @import("Page.zig");
@@ -117,7 +119,7 @@ pub const Painter = struct {
     fn caret(p: *Painter, page: *Page, r: Page.Rect, node: *dom.Node) void {
         var it: ?*dom.Node = node;
         while (it) |n| : (it = n.flatParent()) if (n.data == .element) break;
-        const color_of: Color = if (it) |n| (if (@import("web/geometry.zig").currentStyle(page, n)) |s| s.color else .black) else .black;
+        const color_of: Color = if (it) |n| (if (geometry.currentStyle(page, n)) |s| s.color else .black) else .black;
         p.mark(page, .{ .x = r.x, .y = r.y, .width = 1, .height = r.height }, color_of);
     }
 
@@ -191,12 +193,8 @@ pub const Painter = struct {
         fn init(p: *const Painter, b: *const Box, x: f32, y: f32, clip: Canvas.Rect, outer: ?Slice) Pieces {
             const list = b.columns.?;
             const margin = 300;
-            return .{ .list = list, .inks = list.extents(b), .x = x, .y = y, .outer = outer, .view = .{
-                (@as(f32, @floatFromInt(clip.left)) - p.x) / p.scale - margin,
-                (@as(f32, @floatFromInt(clip.top)) - p.y) / p.scale - margin,
-                (@as(f32, @floatFromInt(clip.right)) - p.x) / p.scale + margin,
-                (@as(f32, @floatFromInt(clip.bottom)) - p.y) / p.scale + margin,
-            } };
+            const left, const top, const right, const bottom = p.layoutArea(clip);
+            return .{ .list = list, .inks = list.extents(b), .x = x, .y = y, .outer = outer, .view = .{ left - margin, top - margin, right + margin, bottom + margin } };
         }
 
         fn next(it: *Pieces) ?Piece {
@@ -232,10 +230,7 @@ pub const Painter = struct {
         if (b.style.invert) p.invert = !p.invert;
         const outer_clip = p.canvas.clip;
         defer p.canvas.clip = outer_clip;
-        if (p.frame_record) |slot| if (slot.*) |*rec| {
-            const box_rect = p.deviceRect(x, y, b.width, b.height);
-            if (!box_rect.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
-        };
+        p.noteOverlap(p.deviceRect(x, y, b.width, b.height));
         try p.decorations(b, x, y, how);
         if (!b.has_layers) return p.inside(b, x, y, how);
         var collector: Collector = .{ .p = p, .base = outer_clip, .slice = p.slice };
@@ -263,17 +258,7 @@ pub const Painter = struct {
         const b = l.box;
         const s = b.style;
         const how: Situation = .{ .fixed = l.fixed };
-        if (!isContext(b)) {
-            if (p.frame_record) |slot| if (slot.*) |*rec| {
-                const box_rect = p.deviceRect(l.x, l.y, b.width, b.height);
-                if (!box_rect.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
-            };
-            const outer_invert = p.invert;
-            defer p.invert = outer_invert;
-            if (s.invert) p.invert = !p.invert;
-            try p.decorations(b, l.x, l.y, how);
-            return p.inside(b, l.x, l.y, how);
-        }
+        if (!isContext(b)) return p.wholeBox(b, l.x, l.y, how);
         if (s.opacity <= 0) return;
         var x = l.x;
         var y = l.y;
@@ -289,9 +274,7 @@ pub const Painter = struct {
         const gpa = p.lib.gpa;
         const outer = p.canvas.*;
         if (turned) |t| {
-            if (p.frame_record) |slot| if (slot.*) |*rec| {
-                if (!l.clip.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
-            };
+            p.noteOverlap(l.clip);
             const e = layout.extentOf(b);
             const margin = 2;
             const scale = p.scale;
@@ -323,9 +306,7 @@ pub const Painter = struct {
             break :blk outer.clip.intersect(.{ .left = r.left - 2, .top = r.top - 2, .right = r.right + 2, .bottom = r.bottom + 2 });
         };
         if (area.isEmpty()) return;
-        if (p.frame_record) |slot| if (slot.*) |*rec| {
-            if (!area.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
-        };
+        p.noteOverlap(area);
         const width: u32 = @intCast(area.right - area.left);
         const height: u32 = @intCast(area.bottom - area.top);
         const count = @as(usize, width) * height;
@@ -521,7 +502,7 @@ pub const Painter = struct {
         }
     }
 
-    fn collapsedBorders(p: *Painter, across_count: usize, e: @import("layout/table.zig").Edges, x: f32, y: f32) void {
+    fn collapsedBorders(p: *Painter, across_count: usize, e: table.Edges, x: f32, y: f32) void {
         const across, const down = e.lines;
         for (e.vertical, 0..) |b, i| {
             const w = b.used() / 2;
@@ -551,10 +532,7 @@ pub const Painter = struct {
         kept: [4]Canvas.Kept = @splat(.{ .area = .empty, .pixels = &.{} }),
 
         fn start(c: *Corners, p: *Painter, r: Canvas.Rect, radii: [4]Path.Point) Allocator.Error!void {
-            const left: f32 = @floatFromInt(r.left);
-            const top: f32 = @floatFromInt(r.top);
-            const right: f32 = @floatFromInt(r.right);
-            const bottom: f32 = @floatFromInt(r.bottom);
+            const left, const top, const right, const bottom = r.floats();
             c.path = .{ .gpa = p.lib.gpa };
             try c.path.?.ellipticRect(left, top, right, bottom, radii);
             const middle_x = r.left + @divTrunc(r.right - r.left + 1, 2);
@@ -616,15 +594,23 @@ pub const Painter = struct {
         const clip = p.canvas.clip;
         const top = y * p.scale + p.y;
         if (b.clip and (top > @as(f32, @floatFromInt(clip.bottom)) + 64 or top + b.height * p.scale < @as(f32, @floatFromInt(clip.top)) - 64)) return;
+        try p.wholeBox(b, x, y, how);
+    }
+
+    fn wholeBox(p: *Painter, b: *const Box, x: f32, y: f32, how: Situation) Allocator.Error!void {
         const outer_invert = p.invert;
         defer p.invert = outer_invert;
         if (b.style.invert) p.invert = !p.invert;
-        if (p.frame_record) |slot| if (slot.*) |*rec| {
-            const box_rect = p.deviceRect(x, y, b.width, b.height);
-            if (!box_rect.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
-        };
+        p.noteOverlap(p.deviceRect(x, y, b.width, b.height));
         try p.decorations(b, x, y, how);
         try p.inside(b, x, y, how);
+    }
+
+    fn noteOverlap(p: *Painter, area: Canvas.Rect) void {
+        const slot = p.frame_record orelse return;
+        if (slot.*) |*rec| if (!area.intersect(rec.clip).isEmpty()) {
+            rec.after_overlap = true;
+        };
     }
 
     fn fragment(p: *Painter, b: *const Box, f: *const layout.Fragment, x: f32, y: f32) Allocator.Error!void {
@@ -815,10 +801,7 @@ pub const Painter = struct {
             if (shadow.blur == 0) {
                 var path: Path = .{ .gpa = p.lib.gpa };
                 defer path.deinit();
-                const left: f32 = @floatFromInt(area.left);
-                const top: f32 = @floatFromInt(area.top);
-                const right: f32 = @floatFromInt(area.right);
-                const bottom: f32 = @floatFromInt(area.bottom);
+                const left, const top, const right, const bottom = area.floats();
                 const margin = 2 + (@abs(shadow.x) + @abs(shadow.y) + @abs(shadow.spread)) * p.scale;
                 try path.roundedRect(left - margin, top - margin, right + margin, bottom + margin, @splat(0));
                 const grow = shadow.spread * p.scale;
@@ -832,17 +815,17 @@ pub const Painter = struct {
         }
         const deviation = @max(0.01, shadow.blur * p.scale / 2);
         const far = 1000 + shadow.blur * p.scale * 2;
-        const hole: [4]f32 = .{
-            @as(f32, @floatFromInt(area.left)) + (shadow.x + shadow.spread) * p.scale,
-            @as(f32, @floatFromInt(area.top)) + (shadow.y + shadow.spread) * p.scale,
-            @as(f32, @floatFromInt(area.right)) + (shadow.x - shadow.spread) * p.scale,
-            @as(f32, @floatFromInt(area.bottom)) + (shadow.y - shadow.spread) * p.scale,
-        };
-        const none: Canvas.Rect = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
-        p.canvas.fillShadow(.{ hole[0] - far, hole[1] - far, hole[2] + far, hole[1] }, none, deviation, ink);
-        p.canvas.fillShadow(.{ hole[0] - far, hole[3], hole[2] + far, hole[3] + far }, none, deviation, ink);
-        p.canvas.fillShadow(.{ hole[0] - far, hole[1], hole[0], hole[3] }, none, deviation, ink);
-        p.canvas.fillShadow(.{ hole[2], hole[1], hole[2] + far, hole[3] }, none, deviation, ink);
+        var left, var top, var right, var bottom = area.floats();
+        left += (shadow.x + shadow.spread) * p.scale;
+        top += (shadow.y + shadow.spread) * p.scale;
+        right += (shadow.x - shadow.spread) * p.scale;
+        bottom += (shadow.y - shadow.spread) * p.scale;
+        for ([_][4]f32{
+            .{ left - far, top - far, right + far, top },
+            .{ left - far, bottom, right + far, bottom + far },
+            .{ left - far, top, left, bottom },
+            .{ right, top, right + far, bottom },
+        }) |side| p.canvas.fillShadow(side, .empty, deviation, ink);
     }
 
     pub fn color(p: *const Painter, c: Color) Color {
@@ -905,8 +888,10 @@ pub const Painter = struct {
         const e = borderWidths(s);
         const left = e[3] + s.padding[3].resolve(b.width);
         const top = e[0] + s.padding[0].resolve(b.width);
-        var width = b.width - left - e[1] - s.padding[1].resolve(b.width);
-        var height = b.height - top - e[2] - s.padding[2].resolve(b.width);
+        const inner_width = b.width - left - e[1] - s.padding[1].resolve(b.width);
+        const inner_height = b.height - top - e[2] - s.padding[2].resolve(b.width);
+        var width = inner_width;
+        var height = inner_height;
         var x = box_x + left;
         var y = box_y + top;
         if (width <= 0 or height <= 0) return;
@@ -928,7 +913,7 @@ pub const Painter = struct {
         };
         const outer = p.canvas.clip;
         defer p.canvas.clip = outer;
-        const content = p.deviceRect(box_x + left, box_y + top, b.width - left - e[1] - s.padding[1].resolve(b.width), b.height - top - e[2] - s.padding[2].resolve(b.width));
+        const content = p.deviceRect(box_x + left, box_y + top, inner_width, inner_height);
         p.canvas.clip = outer.intersect(content);
         if (p.canvas.clip.isEmpty()) return;
         var corners: Corners = .{};
@@ -960,7 +945,7 @@ pub const Painter = struct {
                     if (p.video_area) |total| if (m.player.shown != null) {
                         total.* = total.unite(p.canvas.clip);
                     };
-                    try controls.draw(p, m, p.layerRect(box_x + left, box_y + top, b.width - left - e[1] - s.padding[1].resolve(b.width), b.height - top - e[2] - s.padding[2].resolve(b.width)));
+                    try controls.draw(p, m, p.layerRect(box_x + left, box_y + top, inner_width, inner_height));
                 }
             },
             .frame => |n| if (Page.childOf(n)) |page| {
@@ -1041,11 +1026,12 @@ pub const Painter = struct {
         for (&insets) |*inset| inset.* /= 2;
         var path: Path = .{ .gpa = p.lib.gpa };
         defer path.deinit();
+        const left, const top, const right, const bottom = r.floats();
         try path.ellipticRect(
-            @as(f32, @floatFromInt(r.left)) + insets[3] * p.scale,
-            @as(f32, @floatFromInt(r.top)) + insets[0] * p.scale,
-            @as(f32, @floatFromInt(r.right)) - insets[1] * p.scale,
-            @as(f32, @floatFromInt(r.bottom)) - insets[2] * p.scale,
+            left + insets[3] * p.scale,
+            top + insets[0] * p.scale,
+            right - insets[1] * p.scale,
+            bottom - insets[2] * p.scale,
             p.innerRadii(b.style, b.width, b.height, insets),
         );
         try path.fill(p.canvas, .nonzero, p.color(b.style.background), true);
@@ -1094,10 +1080,7 @@ pub const Painter = struct {
         if (s.anyRadius()) try corners.start(p, whole, p.innerRadii(s, b.width, b.height, @splat(0)));
         var x = box_x + e[3] + s.background_position[0].resolve(area_w - w);
         var y = box_y + e[0] + s.background_position[1].resolve(area_h - h);
-        const left = (@as(f32, @floatFromInt(clip.left)) - p.x) / p.scale;
-        const top = (@as(f32, @floatFromInt(clip.top)) - p.y) / p.scale;
-        const right = (@as(f32, @floatFromInt(clip.right)) - p.x) / p.scale;
-        const bottom = (@as(f32, @floatFromInt(clip.bottom)) - p.y) / p.scale;
+        const left, const top, const right, const bottom = p.layoutArea(clip);
         if (s.background_repeat[0]) x += @floor((left - x) / w) * w;
         if (s.background_repeat[1]) y += @floor((top - y) / h) * h;
         const limit = 200;
@@ -1121,6 +1104,12 @@ pub const Painter = struct {
             .right = Canvas.snap((x + w) * p.scale + p.x),
             .bottom = Canvas.snap((y + h) * p.scale + p.y),
         };
+    }
+
+    /// The left, top, right and bottom of what `r` covers, in the units of layout.
+    fn layoutArea(p: *const Painter, r: Canvas.Rect) [4]f32 {
+        const left, const top, const right, const bottom = r.floats();
+        return .{ (left - p.x) / p.scale, (top - p.y) / p.scale, (right - p.x) / p.scale, (bottom - p.y) / p.scale };
     }
 
     fn layerRect(p: *Painter, x: f32, y: f32, w: f32, h: f32) Canvas.Rect {
@@ -1154,17 +1143,8 @@ pub const Painter = struct {
     }
 
     fn addInset(path: *Path, r: Canvas.Rect, inset: f32, radii: [4]f32) Allocator.Error!void {
-        const left: f32 = @floatFromInt(r.left);
-        const top: f32 = @floatFromInt(r.top);
-        const right: f32 = @floatFromInt(r.right);
-        const bottom: f32 = @floatFromInt(r.bottom);
+        const left, const top, const right, const bottom = r.floats();
         try path.roundedRect(left + inset, top + inset, right - inset, bottom - inset, radii);
-    }
-
-    fn borderWidths(s: *const css.Style) [4]f32 {
-        var v: [4]f32 = undefined;
-        for (&v, s.border) |*w, b| w.* = b.used();
-        return v;
     }
 
     fn borders(p: *Painter, s: *const css.Style, x: f32, y: f32, w: f32, h: f32, ends: [2]bool) Allocator.Error!void {
@@ -1205,10 +1185,7 @@ pub const Painter = struct {
         if (is_solid and ink != null and (s.anyRadius() or is_mitred)) {
             var ring: Path = .{ .gpa = p.lib.gpa };
             defer ring.deinit();
-            const left: f32 = @floatFromInt(outer.left);
-            const top: f32 = @floatFromInt(outer.top);
-            const right: f32 = @floatFromInt(outer.right);
-            const bottom: f32 = @floatFromInt(outer.bottom);
+            const left, const top, const right, const bottom = outer.floats();
             if (is_plain and std.mem.allEqual(i32, &thick, 1) and right - left > 2 and bottom - top > 2) {
                 var radii = p.outerRadii(s, w, h);
                 for (&radii) |*r| r.* = @max(0, r.* - 0.5);

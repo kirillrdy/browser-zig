@@ -193,8 +193,7 @@ pub fn call(vm: *Vm, o: *Object, this: Value, args: []const Value) Error!Value {
 
 pub fn construct(vm: *Vm, o: *Object, args: []const Value, new_target: Value) Error!Value {
     const t = try trap(vm, o, .construct);
-    const target = if (new_target == Value.object(o)) new_target else new_target;
-    const f = t.function orelse return try vm.construct(.object(t.target), args, target);
+    const f = t.function orelse return try vm.construct(.object(t.target), args, new_target);
     const r = try vm.call(f, t.handler, &.{ .object(t.target), .object(try vm.newArray(args)), new_target });
     if (!r.isObject()) return vm.throwType("proxy [[Construct]] must return an object", .{});
     return r;

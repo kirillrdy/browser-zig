@@ -79,7 +79,7 @@ fn curve(s: *Stroker, p: []const Point) Allocator.Error!void {
     for (p[1..], p[0 .. p.len - 1]) |b, a| distinct += @intFromBool(!std.meta.eql(a, b));
     if (distinct < 2) return s.line(end);
     if (straight(p)) {
-        var turns: [3]f32 = undefined;
+        var turns: [2]f32 = undefined;
         for (turnsOf(p, &turns)) |t| try s.line(evaluate(p, t));
         return s.line(end);
     }
@@ -350,20 +350,18 @@ fn straight(p: []const Point) bool {
     return true;
 }
 
-fn turnsOf(p: []const Point, out: *[3]f32) []const f32 {
+fn turnsOf(p: []const Point, out: *[2]f32) []const f32 {
     const v = sub(p[p.len - 1], p[0]);
     const axis: usize = if (@abs(v[0]) > @abs(v[1])) 0 else 1;
-    var roots: [2]f32 = undefined;
     const n = if (p.len == 3)
-        EdgeClipper.unitRoots(0, p[2][axis] - 2 * p[1][axis] + p[0][axis], p[1][axis] - p[0][axis], &roots)
+        EdgeClipper.unitRoots(0, p[2][axis] - 2 * p[1][axis] + p[0][axis], p[1][axis] - p[0][axis], out)
     else
         EdgeClipper.unitRoots(
             p[3][axis] - p[0][axis] + 3 * (p[1][axis] - p[2][axis]),
             2 * (p[0][axis] - 2 * p[1][axis] + p[2][axis]),
             p[1][axis] - p[0][axis],
-            &roots,
+            out,
         );
-    @memcpy(out[0..n], roots[0..n]);
     return out[0..n];
 }
 

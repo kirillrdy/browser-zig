@@ -67,7 +67,6 @@ const Op = enum(u8) {
     any,
     any_line,
     set,
-    set_not,
     split,
     split_lazy,
     jump,
@@ -106,19 +105,9 @@ pub const Set = struct {
 
     fn contains(s: *const Set, c: u21) bool {
         if (c < 256) return s.low[c >> 6] >> @intCast(c & 63) & 1 == 1;
-        return inRanges(s.ranges, c);
+        return unicode.findRange(s.ranges, c) != null;
     }
 };
-
-fn inRanges(ranges: []const Range, c: u21) bool {
-    var low: usize = 0;
-    var high: usize = ranges.len;
-    while (low < high) {
-        const mid = (low + high) / 2;
-        if (c < ranges[mid][0]) high = mid else if (c > ranges[mid][1]) low = mid + 1 else return true;
-    }
-    return false;
-}
 
 const Node = union(enum) {
     empty,
@@ -419,10 +408,7 @@ const Parser = struct {
             }
             const edges = unicode.property(if (out.items.len == 0) "ID_Start" else "ID_Continue").?;
             if (c != '$' and c != '_' and !unicode.has(edges, c) and !(out.items.len > 0 and (c == 0x200C or c == 0x200D))) return p.fail("Invalid capture group name");
-            if (c >= 0x10000) {
-                try out.append(p.arena, @intCast(0xD800 + ((c - 0x10000) >> 10)));
-                try out.append(p.arena, @intCast(0xDC00 + ((c - 0x10000) & 0x3FF)));
-            } else try out.append(p.arena, @intCast(c));
+            try unicode.appendCodePoint(p.arena, &out, c);
         }
         if (out.items.len == 0) return p.fail("Invalid capture group name");
         return out.items;
@@ -547,16 +533,14 @@ const Parser = struct {
         switch (c) {
             'd' => try out.add('0', '9'),
             'D' => try out.addInverse(&.{.{ '0', '9' }}),
-            's' => for (spaces) |r| try out.add(r[0], r[1]),
+            's' => try out.addAll(&spaces),
             'S' => try out.addInverse(&spaces),
             'w', 'W' => {
                 var words: Builder = .{ .p = p };
-                for (word_ranges) |r| try words.add(r[0], r[1]);
+                try words.addAll(&word_ranges);
                 if (p.flags.ignore_case and p.full) try words.close();
                 const list = try words.normalized();
-                if (c == 'w') {
-                    for (list) |r| try out.add(r[0], r[1]);
-                } else try out.addInverse(list);
+                if (c == 'w') try out.addAll(list) else try out.addInverse(list);
             },
             'p', 'P' => {
                 if (!p.full) return false;
@@ -578,7 +562,7 @@ const Parser = struct {
                     error.Unknown => return p.fail("Invalid property name"),
                 };
                 if (c == 'p') {
-                    for (list.items) |r| try out.add(r[0], r[1]);
+                    try out.addAll(list.items);
                 } else if (p.flags.ignore_case and p.flags.unicode_sets) {
                     var folded: Builder = .{ .p = p, .ranges = list };
                     try folded.close();
@@ -638,7 +622,7 @@ const Parser = struct {
             if (negated and inner.strings.items.len > 0) return p.fail("Negated character class may contain strings");
             if (p.flags.ignore_case) try inner.close();
             const list = try inner.normalized();
-            if (negated) try b.addInverse(list) else for (list) |r| try b.add(r[0], r[1]);
+            if (negated) try b.addInverse(list) else try b.addAll(list);
             try b.strings.appendSlice(p.arena, inner.strings.items);
             return null;
         }
@@ -658,11 +642,7 @@ const Parser = struct {
                 try current.append(p.arena, if (p.take('\\')) try p.characterEscape(true) else p.next());
             }
         }
-        if (p.take('\\')) {
-            if (p.done()) return p.fail("\\ at end of pattern");
-            if (try p.classEscape(b)) return null;
-            return try p.characterEscape(true);
-        }
+        if (p.starts("\\")) return p.classAtom(b);
         const c = p.next();
         if (c < 0x80) {
             if (std.mem.findScalar(u8, "()[]{}/-|", @intCast(c)) != null) return p.fail("Invalid character in character class");
@@ -720,7 +700,7 @@ const Parser = struct {
         var set: Set = .{ .ranges = list };
         for (list) |r| {
             var c: u32 = r[0];
-            while (c <= r[1] and c < 256) : (c += 1) set.low[c >> 6] |= @as(u64, 1) << @intCast(c & 63);
+            while (c <= r[1] and c < 256) : (c += 1) setBit(&set.low, c);
         }
         const index: u32 = @intCast(p.sets.items.len);
         try p.sets.append(p.arena, set);
@@ -764,6 +744,10 @@ const Builder = struct {
         try b.ranges.append(b.p.arena, .{ from, to });
     }
 
+    fn addAll(b: *Builder, ranges: []const Range) Error!void {
+        try b.ranges.appendSlice(b.p.arena, ranges);
+    }
+
     fn addInverse(b: *Builder, sorted: []const Range) Error!void {
         var at: u32 = 0;
         for (sorted) |r| {
@@ -800,7 +784,7 @@ const Builder = struct {
         const context: Context = .{ .set = list, .out = b, .full = b.p.full, .wanted = &wanted };
         try unicode.eachCased(context, struct {
             fn f(x: Context, c: u21) Allocator.Error!void {
-                if (inRanges(x.set, c)) try x.wanted.put(x.out.p.arena, unicode.canonicalize(c, x.full), {});
+                if (unicode.findRange(x.set, c) != null) try x.wanted.put(x.out.p.arena, unicode.canonicalize(c, x.full), {});
             }
         }.f);
         try unicode.eachCased(context, struct {
@@ -1363,7 +1347,7 @@ fn Matcher(comptime C: type) type {
                         pc += 2;
                         break :blk true;
                     },
-                    .set_not, .fail => false,
+                    .fail => false,
                 };
                 if (ok) continue;
                 if (@atomicLoad(bool, m.stopped, .monotonic)) return error.Terminated;

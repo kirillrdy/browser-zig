@@ -196,10 +196,10 @@ fn addFace(lib: *Library, path: []const u8, member: u32) !void {
         const record = directory.from(12 + i * 16);
         if (record.bytes.len < 16) break;
         const tag = record.bytes[0..4];
-        for ([_][]const u8{ "glyf", "CFF2", "CFF ", "CBDT" }) |t| {
-            if (std.mem.eql(u8, tag, t)) has_outlines = true;
-            if (std.mem.eql(u8, tag, t) and t[3] == '2') varies = true;
-        }
+        for ([_][]const u8{ "glyf", "CFF2", "CFF ", "CBDT" }) |t| if (std.mem.eql(u8, tag, t)) {
+            has_outlines = true;
+            if (t[3] == '2') varies = true;
+        };
         const target, const buf: []u8 = if (std.mem.eql(u8, tag, "name"))
             .{ &name, &name_buf }
         else if (std.mem.eql(u8, tag, "OS/2"))
@@ -481,7 +481,7 @@ pub fn mask(lib: *Library, face: *Face, glyph: u16, size: f32, subpixel: u8) All
         defer scratch.deinit();
         const path = try lib.hintedOutline(scratch.allocator(), face, glyph, size, @as(f32, @floatFromInt(subpixel)) / subpixel_steps);
         const all = std.math.maxInt(i32);
-        entry.value_ptr.* = try Rasterizer.render(lib.arena.allocator(), &path, .nonzero, .{ .left = -all, .top = -all, .right = all, .bottom = all }, null);
+        entry.value_ptr.* = try Rasterizer.render(lib.arena.allocator(), &path, .nonzero, .{ .left = -all, .top = -all, .right = all, .bottom = all });
     }
     return entry.value_ptr.*;
 }
@@ -494,12 +494,12 @@ pub fn hintedOutline(lib: *Library, arena: Allocator, face: *Face, glyph: u16, s
         try addSynthesis(face, &path, size);
         return path;
     }
-    const shape = try font.load(arena, glyph);
     if (face.added.style) {
         const base = try outline(arena, face, glyph, size) orelse return path;
         for (base.points.items) |*p| p[0] += shift;
         return base;
     }
+    const shape = try font.load(arena, glyph);
     if (face.hinter == null) face.hinter = try .init(lib.arena.allocator(), font);
     const size_26_6: i32 = @intFromFloat(@min(size, 4096) * 64);
     try face.hinter.?.apply(arena, glyph, shape, font.units_per_em, size_26_6);

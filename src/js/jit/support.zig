@@ -24,6 +24,15 @@ fn give(vm: *Vm, result: Vm.Error!Value) u64 {
     return @backingInt(result catch |err| return fail(vm, err));
 }
 
+fn giveObject(vm: *Vm, result: Vm.Error!*object.Object) u64 {
+    return @backingInt(Value.object(result catch |err| return fail(vm, err)));
+}
+
+fn finish(vm: *Vm, result: Vm.Error!void) u64 {
+    result catch |err| return fail(vm, err);
+    return 0;
+}
+
 inline fn native(vm: *Vm, callee: *object.Object, this: Value, args: []const Value) Vm.Error!Value {
     try vm.checkNative();
     return vm.callNative(callee, &.{ .this = this, .args = args, .callee = callee });
@@ -34,6 +43,17 @@ pub fn step(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     return interpreter.step(vm) catch |err| fail(vm, err);
 }
 
+/// Pushes the frame of a getter if its code has been compiled. `back` is where it returns to.
+fn enterGetter(vm: *Vm, frame: *Vm.Frame, destination: u16, back: usize, getter: *object.Object, receiver: Value) ?u64 {
+    const code = getter.cell(bytecode.Closure).code;
+    if (code.call_entry == 0 or !code.isPlain()) return null;
+    vm.pushFrame(getter, receiver, .undefined, &.{}, false) catch |err| return fail(vm, err);
+    vm.frames[vm.depth - 1].destination = destination;
+    frame.return_address = back;
+    vm.jit.target = jit.entry(code, 0);
+    return entered_getter;
+}
+
 /// `back` is where a getter returns to.
 pub fn getProperty(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(.c) u64 {
     const i = frame.code.instructions[index];
@@ -41,16 +61,7 @@ pub fn getProperty(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(
     const cache = &frame.code.caches[i.cacheIndex()];
     if (base.isString()) if (vm.stringMember(cache.key)) |v| return @backingInt(v);
     if (base.isObject()) if (vm.knownGetter(base.asObject(), cache.key)) |getter| switch (getter.class) {
-        .function => {
-            const code = getter.cell(bytecode.Closure).code;
-            if (code.call_entry != 0 and code.isPlain()) {
-                vm.pushFrame(getter, base, .undefined, &.{}, false) catch |err| return fail(vm, err);
-                vm.frames[vm.depth - 1].destination = i.a;
-                frame.return_address = back;
-                vm.jit.target = jit.entry(code, 0);
-                return entered_getter;
-            }
-        },
+        .function => if (enterGetter(vm, frame, i.a, back, getter, base)) |result| return result,
         .native_function => return give(vm, native(vm, getter, base, &.{})),
         else => {},
     };
@@ -59,8 +70,7 @@ pub fn getProperty(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(
 
 pub fn setProperty(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     const i = frame.code.instructions[index];
-    vm.setCached(frame.registers[i.a], &frame.code.caches[i.cacheIndex()], frame.registers[i.b], frame.code.strict) catch |err| return fail(vm, err);
-    return 0;
+    return finish(vm, vm.setCached(frame.registers[i.a], &frame.code.caches[i.cacheIndex()], frame.registers[i.b], frame.code.strict));
 }
 
 pub fn getIndex(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
@@ -88,13 +98,11 @@ pub fn typeOf(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
 }
 
 pub fn newObject(vm: *Vm, _: *Vm.Frame, _: u32) callconv(.c) u64 {
-    const o = vm.newObject() catch |err| return fail(vm, err);
-    return @backingInt(Value.object(o));
+    return giveObject(vm, vm.newObject());
 }
 
 pub fn closure(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
-    const o = vm.newClosure(frame.code.functions[frame.code.instructions[index].index()], frame) catch |err| return fail(vm, err);
-    return @backingInt(Value.object(o));
+    return giveObject(vm, vm.newClosure(frame.code.functions[frame.code.instructions[index].index()], frame));
 }
 
 pub fn newArray(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
@@ -106,8 +114,7 @@ pub fn newArray(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
 
 pub fn arrayPush(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     const i = frame.code.instructions[index];
-    frame.registers[i.a].asObject().push(&vm.heap, frame.registers[i.b]) catch |err| return fail(vm, err);
-    return 0;
+    return finish(vm, frame.registers[i.a].asObject().push(&vm.heap, frame.registers[i.b]));
 }
 
 pub fn closeUpvalues(_: *Vm, frame: *Vm.Frame, _: u32) callconv(.c) u64 {
@@ -117,13 +124,11 @@ pub fn closeUpvalues(_: *Vm, frame: *Vm.Frame, _: u32) callconv(.c) u64 {
 
 pub fn setIndex(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     const i = frame.code.instructions[index];
-    interpreter.setIndex(vm, frame, i) catch |err| return fail(vm, err);
-    return 0;
+    return finish(vm, interpreter.setIndex(vm, frame, i));
 }
 
 pub fn defineField(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
-    interpreter.defineField(vm, frame, frame.code.instructions[index]) catch |err| return fail(vm, err);
-    return 0;
+    return finish(vm, interpreter.defineField(vm, frame, frame.code.instructions[index]));
 }
 
 pub fn forInStart(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
@@ -161,30 +166,26 @@ pub fn instanceOf(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
 pub fn copyProperties(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     const i = frame.code.instructions[index];
     const excluded: []const Value = if (i.x == 1) frame.registers[i.c..][0..frame.code.instructions[index + 1].a] else &.{};
-    interpreter.copyProperties(vm, frame.registers[i.a].asObject(), frame.registers[i.b], excluded) catch |err| return fail(vm, err);
-    return 0;
+    return finish(vm, interpreter.copyProperties(vm, frame.registers[i.a].asObject(), frame.registers[i.b], excluded));
 }
 
 pub fn createRest(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     const i = frame.code.instructions[index];
-    const o = vm.newArray(if (frame.arguments.len > i.b) frame.arguments[i.b..] else &.{}) catch |err| return fail(vm, err);
-    return @backingInt(Value.object(o));
+    return giveObject(vm, vm.newArray(if (frame.arguments.len > i.b) frame.arguments[i.b..] else &.{}));
 }
 
 pub fn createArguments(vm: *Vm, frame: *Vm.Frame, _: u32) callconv(.c) u64 {
-    const o = interpreter.createArguments(vm, frame) catch |err| return fail(vm, err);
-    return @backingInt(Value.object(o));
+    return giveObject(vm, interpreter.createArguments(vm, frame));
 }
 
 pub fn arraySpread(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     const i = frame.code.instructions[index];
     const Context = struct { vm: *Vm, o: *object.Object };
-    vm.iterate(frame.registers[i.b], Context{ .vm = vm, .o = frame.registers[i.a].asObject() }, struct {
+    return finish(vm, vm.iterate(frame.registers[i.b], Context{ .vm = vm, .o = frame.registers[i.a].asObject() }, struct {
         fn each(c: Context, v: Value) Vm.Error!void {
             try c.o.push(&c.vm.heap, v);
         }
-    }.each) catch |err| return fail(vm, err);
-    return 0;
+    }.each));
 }
 
 pub fn truthy(v: Value) callconv(.c) u64 {
@@ -204,7 +205,7 @@ fn pushed(vm: *Vm) u64 {
 pub fn call(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(.c) u64 {
     const i = frame.code.instructions[index];
     const callee = frame.registers[i.b];
-    if (callee.isObject() and callee.asObject().class == .native_function) {
+    if (callee.hasClass(.native_function)) {
         const n = callee.asObject().cell(function.Native);
         if (n.function != &object_builtins.call and n.function != &object_builtins.apply) {
             const v = native(vm, callee.asObject(), frame.registers[i.b + 1], frame.registers[i.b + 2 ..][0..i.c]) catch |err| return fail(vm, err);
@@ -228,15 +229,8 @@ pub fn callNativeGetter(vm: *Vm, frame: *Vm.Frame, index: u32, getter: *object.O
 
 pub fn callJsGetter(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize, getter: *object.Object, receiver: Value) callconv(.c) u64 {
     frame.pc = index + 1;
-    const code = getter.cell(bytecode.Closure).code;
-    if (code.call_entry != 0 and code.isPlain()) {
-        vm.pushFrame(getter, receiver, .undefined, &.{}, false) catch |err| return fail(vm, err);
-        vm.frames[vm.depth - 1].destination = frame.code.instructions[index].a;
-        frame.return_address = back;
-        vm.jit.target = jit.entry(code, 0);
-        return entered_getter;
-    }
-    return give(vm, vm.call(.object(getter), receiver, &.{}));
+    return enterGetter(vm, frame, frame.code.instructions[index].a, back, getter, receiver) orelse
+        give(vm, vm.call(.object(getter), receiver, &.{}));
 }
 
 pub fn callNativeSetter(vm: *Vm, frame: *Vm.Frame, index: u32, setter: *object.Object, receiver: Value, value: Value) callconv(.c) u64 {
@@ -259,42 +253,39 @@ pub fn callNativeApply(vm: *Vm, frame: *Vm.Frame, index: u32, callee: *object.Ob
     return give(vm, native(vm, callee, this_val, buf[0..argc]));
 }
 
-pub fn construct(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize, site_ptr: usize) callconv(.c) u64 {
+/// Has the site know the constructor that was just entered in `next`, if it creates its instances in the plain way.
+fn remember(vm: *Vm, site: *jit.ConstructSite, next: *const Vm.Frame) void {
+    if (!next.is_construct or !next.this.isObject() or next.callee.class != .function) return;
+    const c = next.callee.cell(bytecode.Closure);
+    if (c.code.is_derived or c.code.construct_entry == 0) return;
+    const e = next.callee.shape.find(vm.name(.prototype)) orelse return;
+    if (e.flags.accessor or e.slot >= object.Object.inline_count) return;
+    const proto = next.callee.inline_slots[e.slot];
+    const instance_shape = next.this.asObject().shape;
+    if (!proto.isObject() or proto.asObject().child_shape != instance_shape) return;
+    site.* = .{
+        .callee = next.callee,
+        .callee_shape = next.callee.shape,
+        .expected_proto = proto,
+        .instance_shape = instance_shape,
+        .closure = c,
+        .code = c.code,
+        .realm = c.realm,
+        .upvalue_table = c.upvalues().ptr,
+        .entry = c.code.construct_entry,
+        .register_count = c.code.register_count,
+        .proto_offset = @offsetOf(object.Object, "inline_slots") + @as(usize, e.slot) * 8,
+    };
+}
+
+pub fn construct(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize, site: ?*jit.ConstructSite) callconv(.c) u64 {
     const i = frame.code.instructions[index];
     const entered = interpreter.beginConstruct(vm, frame, i) catch |err| return fail(vm, err);
     frame.return_address = back;
     if (entered) {
         const next = &vm.frames[vm.depth - 1];
         const entry = pushed(vm);
-        if (site_ptr != 0 and entry > 1 and next.is_construct and next.this.isObject() and next.callee.class == .function) {
-            const c = next.callee.cell(bytecode.Closure);
-            if (!c.code.is_derived and c.code.construct_entry != 0) {
-                if (next.callee.shape.find(vm.name(.prototype))) |e| {
-                    if (!e.flags.accessor and e.slot < object.Object.inline_count) {
-                        const proto_val = next.callee.inline_slots[e.slot];
-                        if (proto_val.isObject()) {
-                            const proto = proto_val.asObject();
-                            if (proto.child_shape == next.this.asObject().shape) {
-                                const site: *jit.ConstructSite = @ptrFromInt(site_ptr);
-                                site.* = .{
-                                    .callee = next.callee,
-                                    .callee_shape = next.callee.shape,
-                                    .expected_proto = proto_val,
-                                    .instance_shape = next.this.asObject().shape,
-                                    .closure = c,
-                                    .code = c.code,
-                                    .realm = c.realm,
-                                    .upvalue_table = c.upvalues().ptr,
-                                    .entry = c.code.construct_entry,
-                                    .register_count = c.code.register_count,
-                                    .proto_offset = @offsetOf(object.Object, "inline_slots") + @as(usize, e.slot) * 8,
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        if (site) |s| if (entry > 1) remember(vm, s, next);
         return entry;
     }
     vm.jit.result = frame.registers[i.a];

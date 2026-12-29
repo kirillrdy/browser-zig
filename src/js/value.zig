@@ -2,6 +2,7 @@ const std = @import("std");
 const String = @import("string.zig").String;
 const Symbol = @import("string.zig").Symbol;
 const Object = @import("object.zig").Object;
+const Class = @import("object.zig").Class;
 const BigInt = @import("bigint.zig").BigInt;
 
 pub const Value = enum(u64) {
@@ -171,6 +172,10 @@ pub const Value = enum(u64) {
 
     pub fn toObjectOrNull(v: Value) ?*Object {
         return if (v.isObject()) v.asObject() else null;
+    }
+
+    pub fn hasClass(v: Value, class: Class) bool {
+        return v.isObject() and v.asObject().class == class;
     }
 
     pub fn heapPointer(v: Value) ?*anyopaque {

@@ -60,6 +60,10 @@ pub fn like(gpa: Allocator, p: *const Picture, width: u32) Allocator.Error!Pictu
     return init(gpa, width, p.height, p.depth, p.half_x, p.half_y, p.count);
 }
 
+pub fn halves(p: *const Picture, plane: usize) [2]u1 {
+    return if (plane > 0) .{ p.half_x, p.half_y } else .{ 0, 0 };
+}
+
 pub fn deinit(p: *Picture, gpa: Allocator) void {
     for (&p.planes) |*plane| {
         gpa.free(plane.memory);

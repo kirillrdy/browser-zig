@@ -337,7 +337,7 @@ fn playVideo(p: *Player) void {
         data.clearRetainingCapacity();
         const kept = data.appendSlice(p.gpa, packet.data);
         p.mutex.unlock(p.io);
-        const end = packet.time + packet.shift + (packet.end - packet.time);
+        const end = packet.end + packet.shift;
         const result: anyerror!?*Frame = if (kept) |_| switch (packet.codec) {
             .h264 => if (h264.decode(data.items[0..packet.config_size], data.items[packet.config_size..], packet.time + packet.shift, end)) |_| null else |err| err,
             else => vp9.decode(data.items),
@@ -494,7 +494,7 @@ fn runAudio(p: *Player) PulseAudio.Error!void {
         if (running and output == null) output = try .connect(p.gpa, io, p.sound.?.path, &p.sound.?.cookie);
         if (output) |*o| {
             if (running and o.stream == null) {
-                try o.start(false);
+                try o.start();
                 is_playing = true;
             } else if (o.stream != null and running != is_playing) {
                 try o.pause(!running);

@@ -98,7 +98,7 @@ fn gather(area: *const Area, mid: [*]u16, n: Neighbors) void {
     if (n.has_left) {
         const have = @min(height, n.rows);
         copyColumn(area, mid, 0, have);
-        @memset(start[height * 2 - height .. height * 2 - have], (mid - have)[0]);
+        @memset(start[height .. height * 2 - have], (mid - have)[0]);
         const more = if (n.has_bottom_left and n.rows > height) @min(height, n.rows - height) else 0;
         copyColumn(area, mid, height, more);
         @memset(start[0 .. height - more], (mid - height - more)[0]);

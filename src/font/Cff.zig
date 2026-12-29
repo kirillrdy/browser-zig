@@ -54,10 +54,7 @@ const Index = struct {
     fn get(i: Index, n: usize) Table {
         if (n >= i.count()) return .{};
         const base = i.body();
-        const start = base + i.offset(n);
-        const end = base + i.offset(n + 1);
-        if (end <= start or end > i.table.bytes.len) return .{};
-        return .{ .bytes = i.table.bytes[start..end] };
+        return i.table.between(base + i.offset(n), base + i.offset(n + 1));
     }
 };
 
@@ -110,13 +107,33 @@ fn lookUp(dict: Table, wanted: u16) ?[2]f64 {
     return all[2..].*;
 }
 
+/// The numbers that font dictionaries and glyph programs write alike.
+fn smallNumber(t: Table, at: *usize, b: u8) ?i32 {
+    switch (b) {
+        28 => {
+            at.* += 2;
+            return t.i16At(at.* - 2);
+        },
+        32...246 => return @as(i32, b) - 139,
+        247...250 => {
+            at.* += 1;
+            return (@as(i32, b) - 247) * 256 + t.u8At(at.* - 1) + 108;
+        },
+        251...254 => {
+            at.* += 1;
+            return -(@as(i32, b) - 251) * 256 - @as(i32, t.u8At(at.* - 1)) - 108;
+        },
+        else => return null,
+    }
+}
+
 fn lastOperands(comptime n: usize, dict: Table, wanted: u16) ?[n]f64 {
     var operands: [n]f64 = @splat(0);
     var at: usize = 0;
     while (at < dict.bytes.len) {
         const b = dict.u8At(at);
         at += 1;
-        const value: f64 = switch (b) {
+        const value: f64 = if (smallNumber(dict, &at, b)) |v| @floatFromInt(v) else switch (b) {
             0...24 => {
                 var op: u16 = b;
                 if (b == 12) {
@@ -126,10 +143,6 @@ fn lastOperands(comptime n: usize, dict: Table, wanted: u16) ?[n]f64 {
                 if (op == wanted) return operands;
                 operands = @splat(0);
                 continue;
-            },
-            28 => blk: {
-                at += 2;
-                break :blk @floatFromInt(dict.i16At(at - 2));
             },
             29 => blk: {
                 at += 4;
@@ -142,15 +155,6 @@ fn lastOperands(comptime n: usize, dict: Table, wanted: u16) ?[n]f64 {
                     if (digits & 0xF == 0xF) break;
                 }
                 continue;
-            },
-            32...246 => @floatFromInt(@as(i32, b) - 139),
-            247...250 => blk: {
-                at += 1;
-                break :blk @floatFromInt((@as(i32, b) - 247) * 256 + dict.u8At(at - 1) + 108);
-            },
-            251...254 => blk: {
-                at += 1;
-                break :blk @floatFromInt(-(@as(i32, b) - 251) * 256 - @as(i32, dict.u8At(at - 1)) - 108);
             },
             else => continue,
         };
@@ -196,10 +200,6 @@ fn standardName(code: u8) u16 {
 
 fn dictOf(f: *const Cff, glyph: u16) usize {
     const s = f.selector;
-    switch (s.bytes.len) {
-        0 => return 0,
-        else => {},
-    }
     switch (s.u8At(0)) {
         0 => return s.u8At(1 + @as(usize, glyph)),
         3 => {
@@ -313,32 +313,14 @@ const Run = struct {
         while (at < code.bytes.len and !r.ended) {
             const b = code.u8At(at);
             at += 1;
-            switch (b) {
-                28 => {
-                    try r.push(@floatFromInt(code.i16At(at)));
-                    at += 2;
-                    continue;
-                },
-                32...246 => {
-                    try r.push(@floatFromInt(@as(i32, b) - 139));
-                    continue;
-                },
-                247...250 => {
-                    try r.push(@floatFromInt((@as(i32, b) - 247) * 256 + code.u8At(at) + 108));
-                    at += 1;
-                    continue;
-                },
-                251...254 => {
-                    try r.push(@floatFromInt(-(@as(i32, b) - 251) * 256 - @as(i32, code.u8At(at)) - 108));
-                    at += 1;
-                    continue;
-                },
-                255 => {
-                    try r.push(@as(f32, @floatFromInt(@as(i32, @bitCast(code.u32At(at))))) / 65536);
-                    at += 4;
-                    continue;
-                },
-                else => {},
+            if (smallNumber(code, &at, b)) |n| {
+                try r.push(@floatFromInt(n));
+                continue;
+            }
+            if (b == 255) {
+                try r.push(@as(f32, @floatFromInt(@as(i32, @bitCast(code.u32At(at))))) / 65536);
+                at += 4;
+                continue;
             }
             if (r.budget == 0) return error.Malformed;
             r.budget -= 1;

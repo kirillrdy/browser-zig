@@ -1,4 +1,5 @@
 const std = @import("std");
+const dom = @import("../dom.zig");
 const Allocator = std.mem.Allocator;
 const Page = @import("../Page.zig");
 const selector = @import("../css/selector.zig");
@@ -43,7 +44,7 @@ pub const Filter = union(enum) {
             .tag => |t| if (n.element()) |e| (std.mem.eql(u8, t, "*") or (if (e.namespace == .html) std.ascii.eqlIgnoreCase(t, e.name) else std.mem.eql(u8, t, e.name))) else false,
             .class => |c| blk: {
                 const own = n.attr("class") orelse break :blk false;
-                var words = std.mem.tokenizeAny(u8, c, " \t\r\n\x0c");
+                var words = dom.splitWords(c);
                 var any = false;
                 while (words.next()) |w| {
                     any = true;
@@ -112,18 +113,18 @@ pub const List = struct {
     }
 
     fn trace(o: *Object, h: *js.Heap) void {
-        const l: *List = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const l = b.hostData(List, o);
         if (l.page.window) |w| h.markCell(w);
     }
 
     fn finalize(o: *Object, gpa: Allocator) void {
-        const l: *List = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const l = b.hostData(List, o);
         l.items.deinit(gpa);
         gpa.destroy(l);
     }
 
     fn get(vm: *Vm, o: *Object, key: Value) Error!?Value {
-        const l: *List = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const l = b.hostData(List, o);
         if (key.isInt()) {
             const items = try l.refresh();
             const i: usize = @intCast(key.asInt());
@@ -133,8 +134,12 @@ pub const List = struct {
         if (key == vm.name(.length) or key == vm.name(.constructor)) return null;
         const name = try b.string(vm, key);
         if (name.len == 0) return null;
+        return if (try l.named(name)) |n| try b.wrap(n) else null;
+    }
+
+    fn named(l: *List, name: []const u8) Error!?*Node {
         for (try l.refresh()) |n| {
-            for ([_][]const u8{ "id", "name" }) |a| if (n.attr(a)) |v| if (std.mem.eql(u8, v, name)) return try b.wrap(n);
+            for ([_][]const u8{ "id", "name" }) |a| if (n.attr(a)) |v| if (std.mem.eql(u8, v, name)) return n;
         }
         return null;
     }
@@ -147,7 +152,7 @@ pub const List = struct {
     }
 
     fn keys(_: *Vm, o: *Object, out: *std.ArrayList(Value)) Error!void {
-        const l: *List = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const l = b.hostData(List, o);
         for (0..(try l.refresh()).len) |i| try out.append(l.page.gpa, .int(@intCast(i)));
     }
 };
@@ -163,8 +168,7 @@ fn make(page: *Page, root: ?*Node, filter: Filter) Error!struct { Value, *List }
         .options => .HTMLOptionsCollection,
         else => .HTMLCollection,
     };
-    const o = try vm.newObjectWith(page.prototype(interface), .host);
-    o.data = .{ .host = .{ .class = &list_class, .ptr = l } };
+    const o = try b.newHost(vm, page.prototype(interface), .host, &list_class, l);
     return .{ .object(o), l };
 }
 
@@ -189,7 +193,7 @@ fn controlsObject(owner: *Node) Error!*Object {
 }
 
 pub fn formProperty(vm: *Vm, o: *Object, key: Value) Error!?Value {
-    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const node = b.hostData(Node, o);
     if (!node.isTag(.form) or !(key.isInt() or key.isString())) return null;
     return List.get(vm, try controlsObject(node), key);
 }
@@ -203,14 +207,14 @@ pub fn cached(root: *Node, comptime filter: std.meta.Tag(Filter)) Error!Value {
     const wrapper = (try b.wrap(root)).asObject();
     const vm = page.engine.vm;
     const key: Value = .symbol(page.engine.private[if (filter == .child_nodes) 0 else 1]);
-    if (wrapper.shape.find(key)) |e| return wrapper.slot(e.slot).*;
+    if (b.kept(wrapper, key)) |v| return v;
     const v = try live(root, @unionInit(Filter, @tagName(filter), {}));
     try vm.define(wrapper, key, v, .method);
     return v;
 }
 
 fn thisList(vm: *Vm, c: *const Call) Error!*List {
-    return @ptrCast(@alignCast(b.hostPointer(c.this, &list_class) orelse return vm.throwType("Illegal invocation", .{})));
+    return b.thisHost(List, vm, c.this, &list_class);
 }
 
 fn length(vm: *Vm, c: *const Call) Error!Value {
@@ -225,9 +229,7 @@ fn item(vm: *Vm, c: *const Call) Error!Value {
 
 fn namedItem(vm: *Vm, c: *const Call) Error!Value {
     const l = try thisList(vm, c);
-    const name = try b.string(vm, c.arg(0));
-    for (try l.refresh()) |n| for ([_][]const u8{ "id", "name" }) |a| if (n.attr(a)) |v| if (std.mem.eql(u8, v, name)) return b.wrap(n);
-    return .null;
+    return b.wrapOptional(try l.named(try b.string(vm, c.arg(0))));
 }
 
 fn forEach(vm: *Vm, c: *const Call) Error!Value {
@@ -241,17 +243,22 @@ fn forEach(vm: *Vm, c: *const Call) Error!Value {
     }
 }
 
-const Tokens = struct { node: *Node, attribute: []const u8 };
+/// The attributes that have a token list, in the order that `tokenList` counts them.
+pub const token_attributes = [_][]const u8{ "class", "rel", "sandbox" };
+
+const Tokens = struct {
+    node: *Node,
+    attribute: []const u8,
+
+    fn text(t: Tokens) []const u8 {
+        return t.node.attr(t.attribute) orelse "";
+    }
+};
 
 fn tokensOf(vm: *Vm, v: Value) Error!Tokens {
-    if (v.isObject() and v.asObject().class == .host and v.asObject().data.host.class == &tokens_class) {
-        const o = v.asObject();
-        const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
-        const attribute = o.shape.find(.symbol(b.engineOf(vm).private[2]));
-        const kind = if (attribute) |a| o.slot(a.slot).* else Value.int(0);
-        return .{ .node = node, .attribute = if (kind == Value.int(2)) "sandbox" else if (kind == Value.int(1)) "rel" else "class" };
-    }
-    return vm.throwType("Illegal invocation", .{});
+    const node = try b.thisHost(Node, vm, v, &tokens_class);
+    const which = b.kept(v.asObject(), .symbol(b.engineOf(vm).private[2])) orelse Value.int(0);
+    return .{ .node = node, .attribute = token_attributes[@intCast(which.asInt())] };
 }
 
 fn tokensGet(vm: *Vm, o: *Object, key: Value) Error!?Value {
@@ -261,7 +268,7 @@ fn tokensGet(vm: *Vm, o: *Object, key: Value) Error!?Value {
 }
 
 fn tokenAt(vm: *Vm, t: Tokens, index: usize) Error!?Value {
-    const words = try split(vm, t.node.attr(t.attribute) orelse "");
+    const words = try split(vm, t.text());
     return if (index < words.len) try b.text(vm, words[index]) else null;
 }
 
@@ -270,15 +277,9 @@ const tokens_class: HostClass = .{ .name = "DOMTokenList", .get = tokensGet, .tr
 pub fn tokenList(vm: *Vm, node: *Node, which: u2) Error!Value {
     const page = b.pageOfNode(node);
     const wrapper = (try b.wrap(node)).asObject();
-    const slot: usize = switch (which) {
-        0 => 3,
-        1 => 4,
-        else => 7,
-    };
-    const key: Value = .symbol(page.engine.private[slot]);
-    if (wrapper.shape.find(key)) |e| return wrapper.slot(e.slot).*;
-    const o = try vm.newObjectWith(page.prototype(.DOMTokenList), .host);
-    o.data = .{ .host = .{ .class = &tokens_class, .ptr = node } };
+    const key: Value = .symbol(page.engine.private[([_]usize{ 3, 4, 7 })[which]]);
+    if (b.kept(wrapper, key)) |v| return v;
+    const o = try b.newHost(vm, page.prototype(.DOMTokenList), .host, &tokens_class, node);
     try vm.define(o, .symbol(page.engine.private[2]), .int(which), .constant);
     try vm.define(wrapper, key, .object(o), .method);
     return .object(o);
@@ -287,7 +288,7 @@ pub fn tokenList(vm: *Vm, node: *Node, which: u2) Error!Value {
 fn split(vm: *Vm, text: []const u8) Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const a = b.scratch(vm);
-    var it = std.mem.tokenizeAny(u8, text, " \t\r\n\x0c");
+    var it = dom.splitWords(text);
     outer: while (it.next()) |w| {
         for (out.items) |o| if (std.mem.eql(u8, o, w)) continue :outer;
         try out.append(a, w);
@@ -306,7 +307,7 @@ const Change = enum(u32) { add, remove, toggle, replace, contains };
 
 fn changeTokens(vm: *Vm, c: *const Call) Error!Value {
     const t = try tokensOf(vm, c.this);
-    const current = t.node.attr(t.attribute) orelse "";
+    const current = t.text();
     const kind: Change = @fromBackingInt(c.native().magic);
     if (kind == .contains) return .boolean(selector.hasWord(current, try b.string(vm, c.arg(0))));
     const a = b.scratch(vm);
@@ -362,7 +363,7 @@ fn indexOf(words: []const []const u8, token: []const u8) ?usize {
 
 fn tokensValue(vm: *Vm, c: *const Call) Error!Value {
     const t = try tokensOf(vm, c.this);
-    return b.text(vm, t.node.attr(t.attribute) orelse "");
+    return b.text(vm, t.text());
 }
 
 fn setTokensValue(vm: *Vm, c: *const Call) Error!Value {
@@ -373,7 +374,7 @@ fn setTokensValue(vm: *Vm, c: *const Call) Error!Value {
 
 fn tokensLength(vm: *Vm, c: *const Call) Error!Value {
     const t = try tokensOf(vm, c.this);
-    return .int(@intCast((try split(vm, t.node.attr(t.attribute) orelse "")).len));
+    return .int(@intCast((try split(vm, t.text())).len));
 }
 
 fn tokensItem(vm: *Vm, c: *const Call) Error!Value {
@@ -382,32 +383,26 @@ fn tokensItem(vm: *Vm, c: *const Call) Error!Value {
 
 fn tokensForEach(vm: *Vm, c: *const Call) Error!Value {
     const t = try tokensOf(vm, c.this);
-    for (try split(vm, t.node.attr(t.attribute) orelse ""), 0..) |w, i| _ = try vm.call(c.arg(0), c.arg(1), &.{ try b.text(vm, w), .int(@intCast(i)), c.this });
+    for (try split(vm, t.text()), 0..) |w, i| _ = try vm.call(c.arg(0), c.arg(1), &.{ try b.text(vm, w), .int(@intCast(i)), c.this });
     return .undefined;
 }
 
 fn tokensSupports(vm: *Vm, c: *const Call) Error!Value {
     const t = try tokensOf(vm, c.this);
     const token = try b.string(vm, c.arg(0));
-    if (std.mem.eql(u8, t.attribute, "sandbox")) {
-        for ([_][]const u8{
-            "allow-downloads",                         "allow-forms",                              "allow-modals",                            "allow-orientation-lock",
-            "allow-pointer-lock",                      "allow-popups",                             "allow-popups-to-escape-sandbox",          "allow-presentation",
-            "allow-same-origin",                       "allow-scripts",                            "allow-storage-access-by-user-activation", "allow-top-navigation",
-            "allow-top-navigation-by-user-activation", "allow-top-navigation-to-custom-protocols",
-        }) |k| if (std.ascii.eqlIgnoreCase(token, k)) return .true;
-        return .false;
-    }
-    if (std.mem.eql(u8, t.attribute, "rel")) {
-        for ([_][]const u8{
-            "alternate",  "author",     "bookmark", "canonical",     "dns-prefetch", "external", "help",
-            "icon",       "license",    "manifest", "modulepreload", "next",         "nofollow", "noopener",
-            "noreferrer", "opener",     "pingback", "preconnect",    "prefetch",     "preload",  "prev",
-            "search",     "stylesheet", "tag",
-        }) |k| if (std.ascii.eqlIgnoreCase(token, k)) return .true;
-        return .false;
-    }
-    return vm.throwType("DOMTokenList has no supported tokens.", .{});
+    const supported: []const []const u8 = if (std.mem.eql(u8, t.attribute, "sandbox")) &.{
+        "allow-downloads",                         "allow-forms",                              "allow-modals",                            "allow-orientation-lock",
+        "allow-pointer-lock",                      "allow-popups",                             "allow-popups-to-escape-sandbox",          "allow-presentation",
+        "allow-same-origin",                       "allow-scripts",                            "allow-storage-access-by-user-activation", "allow-top-navigation",
+        "allow-top-navigation-by-user-activation", "allow-top-navigation-to-custom-protocols",
+    } else if (std.mem.eql(u8, t.attribute, "rel")) &.{
+        "alternate",  "author",     "bookmark", "canonical",     "dns-prefetch", "external", "help",
+        "icon",       "license",    "manifest", "modulepreload", "next",         "nofollow", "noopener",
+        "noreferrer", "opener",     "pingback", "preconnect",    "prefetch",     "preload",  "prev",
+        "search",     "stylesheet", "tag",
+    } else return vm.throwType("DOMTokenList has no supported tokens.", .{});
+    for (supported) |k| if (std.ascii.eqlIgnoreCase(token, k)) return .true;
+    return .false;
 }
 
 const data_class: HostClass = .{ .name = "DOMStringMap", .get = dataGet, .set = dataSet, .delete = dataDelete, .keys = dataKeys, .trace = b.node_class.trace };
@@ -426,24 +421,24 @@ fn dataName(vm: *Vm, key: Value) Error!?[]const u8 {
 }
 
 fn dataGet(vm: *Vm, o: *Object, key: Value) Error!?Value {
-    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const node = b.hostData(Node, o);
     return try b.text(vm, node.attr((try dataName(vm, key)) orelse return null) orelse return null);
 }
 
 fn dataSet(vm: *Vm, o: *Object, key: Value, v: Value) Error!bool {
-    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const node = b.hostData(Node, o);
     try tree.setAttribute(node, (try dataName(vm, key)) orelse return false, try b.string(vm, v));
     return true;
 }
 
 fn dataDelete(vm: *Vm, o: *Object, key: Value) Error!bool {
-    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const node = b.hostData(Node, o);
     try tree.setAttribute(node, (try dataName(vm, key)) orelse return false, null);
     return true;
 }
 
 fn dataKeys(vm: *Vm, o: *Object, out: *std.ArrayList(Value)) Error!void {
-    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const node = b.hostData(Node, o);
     const a = b.scratch(vm);
     for (node.element().?.attributes.items) |attribute| {
         if (!std.mem.startsWith(u8, attribute.name, "data-")) continue;
@@ -462,8 +457,7 @@ fn dataKeys(vm: *Vm, o: *Object, out: *std.ArrayList(Value)) Error!void {
 }
 
 pub fn dataset(vm: *Vm, node: *Node) Error!Value {
-    const o = try vm.newObjectWith(b.pageOfNode(node).prototype(.DOMStringMap), .host);
-    o.data = .{ .host = .{ .class = &data_class, .ptr = node } };
+    const o = try b.newHost(vm, b.pageOfNode(node).prototype(.DOMStringMap), .host, &data_class, node);
     return .object(o);
 }
 
@@ -486,7 +480,7 @@ pub fn attributeObject(vm: *Vm, node: *Node, name: []const u8) Error!Value {
 const attributes_class: HostClass = .{ .name = "NamedNodeMap", .get = attributesGet, .keys = attributesKeys, .trace = b.node_class.trace };
 
 fn attributesGet(vm: *Vm, o: *Object, key: Value) Error!?Value {
-    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const node = b.hostData(Node, o);
     const list = node.element().?.attributes.items;
     if (key.isInt()) {
         const i: usize = @intCast(key.asInt());
@@ -498,18 +492,17 @@ fn attributesGet(vm: *Vm, o: *Object, key: Value) Error!?Value {
 }
 
 fn attributesKeys(vm: *Vm, o: *Object, out: *std.ArrayList(Value)) Error!void {
-    const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const node = b.hostData(Node, o);
     for (0..node.element().?.attributes.items.len) |i| try out.append(vm.gpa, .int(@intCast(i)));
 }
 
 pub fn attributes(vm: *Vm, node: *Node) Error!Value {
-    const o = try vm.newObjectWith(b.pageOfNode(node).prototype(.NamedNodeMap), .host);
-    o.data = .{ .host = .{ .class = &attributes_class, .ptr = node } };
+    const o = try b.newHost(vm, b.pageOfNode(node).prototype(.NamedNodeMap), .host, &attributes_class, node);
     return .object(o);
 }
 
 fn attributesNode(vm: *Vm, v: Value) Error!*Node {
-    return @ptrCast(@alignCast(b.hostPointer(v, &attributes_class) orelse return vm.throwType("Illegal invocation", .{})));
+    return b.thisHost(Node, vm, v, &attributes_class);
 }
 
 fn attributesLength(vm: *Vm, c: *const Call) Error!Value {

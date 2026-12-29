@@ -9,7 +9,6 @@ const Fragment = layout.Fragment;
 const Builder = @import("../layout/Builder.zig");
 const columns = @import("../layout/columns.zig");
 const Slice = columns.Slice;
-const sizes = @import("../layout/sizes.zig");
 const svg = @import("../image/svg.zig");
 const Library = @import("../font/Library.zig");
 const Page = @import("../Page.zig");
@@ -51,8 +50,7 @@ pub const Rect = struct {
 
 pub fn currentStyle(page: *const Page, node: *const Node) ?*const css.Style {
     if (node.style_generation != page.cascade.generation) return null;
-    const computed: *const css.Computed = @ptrCast(@alignCast(node.computed orelse return null));
-    return computed.style;
+    return (Builder.computedOf(node) orelse return null).style;
 }
 
 fn isShown(page: *const Page, node: *const Node) bool {
@@ -242,12 +240,18 @@ fn svgRoot(node: *Node) ?*Node {
     return found;
 }
 
+/// Where the content of a box begins, within its border and padding.
+fn contentStart(box: *const Box) [2]f32 {
+    const e = box.borders();
+    const p = &box.style.padding;
+    return .{ e[3] + p[3].resolve(box.width), e[0] + p[0].resolve(box.width) };
+}
+
 fn svgPlace(page: *const Page, root: *Node, node: *Node) ?Transform {
     const box = Builder.boxOf(root, page.generation) orelse return null;
     const e = box.borders();
     const s = box.style;
-    const left = e[3] + s.padding[3].resolve(box.width);
-    const top = e[0] + s.padding[0].resolve(box.width);
+    const left, const top = contentStart(box);
     const width = box.width - left - e[1] - s.padding[1].resolve(box.width);
     const height = box.height - top - e[2] - s.padding[2].resolve(box.width);
     const base = placeIn(page, box, true).compose(.{ .e = left, .f = top }).compose(svg.fitOf(root, width, height) orelse return null);
@@ -260,20 +264,18 @@ fn chain(root: *const Node, node: *const Node) Transform {
     return chain(root, p).compose(svg.placeOf(node));
 }
 
-pub fn svgMatrix(page: *Page, node: *Node, to_screen: bool) Allocator.Error![6]f64 {
+pub fn svgMatrix(page: *Page, node: *Node, to_screen: bool) Allocator.Error!Transform {
     const root = svgRoot(node) orelse node;
     _ = try prepare(page, node);
-    var t: Transform = undefined;
     if (to_screen) {
-        t = svgPlace(page, root, node) orelse Transform{};
+        var t = svgPlace(page, root, node) orelse Transform{};
         t.e -= page.scroll[0];
         t.f -= page.scroll[1];
-    } else {
-        const box = Builder.boxOf(root, page.generation);
-        const fit = if (box) |b| svg.fitOf(root, b.width, b.height) orelse Transform{} else Transform{};
-        t = fit.compose(chain(root, node));
+        return t;
     }
-    return .{ t.a, t.b, t.c, t.d, t.e, t.f };
+    const box = Builder.boxOf(root, page.generation);
+    const fit = if (box) |b| svg.fitOf(root, b.width, b.height) orelse Transform{} else Transform{};
+    return fit.compose(chain(root, node));
 }
 
 pub fn layoutRectOf(page: *Page, node: *Node) Allocator.Error!?Rect {
@@ -306,7 +308,10 @@ fn anyRect(page: *Page, node: *Node, with_transforms: bool) Allocator.Error!?Rec
 }
 
 pub fn rectOf(page: *Page, node: *Node) Allocator.Error!?Rect {
-    const r = (try anyRect(page, node, true)) orelse return null;
+    return onScreen(page, (try anyRect(page, node, true)) orelse return null);
+}
+
+fn onScreen(page: *const Page, r: Rect) Rect {
     return r.moved(-page.scroll[0], -page.scroll[1]);
 }
 
@@ -314,7 +319,7 @@ pub fn rectsOf(page: *Page, a: Allocator, node: *Node) Allocator.Error![]const R
     var out: std.ArrayList(Rect) = .empty;
     if (!try prepare(page, node)) return out.items;
     if (Builder.boxOf(node, page.generation)) |box| {
-        for (try partsOf(page, a, box, true)) |p| try out.append(a, p.rect.moved(-page.scroll[0], -page.scroll[1]));
+        for (try partsOf(page, a, box, true)) |p| try out.append(a, onScreen(page, p.rect));
         return out.items;
     }
     if (svgRoot(node) != null) {
@@ -322,7 +327,7 @@ pub fn rectsOf(page: *Page, a: Allocator, node: *Node) Allocator.Error![]const R
         return out.items;
     }
     for (try fragmentsOf(page, a, node)) |f| {
-        const r = fragmentRect(page, f, true).moved(-page.scroll[0], -page.scroll[1]);
+        const r = onScreen(page, fragmentRect(page, f, true));
         if (out.items.len > 0) {
             const last = &out.items[out.items.len - 1];
             if (r.y < last.y + last.height and last.y < r.y + r.height and r.x <= last.x + last.width + 0.5 and r.x + r.width >= last.x) {
@@ -494,8 +499,7 @@ const Hit = struct {
         const node = box.node orelse return null;
         if (box.replaced) |r| if (r.content == .svg) {
             const e = box.borders();
-            const left = e[3] + box.style.padding[3].resolve(box.width);
-            const top = e[0] + box.style.padding[0].resolve(box.width);
+            const left, const top = contentStart(box);
             if (svg.fitOf(node, box.width - left - e[1], box.height - top - e[2])) |fit| {
                 if (try svg.hit(h.page.engine.lib, node, fit, x - left, y - top)) |n| return n;
             }
@@ -579,14 +583,8 @@ pub fn processedOffset(node: *const Node, style: *const css.Style, raw: usize, t
             if (i >= raw) return out;
         } else if (out >= raw and !(after_space and std.ascii.isWhitespace(c))) return i;
         if (std.ascii.isWhitespace(c)) {
-            if (c == '\n' and ws.keepsNewlines()) {
-                if (out > 0 and after_space) out -= 0;
-                out += 1;
-                after_space = true;
-            } else {
-                if (!after_space) out += 1;
-                after_space = true;
-            }
+            if (!after_space or (c == '\n' and ws.keepsNewlines())) out += 1;
+            after_space = true;
         } else {
             out += 1;
             after_space = false;
@@ -649,7 +647,7 @@ fn inFragment(page: *Page, f: Found, offset: usize) Allocator.Error!?Rect {
     const width = try Library.Text.caret(lib, try f.fragment.textStyle(lib), string, inside);
     const s = f.box.scrollOf();
     const r: Rect = .{ .x = f.fragment.x + width - s[0], .y = f.fragment.top - s[1], .width = 0, .height = f.fragment.height };
-    return r.through(fragmentPlace(page, f, true)).moved(-page.scroll[0], -page.scroll[1]);
+    return onScreen(page, r.through(fragmentPlace(page, f, true)));
 }
 
 pub fn fieldCaret(page: *Page, node: *Node, offset: usize) Allocator.Error!?Rect {
@@ -718,7 +716,7 @@ pub fn pointAt(page: *Page, x: f32, y: f32) Allocator.Error!?range.Point {
     var it: ?*Node = top;
     while (it) |n| : (it = n.following(top)) if (n.data == .text) {
         for (try fragmentsOf(page, a, n)) |f| if (f.fragment.content == .text) {
-            const r = fragmentRect(page, f, true).moved(-page.scroll[0], -page.scroll[1]);
+            const r = onScreen(page, fragmentRect(page, f, true));
             const dy = @max(0, @max(r.y - y, y - r.y - r.height));
             const dx = @max(0, @max(r.x - x, x - r.x - r.width));
             const distance = dy * 1000 + dx;
@@ -748,7 +746,7 @@ pub fn fieldOffsetAt(page: *Page, node: *Node, x: f32, y: f32) Allocator.Error!u
     var best: ?Found = null;
     for (box.fragments) |*f| if (f.content == .text) {
         const found: Found = .{ .fragment = f, .box = box };
-        const r = fragmentRect(page, found, true).moved(-page.scroll[0], -page.scroll[1]);
+        const r = onScreen(page, fragmentRect(page, found, true));
         if (best != null and y < r.y) break;
         best = found;
     };

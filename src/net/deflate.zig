@@ -35,13 +35,11 @@ pub const Inflater = struct {
             if (out.written().len - start > max) return error.TooLong;
         }
         const all = out.written();
-        if (keeps_history) try f.remember(gpa, all[all.len -| history_len..]);
+        if (keeps_history) {
+            f.history.clearRetainingCapacity();
+            try f.history.appendSlice(gpa, all[all.len -| history_len..]);
+        }
         return gpa.dupe(u8, all[start..]);
-    }
-
-    fn remember(f: *Inflater, gpa: Allocator, bytes: []const u8) Allocator.Error!void {
-        f.history.clearRetainingCapacity();
-        try f.history.appendSlice(gpa, bytes);
     }
 };
 

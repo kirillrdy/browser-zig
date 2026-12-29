@@ -160,12 +160,8 @@ fn groupIsRequired(n: *Node) bool {
     const name = n.attr("name") orelse return false;
     if (name.len == 0) return false;
     const form = forms.formOf(n);
-    const top = n.topmost();
-    var it: ?*Node = top;
-    while (it) |x| : (it = x.following(top)) {
-        if (!x.isTag(.input) or x.attr("required") == null or forms.inputType(x) != .radio) continue;
-        if (std.mem.eql(u8, x.attr("name") orelse continue, name) and forms.formOf(x) == form) return true;
-    }
+    var it: forms.RadioIterator = .init(n);
+    while (it.next()) |x| if (x.attr("required") != null and forms.formOf(x) == form) return true;
     return false;
 }
 
@@ -192,9 +188,7 @@ fn fitsPattern(a: Allocator, n: *Node, pattern: []const u8, value: []const u8) A
 fn wide(a: Allocator, text: []const u8) Allocator.Error![]const u16 {
     var out: std.ArrayList(u16) = .empty;
     var it: @import("../js/string.zig").Decoder = .{ .bytes = text };
-    while (it.next()) |c| if (c >= 0x10000) {
-        try out.appendSlice(a, &.{ @intCast(0xD800 + ((c - 0x10000) >> 10)), @intCast(0xDC00 + ((c - 0x10000) & 0x3FF)) });
-    } else try out.append(a, @intCast(c));
+    while (it.next()) |c| try @import("../js/unicode.zig").appendCodePoint(a, &out, c);
     return out.items;
 }
 

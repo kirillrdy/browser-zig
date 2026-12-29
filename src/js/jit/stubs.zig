@@ -47,6 +47,10 @@ fn Entries(comptime T: type) type {
         closure: T,
         for_in_next: T,
         type_of: T,
+
+        pub fn helper(e: @This(), name: HelperName) T {
+            return e.helpers[@backingInt(name)];
+        }
     };
 }
 
@@ -62,7 +66,6 @@ pub const empty = .r15;
 pub const int_tag = 0xFFF9;
 pub const object_tag = 0xFFFA;
 pub const string_tag = 0xFFFB;
-pub const symbol_tag = 0xFFFC;
 pub const special_tag = 0xFFFD;
 pub const bigint_tag = 0xFFFE;
 
@@ -72,13 +75,18 @@ pub const vm = struct {
     pub const depth = @offsetOf(Vm, "depth");
     pub const realm = @offsetOf(Vm, "realm");
     pub const interrupt = @offsetOf(Vm, "interrupt");
-    pub const allocated = @offsetOf(Vm, "heap") + @offsetOf(@import("../Heap.zig"), "allocated");
-    pub const threshold = @offsetOf(Vm, "heap") + @offsetOf(@import("../Heap.zig"), "threshold");
-    pub const prototype_epoch = @offsetOf(Vm, "heap") + @offsetOf(@import("../Heap.zig"), "prototype_epoch");
+    pub const allocated = @offsetOf(Vm, "heap") + @offsetOf(Heap, "allocated");
+    pub const threshold = @offsetOf(Vm, "heap") + @offsetOf(Heap, "threshold");
+    pub const prototype_epoch = @offsetOf(Vm, "heap") + @offsetOf(Heap, "prototype_epoch");
     pub const stack_limit = @offsetOf(Vm, "jit") + @offsetOf(jit.State, "stack_limit");
     pub const result = @offsetOf(Vm, "jit") + @offsetOf(jit.State, "result");
     pub const target = @offsetOf(Vm, "jit") + @offsetOf(jit.State, "target");
 };
+
+/// Where a realm has that object.
+pub fn intrinsic(i: Realm.Intrinsic) usize {
+    return @offsetOf(Realm, "intrinsics") + @as(usize, @backingInt(i)) * 8;
+}
 
 pub fn cellOffset() usize {
     var o: Object = undefined;
@@ -103,14 +111,9 @@ pub fn generate(v: *Vm, m: *Memory) !Shared {
 
 const Labels = Entries(Assembler.Label);
 
-pub fn finishEntry(a: *Assembler) Assembler.Error!void {
-    try a.immediate(object_bits, @as(u64, object_tag) << 48);
-    try restoreConstants(a);
-}
-
-fn restoreConstants(a: *Assembler) Assembler.Error!void {
-    try a.immediate(int_bits, @as(u64, int_tag) << 48);
-    try a.immediate(empty, @backingInt(Value.empty));
+/// Where `lea` finds a value that is close to the empty one.
+pub fn special(v: Value) Assembler.Mem {
+    return .{ .base = empty, .disp = @intCast(@as(i64, @bitCast(@backingInt(v) -% @backingInt(Value.empty)))) };
 }
 
 const traces_allocations = @import("builtin").mode == .debug;
@@ -173,29 +176,29 @@ const Generator = struct {
         try g.typedSet();
         const probe = try a.label();
         l.find_index = try a.bound();
-        try g.findIndex(probe, l.helpers[@backingInt(HelperName.getIndex)]);
+        try g.findIndex(probe, l.helper(.getIndex));
         l.find_property = try a.bound();
         try a.load(.qword, .rdi, at(.rcx, @offsetOf(bytecode.Cache, "key")));
-        try a.leaLabel(.r10, l.helpers[@backingInt(HelperName.getProperty)]);
+        try a.leaLabel(.r10, l.helper(.getProperty));
         try g.findProperty(true, l.failed);
         l.find_string_property = try a.bound();
-        try g.findStringProperty(l.helpers[@backingInt(HelperName.getProperty)]);
+        try g.findStringProperty(l.helper(.getProperty));
         a.bind(probe);
         try g.findProperty(false, l.failed);
         l.find_store = try a.bound();
-        try g.findStore(l.helpers[@backingInt(HelperName.setProperty)], l.failed);
+        try g.findStore(l.helper(.setProperty), l.failed);
         l.find_store_index = try a.bound();
-        try g.findStoreIndex(l.helpers[@backingInt(HelperName.setIndex)], l.failed);
+        try g.findStoreIndex(l.helper(.setIndex), l.failed);
         l.new_object = try a.bound();
-        try g.newObject(l.helpers[@backingInt(HelperName.newObject)], .object_prototype, .object);
+        try g.newObject(l.helper(.newObject), .object_prototype, .object);
         l.new_array = try a.bound();
-        try g.newObject(l.helpers[@backingInt(HelperName.newArray)], .array_prototype, .array);
+        try g.newObject(l.helper(.newArray), .array_prototype, .array);
         l.closure = try a.bound();
-        try g.closure(l.helpers[@backingInt(HelperName.closure)]);
+        try g.closure(l.helper(.closure));
         l.for_in_next = try a.bound();
-        try g.forInNext(l.helpers[@backingInt(HelperName.forInNext)]);
+        try g.forInNext(l.helper(.forInNext));
         l.type_of = try a.bound();
-        try g.typeOf(l.helpers[@backingInt(HelperName.typeOf)]);
+        try g.typeOf(l.helper(.typeOf));
         return l;
     }
 
@@ -208,9 +211,16 @@ const Generator = struct {
         try a.store(.qword, at(.rsp, 0), .rsi);
         try a.move(.qword, machine, .rdi);
         try a.load(.qword, registers, at(.rsi, @offsetOf(Frame, "registers")));
-        try finishEntry(a);
+        try a.immediate(object_bits, @as(u64, object_tag) << 48);
+        try g.restoreIntBits();
+        try a.immediate(empty, @backingInt(Value.empty));
         try a.load(.qword, .rax, at(machine, vm.result));
         try a.jumpRegister(.rdx);
+    }
+
+    /// Has the register for tagging integers right again after a stub used it for something else.
+    fn restoreIntBits(g: *Generator) !void {
+        try g.a.immediate(int_bits, @as(u64, int_tag) << 48);
     }
 
     fn leave(g: *Generator, outcome: jit.Outcome) !void {
@@ -300,10 +310,7 @@ const Generator = struct {
         try a.jumpIf(.equal, done);
         try a.aluImmediate(.qword, .cmp, .rax, 1);
         try a.jumpIf(.equal, l.interpret);
-        try a.load(.qword, .rcx, at(.rsp, 0));
-        try a.aluImmediate(.qword, .add, .rcx, @sizeOf(Frame));
-        try a.store(.qword, at(.rsp, 0), .rcx);
-        try a.load(.qword, registers, at(.rcx, @offsetOf(Frame, "registers")));
+        try g.nextFrame();
         try a.jumpRegister(.rax);
         a.bind(done);
         try a.load(.qword, .rax, at(machine, vm.result));
@@ -368,7 +375,7 @@ const Generator = struct {
         try a.testRegister(.qword, .r14, .r14);
         try a.moveIf(.equal, .r14, .r11);
         try a.store(.qword, at(.r10, @offsetOf(Site, "upvalue_table")), .r14);
-        try a.immediate(int_bits, @as(u64, int_tag) << 48);
+        try g.restoreIntBits();
         try a.jump(known);
 
         const Native = @import("../function.zig").Native;
@@ -432,7 +439,7 @@ const Generator = struct {
         try g.initFrameDefaults();
         try g.takeRegisters(.r10);
         try g.useClosure();
-        try a.immediate(int_bits, @as(u64, int_tag) << 48);
+        try g.restoreIntBits();
         try a.load(.qword, .r11, at(.rax, @offsetOf(Code, "call_entry")));
         try a.jumpRegister(.r11);
 
@@ -448,10 +455,10 @@ const Generator = struct {
         try a.aluImmediate(.qword, .cmp, .rdi, 2);
         try a.jumpIf(.not_equal, slow);
         try a.load(.qword, .r9, .{ .base = registers, .index = .rsi, .disp = 24 });
-        try a.lea(.r10, .{ .base = empty, .disp = -4 });
+        try a.lea(.r10, special(.undefined));
         try a.alu(.qword, .cmp, .r9, .r10);
         try a.jumpIf(.equal, apply_no_args);
-        try a.lea(.r10, .{ .base = empty, .disp = -3 });
+        try a.lea(.r10, special(.null));
         try a.alu(.qword, .cmp, .r9, .r10);
         try a.jumpIf(.equal, apply_no_args);
         try g.unboxObject(.r9, .r10, slow);
@@ -537,11 +544,11 @@ const Generator = struct {
         try g.useClosure();
         try a.load(.qword, .r11, at(.rdi, @offsetOf(Code, "call_entry")));
         try a.move(.qword, .rdi, .r10);
-        try a.immediate(int_bits, @as(u64, int_tag) << 48);
+        try g.restoreIntBits();
         try a.jumpRegister(.r11);
 
         a.bind(apply_slow);
-        try a.immediate(int_bits, @as(u64, int_tag) << 48);
+        try g.restoreIntBits();
         a.bind(slow);
         try g.begin(@intFromPtr(&support.call), l);
     }
@@ -609,8 +616,7 @@ const Generator = struct {
         try a.leaLabel(.r10, helper_label);
         try a.jump(probe);
         a.bind(slow);
-        try a.move(.qword, .rdx, .r9);
-        try a.jump(helper_label);
+        try g.useHelper(helper_label);
     }
 
     /// Looks in the table of recent lookups for the key in rdi of the object at rax, and goes to r10 if it is not there.
@@ -680,7 +686,7 @@ const Generator = struct {
         try a.load(.qword, .rcx, at(.r8, @offsetOf(object.Accessor, "getter")));
         try a.testRegister(.qword, .rcx, .rcx);
         try a.jumpIf(.not_equal, acc_has_getter);
-        try a.lea(.rax, .{ .base = empty, .disp = -4 });
+        try a.lea(.rax, special(.undefined));
         try a.ret();
         const acc_js_getter = try a.label();
         const acc_entered = try a.label();
@@ -816,8 +822,7 @@ const Generator = struct {
         try a.jump(failed_label);
 
         a.bind(slow);
-        try a.move(.qword, .rdx, .r9);
-        try a.jump(helper_label);
+        try g.useHelper(helper_label);
     }
 
     /// Expects base Value in rax, key Value in rcx, value in rdx, instruction index in r9.
@@ -840,7 +845,7 @@ const Generator = struct {
         const slow = try a.label();
         const Cache = bytecode.Cache;
         try a.load(.qword, .rax, at(machine, vm.realm));
-        try a.load(.qword, .rax, at(.rax, @offsetOf(Realm, "intrinsics") + @backingInt(Realm.Intrinsic.string_prototype) * 8));
+        try a.load(.qword, .rax, at(.rax, intrinsic(.string_prototype)));
         try a.load(.qword, .rdi, at(.rcx, @offsetOf(Cache, "key")));
         try g.lookUp(.rsi, .rax, slow);
         try a.memoryImmediate(.qword, .cmp, at(.rsi, @offsetOf(Lookup, "holder")), 0);
@@ -854,8 +859,13 @@ const Generator = struct {
         try a.jumpIf(.equal, slow);
         try a.ret();
         a.bind(slow);
-        try a.move(.qword, .rdx, .r9);
-        try a.jump(helper_label);
+        try g.useHelper(helper_label);
+    }
+
+    /// Leaves the instruction with the index in r9 to a helper.
+    fn useHelper(g: *Generator, helper_label: Assembler.Label) !void {
+        try g.a.move(.qword, .rdx, .r9);
+        try g.a.jump(helper_label);
     }
 
     /// Clears the bits that say what kind of value is in `r`, which leaves the pointer.
@@ -999,7 +1009,7 @@ const Generator = struct {
         try a.load(.qword, .rcx, at(.r10, @offsetOf(T, "upvalue_table")));
         try a.store(.qword, at(.r14, @offsetOf(Frame, "upvalue_table")), .rcx);
         try a.memoryImmediate(.dword, .add, at(machine, vm.depth), 1);
-        try a.immediate(int_bits, @as(u64, int_tag) << 48);
+        try g.restoreIntBits();
         try a.load(.qword, .r11, at(.r10, @offsetOf(T, "entry")));
         try a.jumpRegister(.r11);
     }
@@ -1030,14 +1040,19 @@ const Generator = struct {
         try a.jumpRegister(.rcx);
     }
 
-    /// Goes on in the frame that a helper has pushed, instead of returning from the helper.
-    fn enterTarget(g: *Generator) !void {
+    fn nextFrame(g: *Generator) !void {
         const a = &g.a;
-        try a.aluImmediate(.qword, .add, .rsp, 16);
         try a.load(.qword, .rcx, at(.rsp, 0));
         try a.aluImmediate(.qword, .add, .rcx, @sizeOf(Frame));
         try a.store(.qword, at(.rsp, 0), .rcx);
         try a.load(.qword, registers, at(.rcx, @offsetOf(Frame, "registers")));
+    }
+
+    /// Goes on in the frame that a helper has pushed, instead of returning from the helper.
+    fn enterTarget(g: *Generator) !void {
+        const a = &g.a;
+        try a.aluImmediate(.qword, .add, .rsp, 16);
+        try g.nextFrame();
         try a.load(.qword, .rax, at(machine, vm.target));
         try a.jumpRegister(.rax);
     }
@@ -1045,7 +1060,7 @@ const Generator = struct {
     /// Turns a zeroed object into an empty one, and its pointer into a value.
     fn finishObject(g: *Generator, o: Assembler.Reg, scratch: Assembler.Reg) !void {
         const a = &g.a;
-        try a.lea(scratch, .{ .base = empty, .disp = -4 });
+        try a.lea(scratch, special(.undefined));
         try a.toXmm(.xmm1, scratch);
         try a.duplicate(.xmm1);
         comptime std.debug.assert(Object.inline_count == 4);
@@ -1069,7 +1084,7 @@ const Generator = struct {
             try a.storeImmediate(.qword, at(.r14, @offsetOf(Frame, "generator")), 0);
             try a.storeImmediate(.qword, at(.r14, @offsetOf(Frame, "upvalues")), 0);
         }
-        try a.lea(.rcx, .{ .base = empty, .disp = -4 });
+        try a.lea(.rcx, special(.undefined));
         if (comptime @offsetOf(Frame, "resume_value") == @offsetOf(Frame, "new_target") + 8) {
             try a.toXmm(.xmm1, .rcx);
             try a.duplicate(.xmm1);
@@ -1130,7 +1145,7 @@ const Generator = struct {
         const a = &g.a;
         const slow = try a.label();
         try a.load(.qword, .r8, at(machine, vm.realm));
-        try a.load(.qword, .r8, at(.r8, @offsetOf(Realm, "intrinsics") + @backingInt(proto) * 8));
+        try a.load(.qword, .r8, at(.r8, intrinsic(proto)));
         try a.load(.qword, .r8, at(.r8, @offsetOf(Object, "child_shape")));
         try a.testRegister(.qword, .r8, .r8);
         try a.jumpIf(.equal, slow);
@@ -1151,7 +1166,7 @@ const Generator = struct {
         const slow = try a.label();
         const not_arrow = try a.label();
         try a.load(.qword, .r10, at(machine, vm.realm));
-        try a.load(.qword, .r11, at(.r10, @offsetOf(Realm, "intrinsics") + @backingInt(Realm.Intrinsic.function_prototype) * 8));
+        try a.load(.qword, .r11, at(.r10, intrinsic(.function_prototype)));
         try a.load(.qword, .r11, at(.r11, @offsetOf(Object, "child_shape")));
         try a.testRegister(.qword, .r11, .r11);
         try a.jumpIf(.equal, slow);
@@ -1199,7 +1214,7 @@ const Generator = struct {
         try a.immediate(.rdx, @as(u64, string_tag) << 48);
         try a.alu(.qword, .or_, .rcx, .rdx);
         try a.store(.qword, at(.rax, @offsetOf(Object, "inline_slots") + 8), .rcx);
-        try a.lea(.rcx, .{ .base = empty, .disp = -4 });
+        try a.lea(.rcx, special(.undefined));
         try a.store(.qword, at(.rax, @offsetOf(Object, "inline_slots") + 24), .rcx);
         try a.testRegister(.dword, .rsi, .rsi);
         try a.moveIf(.not_equal, .rcx, empty);
@@ -1207,8 +1222,7 @@ const Generator = struct {
         try a.alu(.qword, .or_, .rax, object_bits);
         try a.ret();
         a.bind(slow);
-        try a.move(.qword, .rdx, .r9);
-        try a.jump(helper_label);
+        try g.useHelper(helper_label);
     }
 
     /// Expects ForIn cell Value in rax and instruction index in r9. Returns next key or Value.empty in rax.
@@ -1256,8 +1270,7 @@ const Generator = struct {
         try a.move(.qword, .rax, empty);
         try a.ret();
         a.bind(slow);
-        try a.move(.qword, .rdx, .r9);
-        try a.jump(helper_label);
+        try g.useHelper(helper_label);
     }
 
     fn typeOf(g: *Generator, helper_label: Assembler.Label) !void {
@@ -1283,8 +1296,7 @@ const Generator = struct {
         a.bind(is_function);
         try g.returnName(.function);
         a.bind(other);
-        try a.move(.qword, .rdx, .r9);
-        try a.jump(helper_label);
+        try g.useHelper(helper_label);
     }
 
     fn returnName(g: *Generator, name: Vm.Name) !void {
@@ -1372,7 +1384,6 @@ const Generator = struct {
         const fail = try a.label();
         const done = try a.label();
         const is_int = try a.label();
-        const truncated = try a.label();
         const have_double = try a.label();
         const have_int = try a.label();
         try g.elementAddress(fail);
@@ -1406,7 +1417,6 @@ const Generator = struct {
         try a.jumpIf(.equal, have_int);
         try a.aluImmediate(.dword, .cmp, .rsi, @backingInt(typed_array.Kind.uint8_clamped));
         try a.jumpIf(.equal, fail);
-        a.bind(truncated);
         try truncate(a, .rdx, .xmm0, fail);
         a.bind(have_int);
         for (order) |kind| {

@@ -218,16 +218,12 @@ pub fn pageOf(e: *Engine, id: u32) ?*Page {
 
 pub fn forget(e: *Engine, page: *const Page) void {
     const t = &e.threads.ports;
-    var is_done = false;
-    while (!is_done) {
-        var it = t.ports.iterator();
-        is_done = while (it.next()) |x| {
-            if (x.value_ptr.page != page) continue;
-            const end = x.value_ptr.end;
-            t.ports.removeByPtr(x.key_ptr);
-            end.close();
-            break false;
-        } else true;
+    var it = t.ports.iterator();
+    while (it.next()) |x| {
+        if (x.value_ptr.page != page) continue;
+        const end = x.value_ptr.end;
+        t.ports.removeByPtr(x.key_ptr);
+        end.close();
     }
 }
 

@@ -88,7 +88,7 @@ pub fn decode(gpa: Allocator, arena: Allocator, io: std.Io, data: []const u8) Al
         try sheets.append(arena, try css_parser.parseStylesheet(arena, text.items));
     }
     const defaults: css_parser.Stylesheet = .{ .rules = &.{}, .media = &.{} };
-    _ = try css.computeStyles(arena, document, .{ .user_agent = &defaults, .author = sheets.items }, .{ .width = 300, .height = 150 });
+    try css.computeStyles(arena, document, .{ .user_agent = &defaults, .author = sheets.items }, .{ .width = 300, .height = 150 });
     return .{ .content = .{ .vector = .{ .root = root } }, .natural = svg.naturalSize(root) };
 }
 

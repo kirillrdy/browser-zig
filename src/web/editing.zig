@@ -8,7 +8,6 @@ const graphemes = @import("../font/graphemes.zig");
 const nodes = @import("nodes.zig");
 const range = @import("range.zig");
 const Point = range.Point;
-const Value = b.Value;
 const Error = b.Error;
 const Node = b.Node;
 
@@ -59,7 +58,7 @@ pub fn selectAll(page: *Page) Error!void {
 
 fn field(page: *Page) ?*Node {
     const n = page.document.focused orelse return null;
-    if (!forms.isTextField(n) or n.attr("readonly") != null or forms.isDisabled(n)) return null;
+    if (!forms.isTextField(n) or n.attr("readonly") != null or n.isDisabled()) return null;
     return n;
 }
 

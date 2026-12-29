@@ -133,12 +133,20 @@ fn secondsOf(text: []const u8) ?i64 {
     return std.fmt.parseInt(i64, text, 10) catch std.math.maxInt(i32);
 }
 
+fn saysNoCache(headers: []const Header) bool {
+    return directive(headers, "no-cache") != null or std.ascii.eqlIgnoreCase(valueOf(headers, "pragma") orelse "", "no-cache");
+}
+
+fn dateOf(headers: []const Header, received: i64) i64 {
+    const seconds = Cookies.parseDate(valueOf(headers, "date") orelse return received) orelse return received;
+    return seconds * 1000;
+}
+
 fn lifetime(status: u16, headers: []const Header, received: i64) i64 {
-    if (directive(headers, "no-cache") != null or directive(headers, "no-store") != null) return 0;
-    if (std.ascii.eqlIgnoreCase(valueOf(headers, "pragma") orelse "", "no-cache")) return 0;
+    if (saysNoCache(headers) or directive(headers, "no-store") != null) return 0;
     for (headers) |h| if (std.ascii.eqlIgnoreCase(h.name, "vary") and std.mem.eql(u8, std.mem.trim(u8, h.value, " \t"), "*")) return 0;
     if (directive(headers, "max-age")) |d| if (secondsOf(d.value orelse "")) |s| return s *| 1000;
-    const date = if (valueOf(headers, "date")) |t| (if (Cookies.parseDate(t)) |s| s * 1000 else received) else received;
+    const date = dateOf(headers, received);
     if (valueOf(headers, "expires")) |t| return @max(0, (Cookies.parseDate(t) orelse return 0) * 1000 - date);
     const must_ask = directive(headers, "must-revalidate") != null;
     if ((status == 200 or status == 203) and !must_ask) if (valueOf(headers, "last-modified")) |t| if (Cookies.parseDate(t)) |s| if (s * 1000 <= date) return @divFloor(date - s * 1000, 10);
@@ -149,7 +157,7 @@ fn lifetime(status: u16, headers: []const Header, received: i64) i64 {
 }
 
 fn ageOf(headers: []const Header, requested: i64, received: i64) i64 {
-    const date = if (valueOf(headers, "date")) |t| (if (Cookies.parseDate(t)) |s| s * 1000 else received) else received;
+    const date = dateOf(headers, received);
     const given = (secondsOf(valueOf(headers, "age") orelse "") orelse 0) *| 1000;
     return @max(0, received - date, given) +| @max(0, received -| requested);
 }
@@ -337,7 +345,7 @@ fn isPlain(headers: []const Header) bool {
 }
 
 fn asksAnew(headers: []const Header) enum { no, validate, bypass } {
-    if (directive(headers, "no-cache") != null or std.ascii.eqlIgnoreCase(valueOf(headers, "pragma") orelse "", "no-cache")) return .bypass;
+    if (saysNoCache(headers)) return .bypass;
     if (directive(headers, "max-age")) |d| if (std.mem.eql(u8, d.value orelse "", "0")) return .validate;
     return .no;
 }
@@ -360,10 +368,10 @@ pub fn send(cache: ?*Cache, client: *Pool, a: Allocator, given: Pool.Request, ke
     };
     const is_plain = given.method == .GET and isPlain(given.headers);
     request.headers = try withDirectives(a, given.headers, if (wanted == .default and isConditional(given.headers)) .no_cache else wanted);
-    const c = cache orelse return if (mode == .only_if_cached) error.NotCached else ask(client, a, request);
-    const k = key orelse return if (mode == .only_if_cached) error.NotCached else ask(client, a, request);
+    if (mode == .only_if_cached and (cache == null or key == null or !is_plain)) return error.NotCached;
+    const c = cache orelse return ask(client, a, request);
+    const k = key orelse return ask(client, a, request);
     if (!is_plain or mode == .no_store) {
-        if (mode == .only_if_cached) return error.NotCached;
         const reply = try ask(client, a, request);
         if (given.method != .GET and given.method != .HEAD and given.method != .OPTIONS and reply.status < 400) c.remove(k);
         return reply;

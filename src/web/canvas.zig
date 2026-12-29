@@ -15,6 +15,8 @@ const helpers = js.helpers;
 const svg = @import("../image/svg.zig");
 const typed_array = js.typed_array;
 const b = @import("bind.zig");
+const declarations = @import("declarations.zig");
+const elements = @import("elements.zig");
 const nodes = @import("nodes.zig");
 const tree = @import("tree.zig");
 const Vm = b.Vm;
@@ -301,7 +303,7 @@ pub fn contextOf(n: *const Node) ?*Context {
 const context_class: HostClass = .{ .name = "CanvasRenderingContext2D", .trace = traceContext };
 
 fn traceContext(o: *Object, h: *js.Heap) void {
-    const c: *Context = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const c = b.hostData(Context, o);
     if (c.page.window) |w| h.markCell(w);
 }
 
@@ -357,7 +359,7 @@ pub fn pixelsOf(n: *Node, a: Allocator) Allocator.Error!?struct { [2]u32, []cons
 }
 
 fn this(vm: *Vm, c: *const Call) Error!*Context {
-    return @ptrCast(@alignCast(b.hostPointer(c.this, &context_class) orelse return vm.throwType("Illegal invocation", .{})));
+    return b.thisHost(Context, vm, c.this, &context_class);
 }
 
 fn canvasSize(vm: *Vm, c: *const Call) Error!Value {
@@ -444,29 +446,26 @@ fn transform(vm: *Vm, c: *const Call) Error!Value {
 
 fn getTransform(vm: *Vm, c: *const Call) Error!Value {
     const x = try this(vm, c);
-    const t = x.state.transform;
-    const constructor = try vm.getNamed(.object(x.page.realm.global), "DOMMatrix");
-    return try vm.construct(constructor, &.{.object(try vm.newArray(&.{ .number(t.a), .number(t.b), .number(t.c), .number(t.d), .number(t.e), .number(t.f) }))}, constructor);
+    return elements.matrixObject(vm, x.page, x.state.transform);
 }
 
 const path_class: HostClass = .{ .name = "Path2D", .finalize = finalizePath };
 
 fn finalizePath(o: *Object, gpa: Allocator) void {
-    const p: *Path = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const p = b.hostData(Path, o);
     p.deinit();
     gpa.destroy(p);
 }
 
 fn pathFrom(v: Value) ?*Path {
-    return @ptrCast(@alignCast(b.hostPointer(v, &path_class) orelse return null));
+    return b.hostFrom(Path, v, &path_class);
 }
 
 pub fn constructPath(vm: *Vm, c: *const Call) Error!Value {
     const page = b.pageOf(vm);
     const p = try vm.gpa.create(Path);
     p.* = .{ .gpa = vm.gpa };
-    const o = try vm.newObjectWith(page.prototype(.Path2D), .platform);
-    o.data = .{ .host = .{ .class = &path_class, .ptr = p } };
+    const o = try b.newHost(vm, page.prototype(.Path2D), .platform, &path_class, p);
     if (pathFrom(c.arg(0))) |other| {
         try p.verbs.appendSlice(vm.gpa, other.verbs.items);
         try p.points.appendSlice(vm.gpa, other.points.items);
@@ -786,7 +785,7 @@ fn setSetting(vm: *Vm, c: *const Call) Error!Value {
 const gradient_class: HostClass = .{ .name = "CanvasGradient", .finalize = finalizeGradient };
 
 fn finalizeGradient(o: *Object, gpa: Allocator) void {
-    const g: *Gradient = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const g = b.hostData(Gradient, o);
     g.stops.deinit(gpa);
     gpa.destroy(g);
 }
@@ -796,8 +795,7 @@ fn createGradient(vm: *Vm, c: *const Call) Error!Value {
     const radial = c.native().magic == 1;
     const g = try vm.gpa.create(Gradient);
     g.* = .{ .radial = radial, .from = @splat(0), .to = @splat(0) };
-    const o = try vm.newObjectWith(x.page.prototype(.CanvasGradient), .platform);
-    o.data = .{ .host = .{ .class = &gradient_class, .ptr = g } };
+    const o = try b.newHost(vm, x.page.prototype(.CanvasGradient), .platform, &gradient_class, g);
     if (radial) {
         const v = (try floats(vm, c, 6)) orelse return vm.throwType("The provided double value is non-finite.", .{});
         g.from = v[0..3].*;
@@ -811,7 +809,7 @@ fn createGradient(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn addColorStop(vm: *Vm, c: *const Call) Error!Value {
-    const g: *Gradient = @ptrCast(@alignCast(b.hostPointer(c.this, &gradient_class) orelse return vm.throwType("Illegal invocation", .{})));
+    const g = try b.thisHost(Gradient, vm, c.this, &gradient_class);
     const at = try b.float(vm, c.arg(0));
     const string = try b.string(vm, c.arg(1));
     const v = color.parse(string) orelse return b.throwDom(vm, "SyntaxError", "The value provided ('{s}') could not be parsed as a color.", .{string});
@@ -833,15 +831,15 @@ fn setStyle(vm: *Vm, c: *const Call) Error!Value {
     const v = c.arg(0);
     const is_fill = c.native().magic == 0;
     var shown = v;
-    const paint: Paint = if (b.hostPointer(v, &gradient_class)) |g| .{ .gradient = @ptrCast(@alignCast(g)) } else blk: {
-        if (v.isObject() and b.hostPointer(v, &gradient_class) == null and v.asObject().class == .object) return .undefined;
+    const paint: Paint = if (b.hostFrom(Gradient, v, &gradient_class)) |g| .{ .gradient = g } else blk: {
+        if (v.isObject() and v.asObject().class == .object) return .undefined;
         const string = try b.string(vm, v);
         const parsed = color.parse(string) orelse return .undefined;
         const a = b.scratch(vm);
         shown = try b.text(vm, if (parsed.a == 255)
             try std.fmt.allocPrint(a, "#{x:0>2}{x:0>2}{x:0>2}", .{ parsed.r, parsed.g, parsed.b })
         else
-            try std.fmt.allocPrint(a, "rgba({d}, {d}, {d}, {d})", .{ parsed.r, parsed.g, parsed.b, @round(@as(f64, @floatFromInt(parsed.a)) / 255 * 1000) / 1000 }));
+            try declarations.colorText(a, parsed));
         break :blk .{ .color = parsed };
     };
     if (is_fill) {
@@ -959,12 +957,7 @@ fn getImageData(vm: *Vm, c: *const Call) Error!Value {
         const px = left +| @as(i32, @intCast(column));
         const py = top +| @as(i32, @intCast(row));
         if (px < 0 or py < 0 or px >= x.width or py >= x.height) continue;
-        const pixel = x.pixels[@as(usize, @intCast(py)) * x.width + @as(usize, @intCast(px))];
-        const alpha = pixel >> 24;
-        if (alpha == 0) continue;
-        const out = bytes[(row * width + column) * 4 ..][0..4];
-        for (out[0..3], [_]u5{ 16, 8, 0 }) |*channel, shift| channel.* = @intCast(@min(255, ((pixel >> shift & 0xFF) * 255 + alpha / 2) / alpha));
-        out[3] = @intCast(alpha);
+        bytes[(row * width + column) * 4 ..][0..4].* = unpack(x.pixels[@as(usize, @intCast(py)) * x.width + @as(usize, @intCast(px))]);
     };
     return v;
 }

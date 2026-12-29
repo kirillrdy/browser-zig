@@ -104,9 +104,7 @@ pub fn newRealm(vm: *Vm) Error!*Realm {
     try helpers.constant(vm, global, "NaN", .number(std.math.nan(f64)));
     try helpers.constant(vm, global, "Infinity", .number(std.math.inf(f64)));
     try vm.define(global, try vm.keyFrom("globalThis"), .object(global), .method);
-    const eval = try vm.newNative(try vm.keyFrom("eval"), evalFunction, .{ .length = 1 });
-    r.set(.eval, eval);
-    try vm.define(global, try vm.keyFrom("eval"), .object(eval), .method);
+    r.set(.eval, try vm.defineNative(global, try vm.keyFrom("eval"), evalFunction, .{ .length = 1 }));
     if (saved) |s| vm.realm = s;
     return r;
 }

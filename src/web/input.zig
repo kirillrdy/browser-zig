@@ -2,7 +2,6 @@ const std = @import("std");
 const Page = @import("../Page.zig");
 const css = @import("../css/style.zig");
 const keys = @import("../keys.zig");
-const layout = @import("../layout.zig");
 const controls = @import("../media/controls.zig");
 const media = @import("media.zig");
 const pointer = @import("pointer.zig");
@@ -80,15 +79,11 @@ pub fn forgetDead(i: *Input) void {
         i.sliding = null;
     }
     if (i.focused == null) i.menu = null;
-    if (i.pressed_node) |n| if (!n.isConnected()) {
-        i.pressed_node = null;
-    };
-    if (i.sliding) |n| if (!n.isConnected()) {
-        i.sliding = null;
-    };
-    if (i.menu) |n| if (!n.isConnected()) {
-        i.menu = null;
-    };
+    inline for (.{ "pressed_node", "sliding", "menu" }) |name| {
+        if (@field(i, name)) |n| if (!n.isConnected()) {
+            @field(i, name) = null;
+        };
+    }
     if (i.anchor) |a| if (!(if (a == .point) a.point.node else a.field.node).isConnected()) {
         i.anchor = null;
     };
@@ -160,14 +155,23 @@ fn aim(i: *Input, top: *Page, x: f32, y: f32) Error!?Spot {
     return .{ .page = page, .node = n, .x = at[0], .y = at[1] };
 }
 
-fn frameOrigin(page: *Page, node: *Node) Error!?[2]f32 {
+/// The area within the border and padding of an element.
+fn contentRect(page: *Page, node: *Node) Error!?geometry.Rect {
     const r = (try geometry.rectOf(page, node)) orelse return null;
     const box = (try geometry.boxOf(page, node)) orelse return null;
     const e = box.borders();
+    const p = &box.style.padding;
     return .{
-        r.x + e[3] + box.style.padding[3].resolve(box.width),
-        r.y + e[0] + box.style.padding[0].resolve(box.width),
+        .x = r.x + e[3] + p[3].resolve(box.width),
+        .y = r.y + e[0] + p[0].resolve(box.width),
+        .width = box.width - e[1] - e[3] - p[1].resolve(box.width) - p[3].resolve(box.width),
+        .height = box.height - e[0] - e[2] - p[0].resolve(box.width) - p[2].resolve(box.width),
     };
+}
+
+fn frameOrigin(page: *Page, node: *Node) Error!?[2]f32 {
+    const r = (try contentRect(page, node)) orelse return null;
+    return .{ r.x, r.y };
 }
 
 fn inside(page: *Page, top: *Page, x: f32, y: f32) Error![2]f32 {
@@ -317,16 +321,20 @@ pub fn hoveredLink(i: *Input, a: std.mem.Allocator) Error!?[]const u8 {
     return try url.format(a);
 }
 
+fn bitOf(button: Button) u8 {
+    return switch (button) {
+        .left => 1,
+        .right => 2,
+        .middle => 4,
+    };
+}
+
 pub fn press(i: *Input, button: Button) Error!void {
     const top = i.begin() orelse return;
     const p = i.position orelse return;
     i.menu = null;
     i.dismissNotice();
-    i.buttons |= @as(u8, switch (button) {
-        .left => 1,
-        .right => 2,
-        .middle => 4,
-    });
+    i.buttons |= bitOf(button);
     i.engine.capture.is_down = true;
     const now = i.engine.now();
     i.engine.activated_at = now;
@@ -366,13 +374,13 @@ fn pressDefault(i: *Input, spot: Spot, button: Button) Error!void {
         return;
     }
     if (target) |n| {
-        if (n.isTag(.select) and !forms.isDisabled(n)) {
+        if (n.isTag(.select) and !n.isDisabled()) {
             i.menu = n;
             page.needs_paint = true;
             markTop(page);
             return;
         }
-        if (n.isTag(.input) and forms.inputType(n) == .range and !forms.isDisabled(n)) {
+        if (n.isTag(.input) and forms.inputType(n) == .range and !n.isDisabled()) {
             i.sliding = n;
             return slide(page, n, spot.x);
         }
@@ -408,9 +416,7 @@ fn pressDefault(i: *Input, spot: Spot, button: Button) Error!void {
 }
 
 fn markTop(page: *Page) void {
-    var top = page;
-    while (top.parent) |p| top = p;
-    top.needs_paint = true;
+    @import("tabs.zig").topOf(page).needs_paint = true;
 }
 
 fn wordAround(text: []const u8, offset: u32) [2]u32 {
@@ -455,20 +461,14 @@ fn hasControls(n: *const Node) bool {
 }
 
 fn partOf(page: *Page, n: *Node, x: f32, y: f32) Error!controls.Part {
-    const origin = (try frameOrigin(page, n)) orelse return .picture;
-    const box = (try geometry.boxOf(page, n)) orelse return .picture;
-    const e = box.borders();
-    const p = &box.style.padding;
-    return controls.partAt(box.width - e[1] - e[3] - p[1].resolve(box.width) - p[3].resolve(box.width), box.height - e[0] - e[2] - p[0].resolve(box.width) - p[2].resolve(box.width), x - origin[0], y - origin[1]);
+    const r = (try contentRect(page, n)) orelse return .picture;
+    return controls.partAt(r.width, r.height, x - r.x, y - r.y);
 }
 
 fn slide(page: *Page, n: *Node, x: f32) Error!void {
     if (n.isTag(.video)) {
-        const origin = (try frameOrigin(page, n)) orelse return;
-        const box = (try geometry.boxOf(page, n)) orelse return;
-        const e = box.borders();
-        const p = &box.style.padding;
-        return media.control(page, n, "seek", controls.shareAt(box.width - e[1] - e[3] - p[1].resolve(box.width) - p[3].resolve(box.width), x - origin[0]));
+        const r = (try contentRect(page, n)) orelse return;
+        return media.control(page, n, "seek", controls.shareAt(r.width, x - r.x));
     }
     const r = (try geometry.rectOf(page, n)) orelse return;
     const share = std.math.clamp((x - r.x - 8) / @max(1, r.width - 16), 0, 1);
@@ -488,7 +488,7 @@ fn setNumber(page: *Page, n: *Node, value: f64) Error!void {
     const text = try std.fmt.allocPrint(a, "{d}", .{@round(value * 1e6) / 1e6});
     if (std.mem.eql(u8, text, try forms.valueOf(a, n))) return;
     try forms.setValue(n, text);
-    _ = try events.fire(page, try b.wrap(n), "Event", "input", .{ .bubbles = true, .composed = true });
+    try events.fireInput(page, n);
 }
 
 fn endCapture(i: *Input) Error!void {
@@ -500,11 +500,7 @@ fn endCapture(i: *Input) Error!void {
 
 pub fn release(i: *Input, button: Button) Error!void {
     const top = i.begin() orelse return;
-    i.buttons &= ~@as(u8, switch (button) {
-        .left => 1,
-        .right => 2,
-        .middle => 4,
-    });
+    i.buttons &= ~bitOf(button);
     const page = i.pressed;
     const down = i.pressed_node;
     const slid = i.sliding;
@@ -523,7 +519,7 @@ pub fn release(i: *Input, button: Button) Error!void {
     if (spot.node.isConnected() and i.isLive(spot.page)) _ = try i.mouse(spot, "mouseup", code, i.clicks, null, true);
     try i.endCapture();
     if (slid) |n| if (n.isConnected() and !n.isTag(.video)) {
-        _ = try events.fire(b.pageOfNode(n), try b.wrap(n), "Event", "change", .{ .bubbles = true });
+        try events.fireChange(b.pageOfNode(n), n);
     };
     const from = down orelse return i.engine.checkpoint();
     if (page != spot.page or !i.isLive(spot.page) or !spot.node.isConnected() or !from.isConnected()) return i.engine.checkpoint();
@@ -798,7 +794,7 @@ fn keyDefault(i: *Input, page: *Page, code: u32, info: keys.Info) Error!bool {
                 else => return false,
             };
             try setNumber(page, n, std.math.clamp(now + change, number(n, "min") orelse 0, number(n, "max") orelse 100));
-            _ = try events.fire(page, try b.wrap(n), "Event", "change", .{ .bubbles = true });
+            try events.fireChange(page, n);
             return true;
         }
     }
@@ -824,7 +820,7 @@ fn implicitSubmit(page: *Page, n: *Node) Error!void {
         const now = try forms.valueOf(page.engine.scratch.allocator(), n);
         if (!std.mem.eql(u8, before, now)) {
             page.focus_value = try page.keep(now);
-            _ = try events.fire(page, try b.wrap(n), "Event", "change", .{ .bubbles = true });
+            try events.fireChange(page, n);
         }
     }
     const form = forms.formOf(n) orelse return;
@@ -833,7 +829,7 @@ fn implicitSubmit(page: *Page, n: *Node) Error!void {
         const submits = (x.isTag(.button) and std.ascii.eqlIgnoreCase(x.attr("type") orelse "submit", "submit")) or
             (x.isTag(.input) and (forms.inputType(x) == .submit or forms.inputType(x) == .image));
         if (!submits) continue;
-        if (!forms.isDisabled(x)) _ = try activation.click(x, true);
+        if (!x.isDisabled()) _ = try activation.click(x, true);
         return;
     }
     try forms.requestSubmit(form, null);
@@ -984,16 +980,15 @@ pub fn choose(i: *Input, option: *Node) Error!void {
     i.menu = null;
     const page = b.pageOfNode(select);
     markTop(page);
-    if (forms.isDisabled(option) or forms.selectedOption(select) == option) return;
+    if (option.isDisabled() or forms.selectedOption(select) == option) return;
     try pick(page, select, option);
     try i.engine.checkpoint();
 }
 
 fn pick(page: *Page, select: *Node, option: *Node) Error!void {
     try forms.select(select, option);
-    const v = try b.wrap(select);
-    _ = try events.fire(page, v, "Event", "input", .{ .bubbles = true, .composed = true });
-    _ = try events.fire(page, v, "Event", "change", .{ .bubbles = true });
+    try events.fireInput(page, select);
+    try events.fireChange(page, select);
 }
 
 fn stepOption(page: *Page, select: *Node, forward: bool) Error!void {

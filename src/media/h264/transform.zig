@@ -1,17 +1,8 @@
 const std = @import("std");
+const transpose = @import("../transpose.zig").transpose;
 
 const Four = @Vector(4, i32);
 const Eight = @Vector(8, i32);
-
-fn transpose4(m: [4]Four) [4]Four {
-    const a = @shuffle(i32, m[0], m[1], [4]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1) });
-    const b = @shuffle(i32, m[0], m[1], [4]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
-    const c = @shuffle(i32, m[2], m[3], [4]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1) });
-    const d = @shuffle(i32, m[2], m[3], [4]i32{ 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
-    const low = [4]i32{ 0, 1, ~@as(i32, 0), ~@as(i32, 1) };
-    const high = [4]i32{ 2, 3, ~@as(i32, 2), ~@as(i32, 3) };
-    return .{ @shuffle(i32, a, c, low), @shuffle(i32, a, c, high), @shuffle(i32, b, d, low), @shuffle(i32, b, d, high) };
-}
 
 fn pass4(m: [4]Four) [4]Four {
     const one: @Vector(4, u5) = @splat(1);
@@ -26,7 +17,7 @@ pub fn add4x4(dst: [*]u8, stride: usize, c: *[16]i32) void {
     var m: [4]Four = undefined;
     for (&m, 0..) |*row, i| row.* = c[i * 4 ..][0..4].*;
     c.* = @splat(0);
-    m = pass4(transpose4(pass4(transpose4(m))));
+    m = pass4(transpose(i32, 4, pass4(transpose(i32, 4, m))));
     for (m, 0..) |row, y| store(4, dst + y * stride, (row +% @as(Four, @splat(32))) >> @splat(6));
 }
 
@@ -40,19 +31,6 @@ fn store(comptime n: usize, dst: [*]u8, change: @Vector(n, i32)) void {
 pub fn addDc(comptime n: usize, dst: [*]u8, stride: usize, dc: i32) void {
     const change: @Vector(n, i32) = @splat((dc +% 32) >> 6);
     for (0..n) |y| store(n, dst + y * stride, change);
-}
-
-fn transpose8(m: [8]Eight) [8]Eight {
-    var out = m;
-    inline for (0..3) |_| {
-        var next: [8]Eight = undefined;
-        inline for (0..4) |i| {
-            next[2 * i] = @shuffle(i32, out[i], out[i + 4], [8]i32{ 0, ~@as(i32, 0), 1, ~@as(i32, 1), 2, ~@as(i32, 2), 3, ~@as(i32, 3) });
-            next[2 * i + 1] = @shuffle(i32, out[i], out[i + 4], [8]i32{ 4, ~@as(i32, 4), 5, ~@as(i32, 5), 6, ~@as(i32, 6), 7, ~@as(i32, 7) });
-        }
-        out = next;
-    }
-    return out;
 }
 
 fn pass8(m: [8]Eight) [8]Eight {
@@ -81,7 +59,7 @@ pub fn add8x8(dst: [*]u8, stride: usize, c: *[64]i32) void {
     var m: [8]Eight = undefined;
     for (&m, 0..) |*row, i| row.* = c[i * 8 ..][0..8].*;
     c.* = @splat(0);
-    m = pass8(transpose8(pass8(transpose8(m))));
+    m = pass8(transpose(i32, 8, pass8(transpose(i32, 8, m))));
     for (m, 0..) |row, y| store(8, dst + y * stride, (row +% @as(Eight, @splat(32))) >> @splat(6));
 }
 
@@ -93,7 +71,7 @@ pub fn hadamard4x4(c: *[16]i32) void {
         const f = m[0] -% m[1];
         const g = m[2] +% m[3];
         const h = m[2] -% m[3];
-        m = transpose4(.{ e +% g, e -% g, f -% h, f +% h });
+        m = transpose(i32, 4, .{ e +% g, e -% g, f -% h, f +% h });
     }
     for (m, 0..) |row, i| c[i * 4 ..][0..4].* = row;
 }

@@ -9,7 +9,7 @@ const Pool = @import("Pool.zig");
 const Inbox = @import("inbox.zig").Inbox;
 const deflate = @import("deflate.zig");
 const url_parser = @import("../web/url.zig");
-const user_agent = @import("../net.zig").user_agent;
+const net = @import("../net.zig");
 
 const WebSocket = @This();
 
@@ -297,7 +297,7 @@ fn failureCode(err: ReceiveError) ?u16 {
 const ReceiveError = FrameError || Io.Cancelable;
 
 fn receive(s: *WebSocket, c: *Connection, packing: ?Packing) ReceiveError {
-    const err = s.receiveAll(c, packing);
+    const err = if (s.receiveAll(c, packing)) |never| never else |err| err;
     if (err == error.ReadFailed) if (c.socket_reader.err) |e| if (e == error.Canceled) return error.Canceled;
     const code = failureCode(err) orelse return err;
     s.lock();
@@ -307,18 +307,18 @@ fn receive(s: *WebSocket, c: *Connection, packing: ?Packing) ReceiveError {
     return err;
 }
 
-fn receiveAll(s: *WebSocket, c: *Connection, packing: ?Packing) ReceiveError {
+fn receiveAll(s: *WebSocket, c: *Connection, packing: ?Packing) ReceiveError!noreturn {
     var r: Receiver = .{ .gpa = s.inbox.gpa, .in = c.input(), .unpacks = packing != null, .keeps_history = if (packing) |p| p.server_keeps_history else false };
     defer r.deinit();
-    while (true) switch (r.next() catch |err| return err) {
-        .text => |bytes| s.inbox.push(.{ .text = bytes }) catch |err| return err,
-        .binary => |bytes| s.inbox.push(.{ .binary = bytes }) catch |err| return err,
-        .ping => |x| s.answer(x) catch |err| return err,
+    while (true) switch (try r.next()) {
+        .text => |bytes| try s.inbox.push(.{ .text = bytes }),
+        .binary => |bytes| try s.inbox.push(.{ .binary = bytes }),
+        .ping => |x| try s.answer(x),
         .pong => {},
         .close => |x| {
             s.closeArrived(x);
-            s.inbox.push(.closing) catch |err| return err;
-            _ = r.in.peek(1) catch |err| return err;
+            try s.inbox.push(.closing);
+            _ = try r.in.peek(1);
             return error.InvalidFrame;
         },
     };
@@ -537,19 +537,12 @@ const Receiver = struct {
         if (len == 0) return .{ .close = .{} };
         if (len == 1) return error.InvalidFrame;
         const code = std.mem.readInt(u16, x.bytes[0..2], .big);
-        if (!isCloseCode(code)) return error.InvalidFrame;
+        if (code == code_none or code == code_abnormal or code == 1015) return error.InvalidFrame;
         const reason = x.bytes[2..len];
         if (!std.unicode.utf8ValidateSlice(reason)) return error.InvalidFrame;
         return .{ .close = .init(code, reason) };
     }
 };
-
-fn isCloseCode(code: u16) bool {
-    return switch (code) {
-        1005, 1006, 1015 => false,
-        else => true,
-    };
-}
 
 const Packing = struct { client_window_bits: u4 = 15, server_keeps_history: bool = true };
 const Agreement = struct { protocol: []const u8, extensions: []const u8, packing: ?Packing };
@@ -564,7 +557,7 @@ fn shakeHands(s: *WebSocket, a: Allocator, c: *Connection, url: *const url_parse
     const site: Cookies.Access = .{ .site = if (s.options.is_same_site) .same else .cross };
     const w = c.output();
     try w.print("GET {s}{s} HTTP/1.1\r\nHost: {s}\r\nConnection: Upgrade\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nUser-Agent: {s}\r\nUpgrade: websocket\r\nOrigin: {s}\r\nSec-WebSocket-Version: 13\r\nAccept-Encoding: gzip, deflate\r\nAccept-Language: en-US,en;q=0.9\r\n", .{
-        url.path, url.query, try url.hostWithPort(a), user_agent, s.options.origin,
+        url.path, url.query, try url.hostWithPort(a), net.user_agent, s.options.origin,
     });
     if (try Pool.authorization(a, try std.Uri.parse(try url.format(a)))) |value| try w.print("Authorization: {s}\r\n", .{value});
     if (s.cookies) |jar| {
@@ -604,7 +597,9 @@ fn single(head: *const Connection.Head, name: []const u8) error{BadHandshake}!?[
 fn checkHandshake(a: Allocator, head: *const Connection.Head, key: []const u8, protocols: []const []const u8) !Agreement {
     if (!std.ascii.eqlIgnoreCase(try single(head, "upgrade") orelse "", "websocket")) return error.BadHandshake;
     if (!std.mem.eql(u8, try single(head, "sec-websocket-accept") orelse "", &acceptOf(key))) return error.BadHandshake;
-    if (!hasToken(head, "connection", "upgrade")) return error.BadHandshake;
+    for (head.headers) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "connection") and net.listAllows(h.value, "upgrade", false)) break;
+    } else return error.BadHandshake;
     const protocol = try single(head, "sec-websocket-protocol");
     if ((protocol == null) != (protocols.len == 0)) return error.BadHandshake;
     if (protocol) |chosen| for (protocols) |p| {
@@ -616,14 +611,6 @@ fn checkHandshake(a: Allocator, head: *const Connection.Head, key: []const u8, p
         try list.appendSlice(a, h.value);
     };
     return .{ .protocol = protocol orelse "", .extensions = list.items, .packing = if (list.items.len > 0) try parseExtensions(list.items) else null };
-}
-
-fn hasToken(head: *const Connection.Head, name: []const u8, token: []const u8) bool {
-    for (head.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) {
-        var it = std.mem.splitScalar(u8, h.value, ',');
-        while (it.next()) |x| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, x, " \t"), token)) return true;
-    };
-    return false;
 }
 
 const Parameter = enum { server_no_context_takeover, client_no_context_takeover, server_max_window_bits, client_max_window_bits };

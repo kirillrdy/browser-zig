@@ -28,6 +28,7 @@ const object_bits = stubs.object_bits;
 const int_bits = stubs.int_bits;
 const empty = stubs.empty;
 const vm_offset = stubs.vm;
+const special = stubs.special;
 
 vm: *Vm,
 a: Assembler,
@@ -270,56 +271,46 @@ fn findSingleDefs(t: *Translator, gpa: Allocator) Allocator.Error!void {
         fn w(arr: []u8, r: usize) void {
             if (r < arr.len and arr[r] < 2) arr[r] += 1;
         }
-        fn multi(arr: []u8, r: usize) void {
-            if (r < arr.len) arr[r] = 2;
+        fn multi(arr: []u8, r: usize, count: usize) void {
+            for (r..r + count) |k| if (k < arr.len) {
+                arr[k] = 2;
+            };
         }
     };
     for (0..@min(t.code.parameter_count, n_regs)) |r| writes[r] = 2;
-    for (t.code.handlers) |h| mark.multi(writes, h.register);
+    for (t.code.handlers) |h| mark.multi(writes, h.register, 1);
     var i: u32 = 0;
     while (i < t.code.instructions.len) {
         const inst = t.code.instructions[i];
-        const step = lengthAt(t.code, i);
         switch (inst.op) {
-            .data, .nop, .set_upvalue, .set_upvalue_checked, .init_upvalue, .check_initialized, .throw_constant, .set_global, .init_global, .declare_global, .set_property, .set_index, .set_super, .set_private, .define_private, .jump, .jump_if_true, .jump_if_false, .jump_if_nullish, .jump_if_undefined, .jump_if_defined, .jump_lt, .jump_le, .jump_gt, .jump_ge, .jump_seq, .jump_eq, .ret, .throw, .rethrow, .array_push, .array_hole, .array_spread, .define_field, .define_index, .define_method, .set_literal_prototype, .copy_properties, .set_home, .set_name, .set_fields, .init_fields, .resume_yield, .resume_delegate, .generator_return, .close_upvalues, .require_object, .leave, .enter_native => {},
+            .data, .nop, .set_upvalue, .check_initialized, .throw_constant, .set_global, .init_global, .declare_global, .set_property, .set_index, .set_super, .set_private, .define_private, .jump, .jump_if_true, .jump_if_false, .jump_if_nullish, .jump_if_undefined, .jump_if_defined, .jump_lt, .jump_le, .jump_gt, .jump_ge, .jump_seq, .jump_eq, .ret, .throw, .rethrow, .array_push, .array_hole, .array_spread, .define_field, .define_index, .define_method, .set_literal_prototype, .copy_properties, .set_home, .set_name, .set_fields, .init_fields, .resume_yield, .resume_delegate, .generator_return, .close_upvalues, .require_object, .leave, .enter_native => {},
             .direct_eval => {
                 t.has_eval = true;
                 t.in_entry_block = false;
-                mark.multi(writes, inst.a);
+                mark.multi(writes, inst.a, 1);
             },
-            .class => {
-                mark.multi(writes, inst.a);
-                mark.multi(writes, @as(usize, inst.a) + 1);
-            },
-            .get_iterator => {
-                mark.multi(writes, inst.a);
-                mark.multi(writes, @as(usize, inst.a) + 1);
-                mark.multi(writes, @as(usize, inst.a) + 2);
-            },
+            .class => mark.multi(writes, inst.a, 2),
+            .get_iterator => mark.multi(writes, inst.a, 3),
             .iterator_next, .iterator_step => {
-                mark.multi(writes, inst.a);
-                mark.multi(writes, @as(usize, inst.b) + 1);
-                mark.multi(writes, @as(usize, inst.b) + 2);
+                mark.multi(writes, inst.a, 1);
+                mark.multi(writes, @as(usize, inst.b) + 1, 2);
             },
             .iterator_close => {
-                mark.multi(writes, @as(usize, inst.a) + 2);
-                mark.multi(writes, inst.b);
+                mark.multi(writes, @as(usize, inst.a) + 2, 1);
+                mark.multi(writes, inst.b, 1);
             },
             .iterator_result_value => {
-                mark.multi(writes, inst.a);
-                mark.multi(writes, inst.c);
+                mark.multi(writes, inst.a, 1);
+                mark.multi(writes, inst.c, 1);
             },
-            .yield_star_result => {
-                mark.multi(writes, @as(usize, inst.a) + 1);
-            },
+            .yield_star_result => mark.multi(writes, @as(usize, inst.a) + 1, 1),
             .yield_star => {
-                mark.multi(writes, inst.a);
-                mark.multi(writes, inst.c);
-                mark.multi(writes, @as(usize, inst.c) + 1);
+                mark.multi(writes, inst.a, 1);
+                mark.multi(writes, inst.c, 2);
             },
             else => mark.w(writes, inst.a),
         }
-        i += step;
+        i += lengthAt(t.code, i);
     }
     for (writes, 0..) |count, r| {
         if (count == 1 and !t.captured.isSet(r)) t.single_def.set(r);
@@ -364,10 +355,6 @@ fn loadPair(t: *Translator, left: u16, right: u16) Error!void {
 fn result(t: *Translator, r: u16, known: Known) Error!void {
     try t.a.store(.qword, slot(r), .rax);
     t.learn(r, known);
-    t.hold(r);
-}
-
-fn hold(t: *Translator, r: u16) void {
     t.held = r;
 }
 
@@ -386,6 +373,13 @@ fn asideTo(t: *Translator, done: Label, work: Cold.Work) Error!Cold {
     return c;
 }
 
+/// Postpones work on two values of which something may be known.
+fn asideFor(t: *Translator, left: Known, right: Known, work: Cold.Work) Error!Cold {
+    const c: Cold = .{ .entry = try t.a.label(), .done = try t.a.label(), .index = t.index, .left = left, .right = right, .work = work };
+    try t.postpone(c);
+    return c;
+}
+
 fn slowly(t: *Translator, helper: stubs.HelperName) Error!Cold {
     return t.aside(.{ .helper = helper });
 }
@@ -396,7 +390,7 @@ fn reloading(t: *Translator) Error!Cold {
 
 fn callHelper(t: *Translator, index: u32, name: stubs.HelperName) Error!void {
     try t.a.immediate(.rdx, index);
-    try t.a.callOut(t.vm.jit.shared.helpers[@backingInt(name)]);
+    try t.a.callOut(t.vm.jit.shared.helper(name));
 }
 
 /// Calls a stub that expects the index of the instruction in r9.
@@ -438,10 +432,6 @@ fn toPointer(t: *Translator, r: Assembler.Reg, known: Known, otherwise: Label) E
 
 fn tagInt(t: *Translator) Error!void {
     try t.a.alu(.qword, .or_, .rax, int_bits);
-}
-
-fn special(v: Value) Mem {
-    return .{ .base = empty, .disp = @intCast(@as(i64, @bitCast(@backingInt(v) -% @backingInt(Value.empty)))) };
 }
 
 fn booleanFrom(t: *Translator, c: Assembler.Condition) Error!void {
@@ -534,7 +524,7 @@ fn instruction(t: *Translator, i: Instruction) Error!void {
     const a = &t.a;
     switch (i.op) {
         .data, .nop => {},
-        .leave, .enter_native, .get_upvalue_checked, .set_upvalue_checked, .init_upvalue => return error.Refused,
+        .leave, .enter_native => return error.Refused,
         .load_constant => try t.loadConstant(i),
         .load_int => try t.loadInt(i),
         .load_value => {
@@ -566,7 +556,7 @@ fn instruction(t: *Translator, i: Instruction) Error!void {
             try a.alu(.qword, .cmp, .rax, empty);
             try a.jumpIf(if (i.x == 1) .not_equal else .equal, c.entry);
             a.bind(c.done);
-            if (i.x != 1) t.hold(i.a);
+            if (i.x != 1) t.held = i.a;
         },
         .get_global => try t.getGlobal(i),
         .set_global => try t.setGlobal(i),
@@ -620,15 +610,15 @@ fn instruction(t: *Translator, i: Instruction) Error!void {
         .jump_if_nullish => {
             try t.loadRegister(.rax, i.a);
             try t.compareNullish();
-            try a.jumpIf(.below_equal, t.destination().?);
-            t.hold(i.a);
+            try a.jumpIf(.below_equal, t.destination());
+            t.held = i.a;
         },
         .jump_if_undefined, .jump_if_defined => {
             try t.loadRegister(.rax, i.a);
             try a.lea(.rcx, special(.undefined));
             try a.alu(.qword, .cmp, .rax, .rcx);
-            try a.jumpIf(if (i.op == .jump_if_undefined) .equal else .not_equal, t.destination().?);
-            t.hold(i.a);
+            try a.jumpIf(if (i.op == .jump_if_undefined) .equal else .not_equal, t.destination());
+            t.held = i.a;
         },
         .typeof => {
             try t.loadRegister(.rax, i.b);
@@ -700,7 +690,7 @@ fn instruction(t: *Translator, i: Instruction) Error!void {
             try t.loadRegister(.rax, i.b);
             try t.callStub(t.index, t.vm.jit.shared.for_in_next);
             try a.alu(.qword, .cmp, .rax, empty);
-            try a.jumpIf(.equal, t.destination().?);
+            try a.jumpIf(.equal, t.destination());
             try t.result(i.a, .string);
         },
         .require_object => {
@@ -715,7 +705,7 @@ fn instruction(t: *Translator, i: Instruction) Error!void {
     }
 }
 
-fn destination(t: *Translator) ?Label {
+fn destination(t: *Translator) Label {
     return t.labels[targetAt(t.code, t.index).?];
 }
 
@@ -832,7 +822,7 @@ fn getProperty(t: *Translator, i: Instruction) Error!void {
         try t.cachePointer(i.cacheIndex());
         // An object may have been here since, and then the cache is about its prototype.
         try a.load(.qword, .rdx, at(machine, vm_offset.realm));
-        try a.load(.qword, .rdx, at(.rdx, @offsetOf(Realm, "intrinsics") + @backingInt(Realm.Intrinsic.string_prototype) * 8));
+        try a.load(.qword, .rdx, at(.rdx, stubs.intrinsic(.string_prototype)));
         try t.expectShape(.rdx, "quick_shape", other.entry);
         try t.quickInherited(other.entry);
         if (known != .string) {
@@ -942,7 +932,6 @@ fn setProperty(t: *Translator, i: Instruction) Error!void {
         try a.store(.qword, try t.quickSlot(.rsi, cache.quick_slot), .rax);
     } else try t.anyStore(c.entry, c.done);
     a.bind(c.done);
-    if (t.know(i.a) == .any) t.learn(i.a, .any);
 }
 
 /// Stores rax in the property that the cache at rcx is for, on the object at rsi.
@@ -1059,7 +1048,7 @@ fn setIndex(t: *Translator, i: Instruction) Error!void {
     try a.jumpIf(.not_equal, slow.entry);
     try a.load(.qword, .rsi, at(.rax, @offsetOf(Object, "shape")));
     try a.load(.qword, .rsi, at(.rsi, @offsetOf(object.Shape, "prototype")));
-    try a.aluMemory(.qword, .cmp, .rsi, at(.rdi, @offsetOf(Realm, "intrinsics") + @backingInt(Realm.Intrinsic.array_prototype) * 8));
+    try a.aluMemory(.qword, .cmp, .rsi, at(.rdi, stubs.intrinsic(.array_prototype)));
     try a.jumpIf(.not_equal, slow.entry);
     try a.load(.qword, .rsi, at(.rax, @offsetOf(Object, "elements")));
     try a.store(.qword, .{ .base = .rsi, .index = .rcx, .scale = 3 }, .rdx);
@@ -1101,8 +1090,7 @@ fn arithmetic(t: *Translator, i: Instruction) Error!void {
         try t.callHelper(t.index, .add);
         return t.result(i.a, if (left == .string or right == .string) .string else .any);
     }
-    const c: Cold = .{ .entry = try a.label(), .done = try a.label(), .index = t.index, .left = left, .right = right, .work = .{ .numeric = op } };
-    try t.postpone(c);
+    const c = try t.asideFor(left, right, .{ .numeric = op });
     if (right == .constant and embeddable(right.constant) and op != .mul) {
         try t.loadRegister(.rax, i.b);
         try t.checkInt(.rax, left, c.entry);
@@ -1203,8 +1191,7 @@ fn bitwise(t: *Translator, i: Instruction) Error!void {
     const a = &t.a;
     const left = t.know(i.b);
     const right = t.know(i.c);
-    const c: Cold = .{ .entry = try a.label(), .done = try a.label(), .index = t.index, .left = left, .right = right, .work = .{ .bitwise = i.op } };
-    try t.postpone(c);
+    const c = try t.asideFor(left, right, .{ .bitwise = i.op });
     if (right == .constant and embeddable(right.constant)) {
         try t.loadRegister(.rax, i.b);
         try t.checkInt(.rax, left, c.entry);
@@ -1296,12 +1283,16 @@ fn finishCondition(t: *Translator, c: Assembler.Condition, wanted: bool, to: ?La
     if (to) |l| try t.a.jumpIf(actual, l) else try t.booleanFrom(actual);
 }
 
+/// Has the outcome of a comparison in register `d`, unless it was one that jumps.
+fn answer(t: *Translator, to: ?Label, d: u16) Error!void {
+    if (to == null) try t.result(d, .boolean);
+}
+
 fn relational(t: *Translator, relation: Relation, x: u16, y: u16, wanted: bool, to: ?Label, d: u16) Error!void {
     const a = &t.a;
     const left = t.know(x);
     const right = t.know(y);
-    const c: Cold = .{ .entry = try a.label(), .done = try a.label(), .index = t.index, .left = left, .right = right, .work = .{ .relation = .{ .relation = relation, .wanted = wanted, .target = to } } };
-    try t.postpone(c);
+    const c = try t.asideFor(left, right, .{ .relation = .{ .relation = relation, .wanted = wanted, .target = to } });
     const condition: Assembler.Condition = switch (relation) {
         .lt => .less,
         .le => .less_equal,
@@ -1320,7 +1311,7 @@ fn relational(t: *Translator, relation: Relation, x: u16, y: u16, wanted: bool, 
     }
     try t.finishCondition(condition, wanted, to);
     a.bind(c.done);
-    if (to == null) try t.result(d, .boolean);
+    try t.answer(to, d);
 }
 
 fn strictEquality(t: *Translator, x: u16, y: u16, wanted: bool, to: ?Label, d: u16) Error!void {
@@ -1331,11 +1322,9 @@ fn strictEquality(t: *Translator, x: u16, y: u16, wanted: bool, to: ?Label, d: u
     if (left.comparesByBits() or right.comparesByBits() or (left.isInt() and right.isInt())) {
         try a.alu(.qword, .cmp, .rax, .rcx);
         try t.finishCondition(.equal, wanted, to);
-        if (to == null) try t.result(d, .boolean);
-        return;
+        return t.answer(to, d);
     }
-    const c: Cold = .{ .entry = try a.label(), .done = try a.label(), .index = t.index, .left = left, .right = right, .work = .{ .strict = .{ .wanted = wanted, .target = to } } };
-    try t.postpone(c);
+    const c = try t.asideFor(left, right, .{ .strict = .{ .wanted = wanted, .target = to } });
     if (left.isInt() or right.isInt()) {
         try t.checkInt(.rax, left, c.entry);
         try t.checkInt(.rcx, right, c.entry);
@@ -1353,7 +1342,7 @@ fn strictEquality(t: *Translator, x: u16, y: u16, wanted: bool, to: ?Label, d: u
         }
     }
     a.bind(c.done);
-    if (to == null) try t.result(d, .boolean);
+    try t.answer(to, d);
 }
 
 fn compareNullish(t: *Translator) Error!void {
@@ -1371,8 +1360,7 @@ fn looseEquality(t: *Translator, x: u16, y: u16, wanted: bool, to: ?Label, d: u1
         try t.loadRegister(.rax, if (right == .nullish) x else y);
         try t.compareNullish();
         try t.finishCondition(.below_equal, wanted, to);
-        if (to == null) try t.result(d, .boolean);
-        return;
+        return t.answer(to, d);
     }
     const same = (left.isInt() and right.isInt()) or (left == .object and right == .object) or (left == .string and right == .string);
     if (same) return t.strictEquality(x, y, wanted, to, d);
@@ -1383,7 +1371,7 @@ fn looseEquality(t: *Translator, x: u16, y: u16, wanted: bool, to: ?Label, d: u1
     try a.alu(.dword, .cmp, .rax, .rcx);
     try t.finishCondition(.equal, wanted, to);
     a.bind(c.done);
-    if (to == null) try t.result(d, .boolean);
+    try t.answer(to, d);
 }
 
 fn truthiness(t: *Translator, x: u16, wanted: bool, to: ?Label, d: u16) Error!void {
@@ -1394,8 +1382,7 @@ fn truthiness(t: *Translator, x: u16, wanted: bool, to: ?Label, d: u16) Error!vo
     try a.alu(.qword, .cmp, .rax, .rcx);
     if (known == .boolean or known == .nullish) {
         try t.finishCondition(.equal, wanted, to);
-        if (to == null) try t.result(d, .boolean);
-        return;
+        return t.answer(to, d);
     }
     const c = try t.aside(.{ .truthy = .{ .wanted = wanted, .target = to } });
     const yes = if (wanted and to != null) to.? else c.done;
@@ -1418,12 +1405,12 @@ fn truthiness(t: *Translator, x: u16, wanted: bool, to: ?Label, d: u16) Error!vo
         try a.lea(.rax, special(.boolean(!wanted)));
     }
     a.bind(c.done);
-    if (to == null) try t.result(d, .boolean);
+    try t.answer(to, d);
 }
 
 fn jump(t: *Translator, i: Instruction) Error!void {
     const a = &t.a;
-    const to = t.destination().?;
+    const to = t.destination();
     if (i.bc() < 0) {
         const c = try t.slowly(.step);
         try a.load(.qword, .rax, at(machine, vm_offset.allocated));
@@ -1441,25 +1428,24 @@ fn call(t: *Translator, i: Instruction, stub: usize) Error!void {
     const back = try a.label();
     try a.immediate(.rdx, t.index);
     try a.leaLabel(.rcx, back);
-    if (i.op == .call) {
-        try a.immediate(.r10, @intFromPtr(&t.sites[t.used_sites]));
-        t.used_sites += 1;
-        try a.immediate(.rsi, @as(u64, i.b) * 8);
-        try a.immediate(.rdi, i.c);
-        try a.immediate(.r8, i.a);
-    } else if (i.op == .construct) {
-        try a.immediate(.r10, @intFromPtr(&t.construct_sites[t.used_construct_sites]));
-        t.used_construct_sites += 1;
-        try a.immediate(.rsi, @as(u64, i.b) * 8);
-        try a.immediate(.rdi, i.c);
-        try a.immediate(.r8, i.a);
-    } else if (i.op == .construct_spread) {
+    if (i.op == .construct_spread) {
         try a.immediate(.r10, 0);
+    } else {
+        if (i.op == .call) {
+            try a.immediate(.r10, @intFromPtr(&t.sites[t.used_sites]));
+            t.used_sites += 1;
+        } else {
+            try a.immediate(.r10, @intFromPtr(&t.construct_sites[t.used_construct_sites]));
+            t.used_construct_sites += 1;
+        }
+        try a.immediate(.rsi, @as(u64, i.b) * 8);
+        try a.immediate(.rdi, i.c);
+        try a.immediate(.r8, i.a);
     }
     try a.jumpOut(stub);
     a.bind(back);
     t.learn(i.a, .any);
-    t.hold(i.a);
+    t.held = i.a;
 }
 
 fn ret(t: *Translator, i: Instruction) Error!void {
@@ -1514,7 +1500,7 @@ fn loadThis(t: *Translator, i: Instruction) Error!void {
 
 fn iteratorNext(t: *Translator, i: Instruction) Error!void {
     const a = &t.a;
-    const c = try t.aside(.{ .branch = t.destination().? });
+    const c = try t.aside(.{ .branch = t.destination() });
     try a.load(.qword, .rcx, slot(@as(usize, i.b) + 1));
     try t.checkTag(.rcx, .rdx, stubs.int_tag, c.entry);
     try a.move(.dword, .rcx, .rcx);
@@ -1544,23 +1530,17 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
     switch (c.work) {
         .helper => |name| {
             try t.callHelper(c.index, name);
-            try a.jump(c.done);
         },
-        .reload => {
-            try t.stepAndLoad(c.index, i.a);
-            try a.jump(c.done);
-        },
+        .reload => try t.stepAndLoad(c.index, i.a),
         .branch => |to| {
             try t.callHelper(c.index, .step);
             try a.aluImmediate(.dword, .cmp, .rax, next);
             try a.jumpIf(.not_equal, to);
-            try a.jump(c.done);
         },
         .loose => |r| {
             try t.callHelper(c.index, .looseEquals);
             try a.testRegister(.dword, .rax, .rax);
             try t.finishCondition(.not_equal, r.wanted, r.target);
-            try a.jump(c.done);
         },
         .numeric => |op| {
             const slow = try a.label();
@@ -1575,10 +1555,7 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
             try stubs.boxNumber(a);
             try a.jump(c.done);
             a.bind(slow);
-            if (op == .add) try t.callHelper(c.index, .add) else {
-                try t.stepAndLoad(c.index, i.a);
-            }
-            try a.jump(c.done);
+            if (op == .add) try t.callHelper(c.index, .add) else try t.stepAndLoad(c.index, i.a);
         },
         .bitwise => |op| {
             const slow = try a.label();
@@ -1590,7 +1567,6 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
             try a.jump(c.done);
             a.bind(slow);
             try t.stepAndLoad(c.index, i.a);
-            try a.jump(c.done);
         },
         .relation => |r| {
             const slow = try a.label();
@@ -1608,7 +1584,6 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
                 try a.aluImmediate(.dword, .cmp, .rax, next);
                 try a.jumpIf(.not_equal, to);
             } else try a.load(.qword, .rax, slot(i.a));
-            try a.jump(c.done);
         },
         .negate => {
             const slow = try a.label();
@@ -1622,7 +1597,6 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
             try a.jump(c.done);
             a.bind(slow);
             try t.stepAndLoad(c.index, i.a);
-            try a.jump(c.done);
         },
         .truthy => |r| {
             const yes = try a.label();
@@ -1642,7 +1616,7 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
             try a.callOut(t.vm.jit.shared.truthy);
             try a.testRegister(.dword, .rax, .rax);
             try a.jumpIf(.not_equal, yes);
-            try t.settleBoth(r.target, r.wanted, yes, no, c.done);
+            return t.settleBoth(r.target, r.wanted, yes, no, c.done);
         },
         .strict => |r| {
             const slow = try a.label();
@@ -1690,7 +1664,7 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
             try a.callOut(t.vm.jit.shared.strict_equals);
             try a.testRegister(.dword, .rax, .rax);
             try a.jumpIf(.not_equal, yes);
-            try t.settleBoth(r.target, r.wanted, yes, no, c.done);
+            return t.settleBoth(r.target, r.wanted, yes, no, c.done);
         },
         .typed_get => {
             const slow = try a.label();
@@ -1701,49 +1675,36 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
             try a.jumpIf(.not_equal, c.done);
             a.bind(slow);
             try t.callHelper(c.index, .getIndex);
-            try a.jump(c.done);
         },
         .any_property => |slow| {
             t.index = c.index;
             try t.anyProperty(slow, c.done);
-            try a.jump(c.done);
         },
         .any_store => |slow| {
             t.index = c.index;
             try t.anyStore(slow, c.done);
-            try a.jump(c.done);
         },
-        .find_property => {
-            try t.callStub(c.index, t.vm.jit.shared.find_property);
-            try a.jump(c.done);
-        },
+        .find_property => try t.callStub(c.index, t.vm.jit.shared.find_property),
         .string_property => |slow| {
             // Note: rax was already XORed with object_bits by toPointer; string_tag ^ object_tag = 0xFFFB ^ 0xFFFA = 1!
             try a.aluImmediate(.dword, .cmp, .rdx, stubs.string_tag ^ stubs.object_tag);
             try a.jumpIf(.not_equal, slow);
             try t.cachePointer(i.cacheIndex());
             try t.callStub(c.index, t.vm.jit.shared.find_string_property);
-            try a.jump(c.done);
         },
-        .find_store => {
-            try t.callStub(c.index, t.vm.jit.shared.find_store);
-            try a.jump(c.done);
-        },
+        .find_store => try t.callStub(c.index, t.vm.jit.shared.find_store),
         .find_string => {
             try t.cachePointer(i.cacheIndex());
             try t.callStub(c.index, t.vm.jit.shared.find_string_property);
-            try a.jump(c.done);
         },
         .find_store_index => {
             try t.reloadPair(i.a, i.b);
             try a.load(.qword, .rdx, slot(i.c));
             try t.callStub(c.index, t.vm.jit.shared.find_store_index);
-            try a.jump(c.done);
         },
         .find_index => {
             try t.reloadPair(i.b, i.c);
             try t.callStub(c.index, t.vm.jit.shared.find_index);
-            try a.jump(c.done);
         },
         .typed_set => {
             const slow = try a.label();
@@ -1754,13 +1715,11 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
             try a.jumpIf(.not_equal, c.done);
             a.bind(slow);
             try t.callHelper(c.index, .setIndex);
-            try a.jump(c.done);
         },
         .finish_return => {
             try t.callHelper(c.index, .closeUpvalues);
             try a.load(.qword, .rax, slot(i.a));
             try a.load(.qword, .rcx, at(.rsp, 0));
-            try a.jump(c.done);
         },
         .construct_return => {
             try stubs.loadTag(a, .rdx, .rax);
@@ -1768,9 +1727,9 @@ fn emitCold(t: *Translator, c: Cold) Error!void {
             try a.jumpIf(.equal, c.done);
             if (t.code.is_derived) return t.bail(c.index);
             try a.load(.qword, .rax, at(.rcx, @offsetOf(Frame, "this")));
-            try a.jump(c.done);
         },
     }
+    try a.jump(c.done);
 }
 
 /// Goes on from `no`, which is here, and from `yes`.

@@ -9,6 +9,7 @@ const Block = Decoder.Block;
 const Motion = Decoder.Motion;
 const Mv = Decoder.Mv;
 const Picture = Decoder.Picture;
+const quarterOf = Decoder.quarterOf;
 
 const Slice = @This();
 
@@ -56,10 +57,9 @@ pub fn run(s: *Slice) void {
     for (&s.planes, 0..) |*plane, i| plane.* = Decoder.planeOf(s.picture.frame, i);
     if (s.p.cabac) {
         s.cabac = .init(s.bits.data, (s.bits.at + 7) / 8, s.h.table, @intCast(s.qp));
-        s.runArithmetic() catch {
-            s.block.slice = 0;
-        };
-    } else s.runVariable() catch {
+    }
+    const result = if (s.p.cabac) s.runArithmetic() else s.runVariable();
+    result catch {
         s.block.slice = 0;
     };
 }
@@ -596,7 +596,7 @@ const Near = struct { ref: i32, mv: Mv };
 fn near(s: *const Slice, list: usize, x: i32, y: i32) ?Near {
     const m = if (x >= 0 and y >= 0) s.motion else &s.picture.motion()[(if (y >= 0) s.left else if (x < 0) s.corner else if (x < 4) s.above else s.right) orelse return null];
     const i: usize = @intCast((y & 3) * 4 + (x & 3));
-    return .{ .ref = m.ref[list][i / 8 * 2 + i % 4 / 2], .mv = m.mv[list][i] };
+    return .{ .ref = m.ref[list][quarterOf(i)], .mv = m.mv[list][i] };
 }
 
 fn nearRight(s: *const Slice, list: usize, x: i32, y: i32, w: i32) ?Near {
@@ -658,7 +658,7 @@ fn isLater(s: *const Slice, list: usize, x: usize, y: usize, comptime back: usiz
     const inside = if (back == 1) x > 0 else y > 0;
     const at_block = if (inside) s.index else (if (back == 1) s.left else s.above) orelse return false;
     const j = if (inside) i - back else if (back == 1) i + 3 else i + 12;
-    const quarter = j / 8 * 2 + j % 4 / 2;
+    const quarter = quarterOf(j);
     return s.picture.motion()[at_block].ref[list][quarter] > 0 and s.d.blocks[at_block].direct >> @intCast(quarter) & 1 == 0;
 }
 
@@ -708,7 +708,7 @@ const both_quarters = [13][2]u8{ .{ 0, 0 }, .{ 0, 1 }, .{ 0, 2 }, .{ 0, 3 }, .{ 
 fn interMacroblock(s: *Slice, kind: u32) Error!void {
     const b = s.block;
     const is_both = s.h.kind == .b;
-    const lists: usize = if (is_both) 2 else 1;
+    const lists = s.h.listCount();
     var may_be_wide = true;
     if (is_both and kind == 0) {
         b.direct = 15;
@@ -762,7 +762,7 @@ fn interMacroblock(s: *Slice, kind: u32) Error!void {
 
 fn readQuarters(s: *Slice, no_refs: bool) Error!bool {
     const is_both = s.h.kind == .b;
-    const lists: usize = if (is_both) 2 else 1;
+    const lists = s.h.listCount();
     var kinds: [4][2]u8 = undefined;
     var may_be_wide = true;
     for (&kinds, 0..) |*kind, i| {

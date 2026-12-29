@@ -161,10 +161,9 @@ fn findQuantizers(t: *Tile) void {
             q.* = .{
                 .dc = steps[@intCast(std.math.clamp(base + delta[0], 0, 255))][0],
                 .ac = steps[@intCast(std.math.clamp(base + delta[1], 0, 255))][1],
-                .weights = null,
+                .weights = if (uses_weights) &f.weights.?[plane][0] else null,
                 .max = (@as(u32, 128) << depth) - 1,
             };
-            if (uses_weights) q.weights = &f.weights.?[plane][0];
         }
     }
 }
@@ -187,8 +186,7 @@ fn readRestoration(t: *Tile, x: usize, y: usize, step: usize) void {
     const h = f.header;
     for (&f.units, h.restoration, 0..) |*units, kind, plane| {
         if (kind == .none) continue;
-        const half_x: u1 = if (plane > 0) f.sequence.half_x else 0;
-        const half_y: u1 = if (plane > 0) f.sequence.half_y else 0;
+        const half_x, const half_y = f.picture.halves(plane);
         const top = unitRange(y * 4 >> half_y, (y + step) * 4 >> half_y, 1, 1, units.shift, units.rows);
         const scale: usize = if (h.isUpscaled()) h.denominator else 8;
         const across = unitRange(x * 4 >> half_x, (x + step) * 4 >> half_x, scale, 8, units.shift, units.columns);
@@ -511,8 +509,9 @@ fn readIntra(t: *Tile, b: *Block) void {
     }
     if (b.palette[0] > 0) t.readIndices(0, b.palette[0], b.shown_w, b.shown_h, b.w, b.h);
     if (b.palette[1] > 0) {
-        const s = f.sequence;
-        t.readIndices(1, b.palette[1], (b.shown_w + s.half_x) >> s.half_x, (b.shown_h + s.half_y) >> s.half_y, (b.w + s.half_x) >> s.half_x, (b.h + s.half_y) >> s.half_y);
+        const shown_w, const shown_h = f.sequence.chromaSize(b.shown_w, b.shown_h);
+        const width, const height = f.sequence.chromaSize(b.w, b.h);
+        t.readIndices(1, b.palette[1], shown_w, shown_h, width, height);
     }
     if (h.lossless[b.segment]) {
         b.tx = tables.tx_4x4;
@@ -542,7 +541,7 @@ fn readChromaMode(t: *Tile, b: *Block) void {
     const s = t.frame.sequence;
     const m = &t.p.modes;
     const allows_luma = if (t.frame.header.lossless[b.segment])
-        (b.w + s.half_x) >> s.half_x == 1 and (b.h + s.half_y) >> s.half_y == 1
+        std.mem.eql(usize, &s.chromaSize(b.w, b.h), &.{ 1, 1 })
     else
         @max(b.w, b.h) <= 8;
     const cdf = &m.uv_mode[@intFromBool(allows_luma)][@backingInt(b.mode)];
@@ -769,13 +768,14 @@ fn planeBlock(t: *const Tile, b: *const Block, plane: u2) PlaneBlock {
     const layout: u2 = if (s.half_x == 0) 0 else if (s.half_y == 0) 1 else 2;
     const above = b.above >> s.half_x;
     const left = b.left >> s.half_y;
+    const shown_w, const shown_h = s.chromaSize(b.shown_w, b.shown_h);
     return .{
         .plane = plane,
         .tx = b.uv_tx,
         .x = b.x >> s.half_x,
         .y = b.y >> s.half_y,
-        .shown_w = (b.shown_w + s.half_x) >> s.half_x,
-        .shown_h = (b.shown_h + s.half_y) >> s.half_y,
+        .shown_w = shown_w,
+        .shown_h = shown_h,
         .above = above,
         .left = left,
         .style = .{
@@ -797,7 +797,8 @@ fn reconstructIntra(t: *Tile, b: *const Block) void {
     const s = t.frame.sequence;
     const chroma = [2]PlaneBlock{ if (b.has_chroma) t.planeBlock(b, 1) else undefined, if (b.has_chroma) t.planeBlock(b, 2) else undefined };
     if (b.has_chroma and b.palette[1] > 0) {
-        for (chroma) |c| t.paint(c, ((b.w + s.half_x) >> s.half_x) * 4, ((b.h + s.half_y) >> s.half_y) * 4);
+        const w, const h = s.chromaSize(b.w, b.h);
+        for (chroma) |c| t.paint(c, w * 4, h * 4);
     }
     var y: usize = 0;
     while (y < b.shown_h) : (y += 16) {
@@ -831,6 +832,7 @@ fn findOffsets(t: *Tile, b: *const Block) void {
     const s = t.frame.sequence;
     const p = &t.frame.picture.planes[0];
     const tx = &tables.tx_sizes[b.tx];
+    const w, const h = s.chromaSize(b.w, b.h);
     const right = std.mem.alignForward(usize, (b.shown_w + s.half_x) >> s.half_x << s.half_x, tx.w);
     const bottom = std.mem.alignForward(usize, (b.shown_h + s.half_y) >> s.half_y << s.half_y, tx.h);
     predict.lumaOffsets(&t.offsets, .{
@@ -840,7 +842,7 @@ fn findOffsets(t: *Tile, b: *const Block) void {
         .height = (bottom >> s.half_y) * 4,
         .half_x = s.half_x,
         .half_y = s.half_y,
-    }, ((b.w + s.half_x) >> s.half_x) * 4, ((b.h + s.half_y) >> s.half_y) * 4);
+    }, w * 4, h * 4);
 }
 
 fn reconstructPart(t: *Tile, b: *const Block, c: *const PlaneBlock, from_x: usize, from_y: usize, step_x: usize, step_y: usize) void {
@@ -864,8 +866,7 @@ fn reconstructPart(t: *Tile, b: *const Block, c: *const PlaneBlock, from_x: usiz
 
 fn predictPart(t: *Tile, c: *const PlaneBlock, x: usize, y: usize, around: Around) void {
     const f = t.frame;
-    const half_x: u1 = if (c.plane > 0) f.sequence.half_x else 0;
-    const half_y: u1 = if (c.plane > 0) f.sequence.half_y else 0;
+    const half_x, const half_y = f.picture.halves(c.plane);
     const tx = &tables.tx_sizes[c.tx];
     const column = c.x + x;
     const row = c.y + y;
@@ -894,8 +895,7 @@ fn addResidual(t: *Tile, b: *const Block, plane: u2, size: u8, x: usize, y: usiz
         @memset(l[0..tx.h], 0x40);
         return;
     }
-    const half_x: u1 = if (plane > 0) f.sequence.half_x else 0;
-    const half_y: u1 = if (plane > 0) f.sequence.half_y else 0;
+    const half_x, const half_y = f.picture.halves(plane);
     const width = @min(tx.w, (f.columns >> half_x) - x);
     const height = @min(tx.h, (f.rows >> half_y) - y);
     const is_lossless = f.header.lossless[b.segment];
@@ -995,8 +995,7 @@ fn noteFilters(t: *Tile, b: *const Block) void {
     fillGrid([2]u8, f.luma_levels, f.stride, b.x, b.y, b.shown_w, b.shown_h, levels[0..2].*);
     if (!b.has_chroma) return;
     const s = f.sequence;
-    const w = (b.shown_w + s.half_x) >> s.half_x;
-    const h = (b.shown_h + s.half_y) >> s.half_y;
+    const w, const h = s.chromaSize(b.shown_w, b.shown_h);
     fillGrid(u8, f.chroma_sizes, f.stride, b.x >> s.half_x, b.y >> s.half_y, w, h, b.uv_tx);
     fillGrid([2]u8, f.chroma_levels, f.stride, b.x >> s.half_x, b.y >> s.half_y, w, h, levels[2..4].*);
 }
@@ -1021,8 +1020,9 @@ fn noteBlock(t: *Tile, b: *const Block) void {
     }
     if (b.has_chroma) {
         const s = f.sequence;
-        @memset(t.above.uv_mode[b.above >> s.half_x ..][0 .. (b.w + s.half_x) >> s.half_x], @backingInt(b.uv_mode));
-        @memset(t.left.uv_mode[b.left >> s.half_y ..][0 .. (b.h + s.half_y) >> s.half_y], @backingInt(b.uv_mode));
+        const w, const h = s.chromaSize(b.w, b.h);
+        @memset(t.above.uv_mode[b.above >> s.half_x ..][0..w], @backingInt(b.uv_mode));
+        @memset(t.left.uv_mode[b.left >> s.half_y ..][0..h], @backingInt(b.uv_mode));
     }
     if (b.palette[0] > 0) t.noteColors(b, 0, 1);
     if (b.palette[1] > 0) t.noteColors(b, 1, 3);
@@ -1059,9 +1059,8 @@ fn decodeCopy(t: *Tile, b: *Block) Error!void {
     b.uv_tx = if (!b.skip and f.header.lossless[b.segment]) tables.tx_4x4 else t.chromaTx(b.size);
     block_copy.copy(&f.picture, 0, b.x * 4, b.y * 4, b.w * 4, b.h * 4, vector, f.columns * 4, f.rows * 4);
     if (b.has_chroma) for (1..3) |plane| {
-        const w = ((b.w + s.half_x) >> s.half_x) * 4;
-        const h = ((b.h + s.half_y) >> s.half_y) * 4;
-        block_copy.copy(&f.picture, @intCast(plane), (b.x >> s.half_x) * 4, (b.y >> s.half_y) * 4, w, h, vector, f.columns * 4, f.rows * 4);
+        const w, const h = s.chromaSize(b.w, b.h);
+        block_copy.copy(&f.picture, @intCast(plane), (b.x >> s.half_x) * 4, (b.y >> s.half_y) * 4, w * 4, h * 4, vector, f.columns * 4, f.rows * 4);
     };
     fillGrid(Frame.Vector, f.vectors, f.stride, b.x, b.y, b.w, b.h, vector);
     t.addCopyResidual(b);
@@ -1132,8 +1131,9 @@ fn addCopyResidual(t: *Tile, b: *const Block) void {
 fn addCopyChroma(t: *Tile, b: *const Block, plane: u2, from_x: usize, from_y: usize) void {
     const s = t.frame.sequence;
     const tx = &tables.tx_sizes[b.uv_tx];
-    const end_x = @min((b.shown_w + s.half_x) >> s.half_x, from_x + (@as(usize, 16) >> s.half_x));
-    const end_y = @min((b.shown_h + s.half_y) >> s.half_y, from_y + (@as(usize, 16) >> s.half_y));
+    const shown_w, const shown_h = s.chromaSize(b.shown_w, b.shown_h);
+    const end_x = @min(shown_w, from_x + (@as(usize, 16) >> s.half_x));
+    const end_y = @min(shown_h, from_y + (@as(usize, 16) >> s.half_y));
     var y = from_y;
     while (y < end_y) : (y += tx.h) {
         var x = from_x;

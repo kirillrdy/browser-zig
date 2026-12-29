@@ -25,7 +25,15 @@ emphasis: [2]f32 = @splat(0),
 const Postfilter = struct { period: usize = min_period, gain: f32 = 0, tapset: u8 = 0 };
 
 fn width(band: usize) i32 {
-    return @as(i32, tables.bands[band + 1]) - tables.bands[band];
+    return span(band, band + 1);
+}
+
+fn begin(band: usize, log: u2) usize {
+    return @as(usize, tables.bands[band]) << log;
+}
+
+fn span(from: usize, to: usize) i32 {
+    return @as(i32, tables.bands[to]) - tables.bands[from];
 }
 
 pub fn decode(d: *Celt, r: *RangeDecoder, log: u2, start: usize, end: usize, channels: usize, out: [][2]f32) void {
@@ -124,8 +132,6 @@ pub fn decode(d: *Celt, r: *RangeDecoder, log: u2, start: usize, end: usize, cha
     }
     d.postfilter_old = if (log > 0) post else d.postfilter;
     d.postfilter = post;
-    d.postfilter.period = @max(post.period, min_period);
-    d.postfilter_old.period = @max(d.postfilter_old.period, min_period);
 
     if (channels == 1) d.energy[1] = d.energy[0];
     if (transient) {
@@ -345,10 +351,10 @@ const Allocation = struct {
                 total += skip_bits;
                 break;
             }
-            const span = @as(i32, tables.bands[coded]) - tables.bands[start];
-            const each: i32 = @bitCast(@as(u32, @bitCast(total - sum)) / @as(u32, @intCast(span)));
-            const left = (total - sum) -% span *% each;
-            const rest = @max(left - (@as(i32, tables.bands[j]) - tables.bands[start]), 0);
+            const size = span(start, coded);
+            const each: i32 = @bitCast(@as(u32, @bitCast(total - sum)) / @as(u32, @intCast(size)));
+            const left = (total - sum) -% size *% each;
+            const rest = @max(left - span(start, j), 0);
             var band_bits = bits[j] +% each *% width(j) +% rest;
             if (band_bits >= @max(threshold[j], floor + 8)) {
                 if (r.bit(1)) break;
@@ -368,9 +374,8 @@ const Allocation = struct {
         if (a.intensity <= start) total += reserved_dual else if (reserved_dual > 0) a.dual = r.bit(1);
 
         var left: i32 = @max(0, total - sum);
-        const span = @as(i32, tables.bands[coded]) - tables.bands[start];
-        const each = @divTrunc(left, span);
-        left -= span * each;
+        const each = @divTrunc(left, span(start, coded));
+        left -= span(start, coded) * each;
         for (start..coded) |i| bits[i] += each * width(i);
         for (start..coded) |i| {
             const v = @min(left, width(i));
@@ -462,13 +467,13 @@ const BandReader = struct {
         const stereo = a.channels == 2;
         var dual = a.dual;
         var balance = a.balance;
-        const origin = @as(usize, tables.bands[start]) << log;
+        const origin = begin(start, log);
         var norm: [2][max_frame]f32 = @splat(@splat(0));
         var lowband: usize = 0;
         var update = true;
         for (start..a.end) |i| {
             s.band = i;
-            const at = @as(usize, tables.bands[i]) << log;
+            const at = begin(i, log);
             const n = @as(usize, @intCast(width(i))) << log;
             const x = spectrum[0][at..][0..n];
             const y = spectrum[1][at..][0..n];
@@ -492,12 +497,12 @@ const BandReader = struct {
             var fill: [2]u32 = .{ all, all };
             var low: [2]Lowband = .{ null, null };
             if (lowband != 0 and (s.spread != .aggressive or blocks > 1 or s.change < 0)) {
-                const low_at = (@as(usize, tables.bands[lowband]) << log) - origin -| n;
+                const low_at = begin(lowband, log) - origin -| n;
                 low = .{ norm[0][low_at..].ptr, norm[1][low_at..].ptr };
                 var from = lowband - 1;
-                while (@as(usize, tables.bands[from]) << log > low_at + origin) from -= 1;
+                while (begin(from, log) > low_at + origin) from -= 1;
                 var to = lowband;
-                while (to < i and @as(usize, tables.bands[to]) << log < low_at + origin + n) to += 1;
+                while (to < i and begin(to, log) < low_at + origin + n) to += 1;
                 fill = .{ 0, 0 };
                 for (masks[from..to]) |m| {
                     fill[0] |= m[0];
@@ -958,7 +963,7 @@ fn fillCollapsed(d: *const Celt, spectrum: *[2][max_frame]f32, masks: *const [ba
             var g = 2 * @exp2(-rise);
             if (a.log == 3) g *= 1.41421356;
             g = @min(threshold, g) * level;
-            const x = spectrum[c][@as(usize, tables.bands[i]) << a.log ..][0 .. w << a.log];
+            const x = spectrum[c][begin(i, a.log)..][0 .. w << a.log];
             var filled = false;
             for (0..blocks) |k| if (masks[i][c] >> @intCast(k) & 1 == 0) {
                 for (0..w) |j| {
@@ -976,12 +981,12 @@ const means = [band_count]f32{ 6.4375, 6.25, 5.75, 5.3125, 5.0625, 4.8125, 4.5, 
 
 fn scale(x: *[max_frame]f32, energy: *const Bands, log: u2, start: usize, end: usize, silent: bool) void {
     if (silent) return @memset(x, 0);
-    @memset(x[0 .. @as(usize, tables.bands[start]) << log], 0);
+    @memset(x[0..begin(start, log)], 0);
     for (start..end) |i| {
         const g = @exp2(@min(32, energy[i] + means[i]));
-        for (x[@as(usize, tables.bands[i]) << log .. @as(usize, tables.bands[i + 1]) << log]) |*v| v.* *= g;
+        for (x[begin(i, log)..begin(i + 1, log)]) |*v| v.* *= g;
     }
-    @memset(x[@as(usize, tables.bands[end]) << log ..], 0);
+    @memset(x[begin(end, log)..], 0);
 }
 
 pub const window = blk: {

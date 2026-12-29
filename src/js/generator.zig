@@ -111,7 +111,7 @@ pub fn suspendFrame(vm: *Vm, frame: *Frame, suspension: Generator.Suspension, de
     vm.popFrame();
 }
 
-fn continueFrame(vm: *Vm, g: *Generator, mode: Frame.ResumeMode, value: Value) Error!Value {
+pub fn continueFrame(vm: *Vm, g: *Generator, mode: Frame.ResumeMode, value: Value) Error!Value {
     try vm.checkNative();
     try vm.poll();
     if (vm.heap.shouldCollect()) {
@@ -132,25 +132,19 @@ fn continueFrame(vm: *Vm, g: *Generator, mode: Frame.ResumeMode, value: Value) E
     vm.depth += 1;
     vm.realm = frame.closure.realm;
     var pending: ?Value = null;
-    switch (suspension) {
-        .initial, .none => switch (mode) {
-            .next => {},
-            .throw => pending = value,
-            .return_ => pending = .generator_return,
-        },
-        .delegate => {
-            frame.resume_mode = mode;
+    if (suspension == .delegate) {
+        frame.resume_mode = mode;
+        frame.registers[g.destination] = value;
+    } else switch (mode) {
+        .next => if (suspension == .yield or suspension == .await) {
             frame.registers[g.destination] = value;
         },
-        .yield, .await => switch (mode) {
-            .next => frame.registers[g.destination] = value,
-            .throw => pending = value,
-            .return_ => pending = .generator_return,
+        .throw => pending = value,
+        .return_ => {
+            pending = .generator_return;
+            g.return_value = value;
         },
     }
-    if (pending) |p| if (p == .generator_return) {
-        g.return_value = value;
-    };
     const result = interpreter.run(vm, pending) catch |err| {
         g.state = .done;
         if (err == error.JsException and vm.exception == .generator_return) return g.return_value;
@@ -248,13 +242,13 @@ fn drain(vm: *Vm, g: *Generator) Error!void {
 }
 
 fn generatorMethod(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .generator) return vm.throwType("next method called on incompatible receiver", .{});
+    if (!c.this.hasClass(.generator)) return vm.throwType("next method called on incompatible receiver", .{});
     return resumeGenerator(vm, c.this.asObject().cell(Generator), @fromBackingInt(@intCast(c.native().magic)), c.arg(0));
 }
 
 fn asyncGeneratorMethod(vm: *Vm, c: *const Call) Error!Value {
     const p = try promise.new(vm);
-    if (!c.this.isObject() or c.this.asObject().class != .async_generator) {
+    if (!c.this.hasClass(.async_generator)) {
         try promise.reject(vm, p, .object(try vm.newError(.type_error, "next method called on incompatible receiver")));
         return .object(p);
     }
@@ -267,8 +261,7 @@ fn asyncGeneratorMethod(vm: *Vm, c: *const Call) Error!Value {
 pub fn install(vm: *Vm) Error!void {
     for ([_]Vm.Name{ .next, .throw, .@"return" }, 0..) |n, i| {
         for ([_]@import("Realm.zig").Intrinsic{ .generator_prototype, .async_generator_prototype }) |which| {
-            const f = try vm.newNative(vm.name(n), if (which == .generator_prototype) generatorMethod else asyncGeneratorMethod, .{ .length = 1, .magic = @intCast(i) });
-            try vm.define(vm.realm.get(which), vm.name(n), .object(f), .method);
+            _ = try vm.defineNative(vm.realm.get(which), vm.name(n), if (which == .generator_prototype) generatorMethod else asyncGeneratorMethod, .{ .length = 1, .magic = @intCast(i) });
         }
     }
 }
@@ -463,7 +456,3 @@ pub const ForIn = struct {
         return null;
     }
 };
-
-pub fn hoistModule(vm: *Vm, g: *Generator) Error!void {
-    _ = try continueFrame(vm, g, .next, .undefined);
-}

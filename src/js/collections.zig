@@ -154,7 +154,7 @@ pub const WeakRef = struct {
 };
 
 fn dataOf(vm: *Vm, v: Value, class: object.Class, comptime method: []const u8) Error!*MapData {
-    if (!v.isObject() or v.asObject().class != class) return vm.throwType("Method {s} called on incompatible receiver", .{method});
+    if (!v.hasClass(class)) return vm.throwType("Method {s} called on incompatible receiver", .{method});
     return v.asObject().cell(MapData);
 }
 
@@ -262,7 +262,7 @@ fn Methods(comptime kind: Collection) type {
 }
 
 fn iteratorNext(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .collection_iterator) return vm.throwType("next method called on incompatible receiver", .{});
+    if (!c.this.hasClass(.collection_iterator)) return vm.throwType("next method called on incompatible receiver", .{});
     const it = c.this.asObject().cell(Iterator);
     const target = it.target orelse return try vm.iterResult(.undefined, true);
     const e = target.cell(MapData).nextFrom(&it.sequence, &it.hint) orelse {
@@ -286,7 +286,7 @@ fn weakRefConstructor(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn deref(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .weak_ref) return vm.throwType("WeakRef.prototype.deref called on incompatible receiver", .{});
+    if (!c.this.hasClass(.weak_ref)) return vm.throwType("WeakRef.prototype.deref called on incompatible receiver", .{});
     return c.this.asObject().cell(WeakRef).target;
 }
 
@@ -325,12 +325,10 @@ pub fn install(vm: *Vm) Error!void {
             try helpers.methods(vm, p, &.{ .{ "clear", M.clear, 0 }, .{ "forEach", M.forEach, 1 } });
             try helpers.getter(vm, p, "size", M.size);
             try helpers.speciesGetter(vm, f);
-            const values = try vm.newNative(try vm.keyFrom("values"), M.iterator, .{ .magic = @backingInt(Iterator.Kind.values) });
-            const entries = try vm.newNative(try vm.keyFrom("entries"), M.iterator, .{ .magic = @backingInt(Iterator.Kind.entries) });
-            const keys = if (kind == .set) values else try vm.newNative(try vm.keyFrom("keys"), M.iterator, .{ .magic = @backingInt(Iterator.Kind.keys) });
-            try vm.define(p, try vm.keyFrom("values"), .object(values), .method);
-            try vm.define(p, try vm.keyFrom("entries"), .object(entries), .method);
-            try vm.define(p, try vm.keyFrom("keys"), .object(keys), .method);
+            const values = try vm.defineNative(p, try vm.keyFrom("values"), M.iterator, .{ .magic = @backingInt(Iterator.Kind.values) });
+            const entries = try vm.defineNative(p, try vm.keyFrom("entries"), M.iterator, .{ .magic = @backingInt(Iterator.Kind.entries) });
+            const keys = try vm.keyFrom("keys");
+            if (kind == .set) try vm.define(p, keys, .object(values), .method) else _ = try vm.defineNative(p, keys, M.iterator, .{ .magic = @backingInt(Iterator.Kind.keys) });
             try vm.define(p, vm.wellKnown(.iterator), .object(if (kind == .map) entries else values), .method);
             const ip = vm.realm.get(if (kind == .map) .map_iterator_prototype else .set_iterator_prototype);
             try helpers.methods(vm, ip, &.{.{ "next", iteratorNext, 0 }});

@@ -20,6 +20,10 @@ pub const Capability = struct {
         h.mark(c.reject);
     }
 
+    fn needFunctions(c: *Capability, vm: *Vm) Error!void {
+        if (c.resolve == .undefined) c.resolve, c.reject = try resolvingFunctions(vm, c.promise.asObject());
+    }
+
     pub fn settle(c: Capability, vm: *Vm, state: Promise.State, v: Value) Error!void {
         if (c.promise == .undefined) return;
         if (c.resolve == .undefined) {
@@ -193,10 +197,14 @@ fn resolvingFunction(vm: *Vm, c: *const Call) Error!Value {
 
 pub fn resolvingFunctions(vm: *Vm, o: *Object) Error!struct { Value, Value } {
     const flag: Value = .object(try vm.newObject());
-    const captures: [3]Value = .{ .object(o), flag, .undefined };
-    const a = try vm.newNative(vm.name(.empty), resolvingFunction, .{ .length = 1, .captures = captures });
-    const b = try vm.newNative(vm.name(.empty), resolvingFunction, .{ .length = 1, .captures = captures, .magic = 1 });
-    return .{ .object(a), .object(b) };
+    return handlerPair(vm, resolvingFunction, .{ .object(o), flag, .undefined });
+}
+
+/// The same function twice: with a magic of 0 for what is fulfilled, and of 1 for what is rejected.
+fn handlerPair(vm: *Vm, f: @import("function.zig").NativeFn, captures: [3]Value) Error!struct { Value, Value } {
+    const fulfilled = try vm.newNative(vm.name(.empty), f, .{ .length = 1, .captures = captures });
+    const rejected = try vm.newNative(vm.name(.empty), f, .{ .length = 1, .captures = captures, .magic = 1 });
+    return .{ .object(fulfilled), .object(rejected) };
 }
 
 pub fn react(vm: *Vm, o: *Object, r: Reaction) Error!void {
@@ -212,7 +220,7 @@ pub fn then(vm: *Vm, o: *Object, fulfilled: Value, rejected: Value, capability: 
 }
 
 pub fn coerce(vm: *Vm, v: Value) Error!*Object {
-    if (v.isObject() and v.asObject().class == .promise) {
+    if (v.hasClass(.promise)) {
         const constructor = try vm.get(v, vm.name(.constructor));
         if (constructor == Value.object(vm.realm.get(.promise))) return v.asObject();
     }
@@ -222,7 +230,7 @@ pub fn coerce(vm: *Vm, v: Value) Error!*Object {
 }
 
 fn promiseResolve(vm: *Vm, constructor: Value, v: Value) Error!Value {
-    if (v.isObject() and v.asObject().class == .promise and try vm.get(v, vm.name(.constructor)) == constructor) return v;
+    if (v.hasClass(.promise) and try vm.get(v, vm.name(.constructor)) == constructor) return v;
     const c = try newCapability(vm, constructor);
     try c.settle(vm, .fulfilled, v);
     return c.promise;
@@ -264,7 +272,7 @@ fn speciesOf(vm: *Vm, o: Value) Error!Value {
 }
 
 fn thenMethod(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .promise) return vm.throwType("Method Promise.prototype.then called on incompatible receiver", .{});
+    if (!c.this.hasClass(.promise)) return vm.throwType("Method Promise.prototype.then called on incompatible receiver", .{});
     const capability = try newCapability(vm, try speciesOf(vm, c.this));
     return then(vm, c.this.asObject(), c.arg(0), c.arg(1), capability);
 }
@@ -277,10 +285,8 @@ fn finallyMethod(vm: *Vm, c: *const Call) Error!Value {
     if (!c.this.isObject()) return vm.throwType("Promise.prototype.finally called on a non-object", .{});
     const constructor = try speciesOf(vm, c.this);
     if (!Vm.isCallable(c.arg(0))) return try vm.invoke(c.this, vm.name(.then), &.{ c.arg(0), c.arg(0) });
-    const captures: [3]Value = .{ c.arg(0), constructor, .undefined };
-    const a = try vm.newNative(vm.name(.empty), finallyHandler, .{ .length = 1, .captures = captures });
-    const b = try vm.newNative(vm.name(.empty), finallyHandler, .{ .length = 1, .captures = captures, .magic = 1 });
-    return try vm.invoke(c.this, vm.name(.then), &.{ .object(a), .object(b) });
+    const on_fulfilled, const on_rejected = try handlerPair(vm, finallyHandler, .{ c.arg(0), constructor, .undefined });
+    return try vm.invoke(c.this, vm.name(.then), &.{ on_fulfilled, on_rejected });
 }
 
 fn finallyHandler(vm: *Vm, c: *const Call) Error!Value {
@@ -309,7 +315,7 @@ fn rejectStatic(vm: *Vm, c: *const Call) Error!Value {
 
 fn withResolvers(vm: *Vm, c: *const Call) Error!Value {
     var capability = try newCapability(vm, c.this);
-    if (capability.resolve == .undefined) capability.resolve, capability.reject = try resolvingFunctions(vm, capability.promise.asObject());
+    try capability.needFunctions(vm);
     const o = try vm.newObject();
     try vm.createData(o, vm.name(.promise), capability.promise);
     try vm.createData(o, vm.name(.resolve), capability.resolve);
@@ -340,7 +346,7 @@ fn combinator(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn combine(vm: *Vm, c: *const Call, capability: *Capability) Error!void {
-    if (capability.resolve == .undefined) capability.resolve, capability.reject = try resolvingFunctions(vm, capability.promise.asObject());
+    try capability.needFunctions(vm);
     const f = try vm.get(c.this, vm.name(.resolve));
     if (!Vm.isCallable(f)) return vm.throwType("Promise resolve or reject function is not callable", .{});
     var state: Combine = .{
@@ -426,8 +432,5 @@ pub fn install(vm: *Vm) Error!void {
     try helpers.tag(vm, p, "Promise");
     try helpers.methods(vm, constructor, &.{ .{ "resolve", resolveStatic, 1 }, .{ "reject", rejectStatic, 1 }, .{ "withResolvers", withResolvers, 0 } });
     try helpers.speciesGetter(vm, constructor);
-    inline for (.{ "all", "allSettled", "any", "race" }, 0..) |own, i| {
-        const f = try vm.newNative(try vm.keyFrom(own), combinator, .{ .length = 1, .magic = i });
-        try vm.define(constructor, try vm.keyFrom(own), .object(f), .method);
-    }
+    inline for (.{ "all", "allSettled", "any", "race" }, 0..) |own, i| _ = try vm.defineNative(constructor, try vm.keyFrom(own), combinator, .{ .length = 1, .magic = i });
 }

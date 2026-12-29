@@ -6,7 +6,6 @@ const b = @import("../bind.zig");
 const Engine = @import("../Engine.zig");
 const site_data = @import("../site_data.zig");
 const sockets = @import("../sockets.zig");
-const workers = @import("../workers.zig");
 const Ask = @import("Ask.zig");
 const Mailbox = @import("Mailbox.zig");
 const Message = @import("Message.zig");
@@ -98,11 +97,6 @@ fn childAt(e: *Engine, id: u32) ?*Thread {
     return null;
 }
 
-fn pageAt(e: *Engine, id: u32) ?*Page {
-    for (e.pages.items) |p| if (p.id == id) return if (p.detached) null else p;
-    return null;
-}
-
 pub fn update(e: *Engine) Error!void {
     const m = e.threads.mailbox;
     const begin = e.now();
@@ -123,7 +117,7 @@ fn hook(e: *Engine, page: *Page, name: []const u8, args: []const Value) Error!vo
 
 fn ownerOf(e: *Engine, id: u32) ?*Page {
     const t = childAt(e, id) orelse return null;
-    return if (t.is_stopping.load(.monotonic)) null else pageAt(e, t.owner);
+    return if (t.is_stopping.load(.monotonic)) null else e.pageAt(t.owner);
 }
 
 fn deliver(e: *Engine, mail: *Mail) Error!void {
@@ -150,7 +144,7 @@ fn deliver(e: *Engine, mail: *Mail) Error!void {
         .ended => |id| try finish(e, id),
         .port => |id| if (ports.pageOf(e, id)) |page| try hook(e, page, "portReady", &.{.from(id)}),
         .broadcast => |*x| {
-            const page = pageAt(e, shared.listenerIn(e.threads.mailbox, x.origin, x.name) orelse return) orelse return;
+            const page = e.pageAt(shared.listenerIn(e.threads.mailbox, x.origin, x.name) orelse return) orelse return;
             e.enter(page);
             try hook(e, page, "broadcastArrived", &.{ try b.text(vm, x.name), try x.message.unpack(vm) orelse return });
         },
@@ -161,13 +155,13 @@ fn deliver(e: *Engine, mail: *Mail) Error!void {
         .answer => |ask| try Ask.receive(e, ask),
         .saved => |x| try e.data.settle(e, x.ticket, x.ok),
         .cleared => |x| try site_data.clearFor(e, x.origin, x.storage),
-        .lock => |x| if (pageAt(e, x.page)) |page| try hook(e, page, "databaseLocked", &.{.from(x.id)}),
+        .lock => |x| if (e.pageAt(x.page)) |page| try hook(e, page, "databaseLocked", &.{.from(x.id)}),
         .upgrade => |x| {
-            const page = pageAt(e, x.page) orelse return shared.databases.told(x.area, e.threads.mailbox);
+            const page = e.pageAt(x.page) orelse return shared.databases.told(x.area, e.threads.mailbox);
             e.enter(page);
             try hook(e, page, "databaseUpgrade", &.{ try b.text(vm, areaOf(x.area)), .number(x.old), if (x.new) |n| .number(n) else .null });
         },
-        .freed => |x| if (pageAt(e, x.page)) |page| {
+        .freed => |x| if (e.pageAt(x.page)) |page| {
             e.enter(page);
             try hook(e, page, "databaseFreed", &.{try b.text(vm, areaOf(x.area))});
         },
@@ -177,7 +171,7 @@ fn deliver(e: *Engine, mail: *Mail) Error!void {
 fn finish(e: *Engine, id: u32) Error!void {
     const list = &e.threads.children;
     for (list.items, 0..) |t, i| if (t.id == id) {
-        const owner = pageAt(e, t.owner);
+        const owner = e.pageAt(t.owner);
         _ = list.swapRemove(i);
         t.join();
         return if (owner) |page| hook(e, page, "workerEnded", &.{.from(id)});
@@ -289,14 +283,10 @@ pub fn fail(page: *Page, message: ?[]const u8) Allocator.Error!void {
     t.parent.post(.{ .failed = .{ .id = t.id, .text = text, .url = try gpa.dupe(u8, page.url) } });
 }
 
-fn isPrivate(origin: []const u8) bool {
-    return std.mem.eql(u8, origin, "null");
-}
-
 fn channelOpen(vm: *Vm, c: *const Call) Error!Value {
     const s = &b.engineOf(vm).threads;
     const origin = try originOf(vm);
-    if (!isPrivate(origin)) try s.shared.listen(s.mailbox, b.pageOf(vm).id, origin, try b.string(vm, c.arg(0)));
+    if (!site_data.isOpaque(origin)) try s.shared.listen(s.mailbox, b.pageOf(vm).id, origin, try b.string(vm, c.arg(0)));
     return .undefined;
 }
 
@@ -310,7 +300,7 @@ fn channelPost(vm: *Vm, c: *const Call) Error!Value {
     const s = &b.engineOf(vm).threads;
     const origin = try originOf(vm);
     const name = try b.string(vm, c.arg(0));
-    if (isPrivate(origin) or !s.shared.hasListeners(s.mailbox, origin, name)) return .undefined;
+    if (site_data.isOpaque(origin) or !s.shared.hasListeners(s.mailbox, origin, name)) return .undefined;
     var message = try Message.pack(vm, c.arg(1), .undefined, .undefined);
     defer message.deinit(s.shared.gpa);
     try s.shared.broadcast(s.mailbox, origin, name, &message);

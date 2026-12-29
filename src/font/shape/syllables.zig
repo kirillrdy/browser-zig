@@ -86,7 +86,7 @@ pub fn find(b: *Buffer, comptime m: Machine, broken: u8) void {
     }
 }
 
-pub fn insertCircles(r: *Run, broken: u8, circle: u8, repha: ?u8, place: ?u8) Error!bool {
+pub fn insertCircles(r: *Run, broken: u8, circle: u8, repha: ?u8, place: u8) Error!bool {
     const b = r.b;
     if (!b.seen.broken) return false;
     const glyph = r.font.glyph(0x25CC) orelse return false;
@@ -105,7 +105,7 @@ pub fn insertCircles(r: *Run, broken: u8, circle: u8, repha: ?u8, place: ?u8) Er
             .mask = b.cur().mask,
             .syllable = syllable,
             .category = circle,
-            .place = place orelse 0,
+            .place = place,
         };
         if (repha) |c| while (b.at < b.len() and b.cur().syllable == last and b.cur().category == c) try b.next();
         try b.output(info);

@@ -637,7 +637,7 @@ fn save(s: *Store, batch: *Batch) void {
     };
     s.finished.append(s.gpa, .{ .ticket = batch.ticket, .ok = ok, .to = batch.to }) catch {};
     s.destroyBatch(batch);
-    if (log.pending == 0 and log.end > 2 * log.live + slack or log.index.count() == 0 and log.pending == 0) {
+    if (log.pending == 0 and (log.end > 2 * log.live + slack or log.index.count() == 0)) {
         s.compacting = true;
         defer s.compacting = false;
         s.compact(log);

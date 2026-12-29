@@ -1,7 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const brotli = @import("../brotli.zig");
-const Table = @import("TrueType.zig").Table;
+const TrueType = @import("TrueType.zig");
+const Table = TrueType.Table;
 
 pub const Error = error{ InvalidFont, OutOfMemory };
 
@@ -265,8 +266,7 @@ const Outlines = struct {
         var has_instructions = false;
         while (true) {
             const flags = try composites.short();
-            var size: usize = 2 + @as(usize, if (flags & 1 != 0) 4 else 2);
-            if (flags & 0x8 != 0) size += 2 else if (flags & 0x40 != 0) size += 4 else if (flags & 0x80 != 0) size += 8;
+            const size = TrueType.componentSize(flags) - 2;
             const rest = try composites.take(size);
             has_instructions = has_instructions or flags & 0x100 != 0;
             try out.ensureUnusedCapacity(a, 2 + size);

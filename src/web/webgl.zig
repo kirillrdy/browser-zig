@@ -18,8 +18,7 @@ const Error = b.Error;
 const program_class: js.object.HostClass = .{ .name = "WebGLProgram", .finalize = finalize };
 
 fn finalize(o: *Object, gpa: Allocator) void {
-    const p: *Program = @ptrCast(@alignCast(o.data.host.ptr.?));
-    p.destroy(gpa);
+    b.hostData(Program, o).destroy(gpa);
 }
 
 fn bytesOf(v: Value) []u8 {
@@ -58,8 +57,7 @@ pub fn link(vm: *Vm, c: *const Call) Error!Value {
         defer p.destroy(vm.gpa);
         return b.text(vm, p.message);
     }
-    const o = try vm.newObjectWith(null, .platform);
-    o.data = .{ .host = .{ .class = &program_class, .ptr = p } };
+    const o = try b.newHost(vm, null, .platform, &program_class, p);
     var lists: [6]*Object = undefined;
     for (&lists) |*l| l.* = try vm.newArray(&.{});
     const result = try vm.newArray(&.{ .object(o), .int(@intCast(p.size)), .from(p.stages[1].modern), .object(lists[0]), .object(lists[1]), .object(lists[2]), .object(lists[3]), .object(lists[4]), .object(lists[5]) });
@@ -118,7 +116,7 @@ fn textureFrom(vm: *Vm, v: Value) Error!?Texture {
 }
 
 pub fn draw(vm: *Vm, c: *const Call) Error!Value {
-    const p: *Program = @ptrCast(@alignCast(b.hostPointer(c.arg(0), &program_class) orelse return .undefined));
+    const p = b.hostFrom(Program, c.arg(0), &program_class) orelse return .undefined;
     var arena: std.heap.ArenaAllocator = .init(vm.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -187,7 +185,7 @@ pub fn clear(vm: *Vm, c: *const Call) Error!Value {
         switch (kind) {
             3, 4 => {
                 var words: [4]u32 = undefined;
-                for (&words, values[6..10]) |*w, x| w.* = if (kind == 3) @bitCast(@as(f32, @floatCast(x))) else @truncate(@as(u64, @bitCast(@as(i64, @intFromFloat(std.math.clamp(x, -2147483648, 4294967295))))));
+                for (&words, values[6..10]) |*w, x| w.* = if (kind == 3) @bitCast(@as(f32, @floatCast(x))) else Drawing.wholeBits(x);
                 for (std.mem.bytesAsSlice([4]u32, line)) |*pixel| for (0..4) |i| if (values[10 + i] != 0) {
                     pixel[i] = words[i];
                 };
@@ -213,11 +211,6 @@ pub fn clear(vm: *Vm, c: *const Call) Error!Value {
         }
     }
     return .undefined;
-}
-
-fn newBytes(vm: *Vm, n: usize) Error!struct { Value, []u8 } {
-    const array: Value = .object(try typed_array.newArray(vm, .uint8, n));
-    return .{ array, bytesOf(array) };
 }
 
 fn newTexels(vm: *Vm, format: Texture.Format, n: usize) Error!struct { Value, []u8 } {
@@ -265,13 +258,7 @@ fn unitSize(kind: u32) usize {
 }
 
 fn component(kind: u32, s: []const u8, is_whole: bool) f32 {
-    if (is_whole) return @bitCast(@as(i32, switch (kind) {
-        0x1400 => @as(i8, @bitCast(s[0])),
-        0x1401 => s[0],
-        0x1402 => std.mem.readInt(i16, s[0..2], .little),
-        0x1403 => std.mem.readInt(u16, s[0..2], .little),
-        else => std.mem.readInt(i32, s[0..4], .little),
-    }));
+    if (is_whole) return Drawing.wholeComponent(kind, s);
     return switch (kind) {
         0x1400 => @max(-1, @as(f32, @floatFromInt(@as(i8, @bitCast(s[0])))) / 127),
         0x1401 => @as(f32, @floatFromInt(s[0])) / 255,
@@ -496,7 +483,7 @@ pub fn halve(_: *Vm, c: *const Call) Error!Value {
 pub fn picture(vm: *Vm, c: *const Call) Error!Value {
     const n = b.nodeFrom(c.arg(0)) orelse return .null;
     const size, const pixels = try canvas.pixelsOf(n, b.scratch(vm)) orelse return .null;
-    const array, const out = try newBytes(vm, pixels.len * 4);
+    const array, const out = try newTexels(vm, .bytes, pixels.len);
     for (pixels, std.mem.bytesAsSlice([4]u8, out)) |pixel, *to| to.* = canvas.unpack(pixel);
     return .object(try vm.newArray(&.{ .int(@intCast(size[0])), .int(@intCast(size[1])), array }));
 }

@@ -8,6 +8,7 @@ const Planes = @import("vp8.zig").Planes;
 const lanes = 16;
 const Wide = @Vector(lanes, u16);
 const Bytes = @Vector(lanes, u8);
+const Pixels = @Vector(lanes, u32);
 
 pub fn convert(gpa: Allocator, p: Planes, out: []u32) Allocator.Error!void {
     const half = (p.width + 1) / 2;
@@ -59,19 +60,18 @@ inline fn blend(n0: Wide, n1: Wide, f0: Wide, f1: Wide) struct { Bytes, Bytes } 
 
 fn high(v: Bytes, comptime by: u32) Wide {
     const raised = @as(Wide, v) << @splat(8);
-    return @truncate((@as(@Vector(lanes, u32), raised) * @as(@Vector(lanes, u32), @splat(by))) >> @splat(16));
+    return @truncate((@as(Pixels, raised) * @as(Pixels, @splat(by))) >> @splat(16));
 }
 
-fn limited(v: Wide) @Vector(lanes, u32) {
+fn limited(v: Wide) Pixels {
     return @min(v >> @splat(6), @as(Wide, @splat(255)));
 }
 
-inline fn colors(y: Bytes, u: Bytes, v: Bytes) @Vector(lanes, u32) {
+inline fn colors(y: Bytes, u: Bytes, v: Bytes) Pixels {
     const light = high(y, 19077);
     const red = (light + high(v, 26149)) -| @as(Wide, @splat(14234));
     const green = (light + @as(Wide, @splat(8708))) -| (high(u, 6419) + high(v, 13320));
     const blue = (light + high(u, 33050)) -| @as(Wide, @splat(17685));
-    const Pixels = @Vector(lanes, u32);
     return @as(Pixels, @splat(0xFF000000)) | limited(red) << @splat(16) | limited(green) << @splat(8) | limited(blue);
 }
 
@@ -89,8 +89,7 @@ pub fn premultiply(pixels: []u32) void {
     while (i < pixels.len) : (i += 1) pixels[i] = multiplied(@splat(pixels[i]))[0];
 }
 
-inline fn multiplied(p: @Vector(lanes, u32)) @Vector(lanes, u32) {
-    const Pixels = @Vector(lanes, u32);
+inline fn multiplied(p: Pixels) Pixels {
     const low: Pixels = @splat(0xFF);
     const alpha = p >> @splat(24);
     const scale = alpha * @as(Pixels, @splat(32897));

@@ -138,6 +138,11 @@ pub fn parse(a: Allocator, raw: []const u8, base: ?[]const u8) Allocator.Error!?
     return u;
 }
 
+pub fn originOf(a: Allocator, url: []const u8) Allocator.Error![]const u8 {
+    const u = try parse(a, url, null) orelse return "null";
+    return u.origin(a);
+}
+
 fn normalize(a: Allocator, path: []const u8) Allocator.Error![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, if (path.len > 0 and path[0] == '/') path[1..] else path, '/');

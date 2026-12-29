@@ -99,7 +99,7 @@ pub fn serve(e: *Engine, ask: *Ask) Allocator.Error!void {
         ask.decline();
         return err;
     };
-    r.* = .{ .engine = e, .arena = .init(e.gpa), .request = ask.request, .cached = false, .client = ask.client, .ask = ask };
+    r.* = .{ .engine = e, .arena = .init(e.gpa), .request = ask.request, .client = ask.client, .ask = ask };
     try workers.intercept(e, worker, r);
 }
 

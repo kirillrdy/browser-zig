@@ -87,6 +87,12 @@ fn string(text: [:0]const u8) Id {
     return send(Id, class("NSString"), "stringWithUTF8String:", .{text.ptr});
 }
 
+/// The caller has to release it. Returns null for invalid UTF-8.
+fn ownedString(text: []const u8) ?Id {
+    const utf8: c_ulong = 4;
+    return send(?Id, send(Id, class("NSString"), "alloc", .{}), "initWithBytes:length:encoding:", .{ text.ptr, @as(c_ulong, text.len), utf8 });
+}
+
 pub const Buffer = struct {
     surface: Id,
     /// Includes some pixels on the right that do not show, because rows have to be aligned.
@@ -231,8 +237,7 @@ pub const Window = struct {
     pub fn setTitle(w: *Window, title: []const u8) !void {
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
-        const utf8: c_ulong = 4;
-        const text = send(?Id, send(Id, class("NSString"), "alloc", .{}), "initWithBytes:length:encoding:", .{ title.ptr, @as(c_ulong, title.len), utf8 });
+        const text = ownedString(title);
         send(void, w.window, "setTitle:", .{text orelse string("Browser")});
         if (text) |t| send(void, t, "release", .{});
     }
@@ -463,8 +468,7 @@ fn readText(gpa: Allocator, board: Id) Allocator.Error!?[]u8 {
 }
 
 fn writeText(board: Id, text: []const u8) void {
-    const utf8: c_ulong = 4;
-    const copy = send(?Id, send(Id, class("NSString"), "alloc", .{}), "initWithBytes:length:encoding:", .{ text.ptr, @as(c_ulong, text.len), utf8 }) orelse return;
+    const copy = ownedString(text) orelse return;
     defer send(void, copy, "release", .{});
     _ = send(c_long, board, "clearContents", .{});
     _ = send(bool, board, "setString:forType:", .{ copy, string(text_type) });

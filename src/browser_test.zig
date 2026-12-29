@@ -128,6 +128,11 @@ const Rig = struct {
         try std.testing.expect(!r.compositor.is_broken);
     }
 
+    fn stepAndSleep(r: *Rig) !void {
+        try r.step();
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
     fn settle(r: *Rig) !void {
         for (0..3000) |i| {
             if (r.browser.quit) return;
@@ -224,8 +229,7 @@ const Rig = struct {
     fn waitIn(r: *Rig, i: usize, code: []const u8, wanted: []const u8) !void {
         for (0..3000) |_| {
             if (std.mem.eql(u8, try r.evalIn(i, code), wanted)) return;
-            try r.step();
-            try io.sleep(.fromMilliseconds(1), .awake);
+            try r.stepAndSleep();
         }
         return r.expectIn(i, code, wanted);
     }
@@ -505,10 +509,7 @@ test "browser tabs: hidden pages slow down but keep loading" {
     _ = try r.evalIn(0, count);
     _ = try r.evalIn(1, count);
     const start = r.engine.now();
-    while (r.engine.now() - start < 2300) {
-        try r.step();
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    while (r.engine.now() - start < 2300) try r.stepAndSleep();
     try r.expectIn(0, "[n>100,q>50].join()", "true,true");
     try r.expectIn(1, "[n>0&&n<4,q].join()", "true,0");
     try r.letter(ctrl, '2');
@@ -518,8 +519,7 @@ test "browser tabs: hidden pages slow down but keep loading" {
     const t = r.browser.tabs.items[2];
     for (0..500) |_| {
         if (t.icon() != null) break;
-        try r.step();
-        try io.sleep(.fromMilliseconds(1), .awake);
+        try r.stepAndSleep();
     }
     try r.picture("icon");
     r.compositor.mutex.lockUncancelable(io);
@@ -536,10 +536,7 @@ test "browser tabs: closing frees everything with work in flight" {
     defer gpa.free(url);
     for (0..12) |i| {
         try r.browser.openUrl(url);
-        for (0..i * 4) |_| {
-            try r.step();
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
+        for (0..i * 4) |_| try r.stepAndSleep();
         try r.browser.activate(1);
         try r.step();
         try r.browser.closeTab(1);

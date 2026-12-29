@@ -14,7 +14,6 @@ const window = @import("window.zig");
 const canvas = @import("canvas.zig");
 const Vm = b.Vm;
 const Value = b.Value;
-const Object = b.Object;
 const Error = b.Error;
 const Node = b.Node;
 const helpers = js.helpers;

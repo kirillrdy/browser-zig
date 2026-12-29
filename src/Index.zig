@@ -103,9 +103,8 @@ pub fn find(x: *Index, doc: *dom.Document, name: []const u8, value: []const u8) 
     return .{ .only = h.node orelse return .unknown };
 }
 
-/// Takes a tree that has just become part of the document, or is about to leave it.
+/// Takes a tree that has just become part of the document, or is about to leave it. Only needed while `is_active`.
 pub fn treeChangedConnected(x: *Index, doc: *dom.Document, root: *Node, by: Change) void {
-    if (!x.is_active) return;
     var it: ?*Node = root;
     while (it) |node| : (it = node.following(root)) {
         const e = node.element() orelse continue;

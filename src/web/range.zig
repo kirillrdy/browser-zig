@@ -49,13 +49,17 @@ pub const Range = struct {
         r.page.selectionMoved(r);
     }
 
+    fn ends(r: *Range) [2]*Point {
+        return .{ &r.start, &r.end };
+    }
+
     fn trace(o: *Object, h: *js.Heap) void {
-        const r: *Range = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const r = b.hostData(Range, o);
         if (r.page.window) |w| h.markCell(w);
     }
 
     fn finalize(o: *Object, gpa: Allocator) void {
-        const r: *Range = @ptrCast(@alignCast(o.data.host.ptr.?));
+        const r = b.hostData(Range, o);
         for (r.page.ranges.items, 0..) |x, i| if (x == r) {
             _ = r.page.ranges.swapRemove(i);
             break;
@@ -110,8 +114,7 @@ pub fn create(page: *Page, start: Point, end: Point) Error!*Range {
     const vm = page.engine.vm;
     const r = try page.gpa.create(Range);
     r.* = .{ .page = page, .start = start, .end = end };
-    const o = try vm.newObjectWith(page.prototype(.Range), .platform);
-    o.data = .{ .host = .{ .class = &class, .ptr = r } };
+    const o = try b.newHost(vm, page.prototype(.Range), .platform, &class, r);
     r.object = o;
     try page.ranges.append(page.arena.allocator(), r);
     return r;
@@ -130,11 +133,11 @@ pub fn createRange(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn from(v: Value) ?*Range {
-    return @ptrCast(@alignCast(b.hostPointer(v, &class) orelse return null));
+    return b.hostFrom(Range, v, &class);
 }
 
 fn this(vm: *Vm, c: *const Call) Error!*Range {
-    return from(c.this) orelse vm.throwType("Illegal invocation", .{});
+    return b.thisHost(Range, vm, c.this, &class);
 }
 
 fn pointArgument(vm: *Vm, c: *const Call, i: usize) Error!Point {
@@ -281,8 +284,7 @@ fn copyContents(vm: *Vm, r: *const Range) Error!*Node {
     const out = try doc.createNode(.fragment);
     if (r.isCollapsed()) return out;
     if (r.start.node == r.end.node and r.start.node.data == .text) {
-        const whole = tree.textOf(r.start.node);
-        out.append(try doc.createText(whole[forms.byteOffset(whole, r.start.offset)..forms.byteOffset(whole, r.end.offset)]));
+        out.append(try doc.createText(textWithin(r, r.start.node)));
         return out;
     }
     const top = commonAncestor(r);
@@ -291,18 +293,21 @@ fn copyContents(vm: *Vm, r: *const Range) Error!*Node {
     return out;
 }
 
+/// The part of a text node that is between the ends of `r`.
+fn textWithin(r: *const Range, n: *const Node) []const u8 {
+    const whole = tree.textOf(n);
+    const first = if (n == r.start.node) forms.byteOffset(whole, r.start.offset) else 0;
+    const last = if (n == r.end.node) forms.byteOffset(whole, r.end.offset) else whole.len;
+    return whole[first..last];
+}
+
 fn copyPart(vm: *Vm, r: *const Range, n: *Node) Error!?*Node {
     const doc = n.document;
     const parent = n.parent.?;
     const at = indexOf(n);
     if (order(.{ .node = parent, .offset = at }, r.end) != .lt or order(.{ .node = parent, .offset = at + 1 }, r.start) != .gt) return null;
     if (order(.{ .node = parent, .offset = at }, r.start) != .lt and order(.{ .node = parent, .offset = at + 1 }, r.end) != .gt) return try doc.clone(n, true);
-    if (n.data == .text) {
-        const whole = tree.textOf(n);
-        const first = if (n == r.start.node) forms.byteOffset(whole, r.start.offset) else 0;
-        const last = if (n == r.end.node) forms.byteOffset(whole, r.end.offset) else whole.len;
-        return try doc.createText(whole[first..last]);
-    }
+    if (n.data == .text) return try doc.createText(textWithin(r, n));
     const copy = try doc.clone(n, false);
     var child = n.first_child;
     while (child) |x| : (child = x.next) if (try copyPart(vm, r, x)) |part| copy.append(part);
@@ -394,7 +399,7 @@ fn rects(vm: *Vm, c: *const Call) Error!Value {
 pub fn inserted(page: *Page, n: *Node) void {
     const parent = n.parent.?;
     const at = indexOf(n);
-    for (page.ranges.items) |r| for ([_]*Point{ &r.start, &r.end }) |p| if (p.node == parent and p.offset > at) {
+    for (page.ranges.items) |r| for (r.ends()) |p| if (p.node == parent and p.offset > at) {
         p.offset += 1;
     };
 }
@@ -402,7 +407,7 @@ pub fn inserted(page: *Page, n: *Node) void {
 pub fn removing(page: *Page, n: *Node) void {
     const parent = n.parent.?;
     const at = indexOf(n);
-    for (page.ranges.items) |r| for ([_]*Point{ &r.start, &r.end }) |p| {
+    for (page.ranges.items) |r| for (r.ends()) |p| {
         if (n.contains(p.node)) {
             p.* = .{ .node = parent, .offset = at };
         } else if (p.node == parent and p.offset > at) p.offset -= 1;
@@ -410,7 +415,7 @@ pub fn removing(page: *Page, n: *Node) void {
 }
 
 pub fn replaced(page: *Page, n: *Node, start: usize, len: usize, new: usize) void {
-    for (page.ranges.items) |r| for ([_]*Point{ &r.start, &r.end }) |p| {
+    for (page.ranges.items) |r| for (r.ends()) |p| {
         if (p.node != n or p.offset <= start) continue;
         p.offset = @intCast(if (p.offset <= start +| len) start else p.offset - len + new);
     };
@@ -418,13 +423,13 @@ pub fn replaced(page: *Page, n: *Node, start: usize, len: usize, new: usize) voi
 
 pub fn dataChanged(page: *Page, n: *Node) void {
     if (page.range_adjusted) return;
-    for (page.ranges.items) |r| for ([_]*Point{ &r.start, &r.end }) |p| if (p.node == n) {
+    for (page.ranges.items) |r| for (r.ends()) |p| if (p.node == n) {
         p.offset = 0;
     };
 }
 
 pub fn split(page: *Page, n: *Node, rest: *Node, offset: usize) void {
-    for (page.ranges.items) |r| for ([_]*Point{ &r.start, &r.end }) |p| if (p.node == n and p.offset > offset) {
+    for (page.ranges.items) |r| for (r.ends()) |p| if (p.node == n and p.offset > offset) {
         p.* = .{ .node = rest, .offset = p.offset - @as(u32, @intCast(offset)) };
     };
 }
@@ -432,20 +437,19 @@ pub fn split(page: *Page, n: *Node, rest: *Node, offset: usize) void {
 const selection_class: HostClass = .{ .name = "Selection", .trace = traceSelection };
 
 fn traceSelection(o: *Object, h: *js.Heap) void {
-    const page: *Page = @ptrCast(@alignCast(o.data.host.ptr.?));
+    const page = b.hostData(Page, o);
     if (page.window) |w| h.markCell(w);
 }
 
 pub fn selectionOf(vm: *Vm, page: *Page) Error!Value {
     if (page.selection_object) |o| return .object(o);
-    const o = try vm.newObjectWith(page.prototype(.Selection), .platform);
-    o.data = .{ .host = .{ .class = &selection_class, .ptr = page } };
+    const o = try b.newHost(vm, page.prototype(.Selection), .platform, &selection_class, page);
     page.selection_object = o;
     return .object(o);
 }
 
 fn thisPage(vm: *Vm, c: *const Call) Error!*Page {
-    return @ptrCast(@alignCast(b.hostPointer(c.this, &selection_class) orelse return vm.throwType("Illegal invocation", .{})));
+    return b.thisHost(Page, vm, c.this, &selection_class);
 }
 
 pub fn select(page: *Page, anchor: Point, focus: Point) Error!void {
@@ -543,10 +547,10 @@ fn act(vm: *Vm, c: *const Call) Error!Value {
             const r = page.selection orelse return .false;
             const n = try b.argNode(vm, c, 0);
             const parent = n.parent orelse return .false;
-            const before = order(.{ .node = parent, .offset = indexOf(n) }, r.start);
-            const after = order(.{ .node = parent, .offset = indexOf(n) + 1 }, r.end);
-            if (c.arg(1).truthy()) return .boolean(order(.{ .node = parent, .offset = indexOf(n) }, r.end) != .gt and order(.{ .node = parent, .offset = indexOf(n) + 1 }, r.start) != .lt);
-            return .boolean(before != .lt and after != .gt);
+            const before: Point = .{ .node = parent, .offset = indexOf(n) };
+            const after: Point = .{ .node = parent, .offset = before.offset + 1 };
+            if (c.arg(1).truthy()) return .boolean(order(before, r.end) != .gt and order(after, r.start) != .lt);
+            return .boolean(order(before, r.start) != .lt and order(after, r.end) != .gt);
         },
         .toString => return if (page.selection) |r| b.text(vm, try text(b.scratch(vm), r)) else vm.name(.empty),
         .modify => {

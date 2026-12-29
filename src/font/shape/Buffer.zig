@@ -45,7 +45,6 @@ pub const Seen = struct {
     ignorables: bool = false,
     continuations: bool = false,
     joiner_blocks: bool = false,
-    selectors: bool = false,
     spaces: bool = false,
     fraction: bool = false,
     attachments: bool = false,
@@ -73,7 +72,6 @@ pub const Character = packed struct(u16) {
 
 const joiner = 1;
 const non_joiner = 2;
-const selector = 4;
 
 pub const Info = struct {
     code: u32,
@@ -137,11 +135,6 @@ pub const Info = struct {
 
     pub fn isNonJoiner(i: *const Info) bool {
         return i.character.category == .Cf and i.character.high & non_joiner != 0;
-    }
-
-    pub fn setSelector(i: *Info, is_selector: bool) void {
-        i.setCategory(if (is_selector) .Cf else .Mn);
-        if (is_selector) i.character.high = selector;
     }
 
     pub fn isIgnorable(i: *const Info) bool {
@@ -341,18 +334,20 @@ pub fn mergeOut(b: *Buffer, from: usize, to: usize) void {
     for (out[start..end]) |*i| i.cluster = cluster;
 }
 
+fn lowerLastCluster(info: []Info, cluster: u32) void {
+    var i = info.len;
+    const old = info[i - 1].cluster;
+    if (cluster < old) while (i > 0 and info[i - 1].cluster == old) : (i -= 1) {
+        info[i - 1].cluster = cluster;
+    };
+}
+
 pub fn deleteGlyph(b: *Buffer) void {
     const cluster = b.cur().cluster;
     const out = b.out.items;
     const survives = (b.at + 1 < b.len() and b.info.items[b.at + 1].cluster == cluster) or (out.len > 0 and out[out.len - 1].cluster == cluster);
     if (!survives) {
-        if (out.len > 0) {
-            const old = out[out.len - 1].cluster;
-            var i = out.len;
-            if (cluster < old) while (i > 0 and out[i - 1].cluster == old) : (i -= 1) {
-                out[i - 1].cluster = cluster;
-            };
-        } else if (b.at + 1 < b.len()) b.mergeClusters(b.at, b.at + 2);
+        if (out.len > 0) lowerLastCluster(out, cluster) else if (b.at + 1 < b.len()) b.mergeClusters(b.at, b.at + 2);
     }
     b.at += 1;
 }
@@ -364,13 +359,7 @@ pub fn removeIgnorables(b: *Buffer) void {
         if (info[i].isIgnorable()) {
             const cluster = info[i].cluster;
             if (i + 1 < info.len and info[i + 1].cluster == cluster) continue;
-            if (kept > 0) {
-                const old = info[kept - 1].cluster;
-                var k = kept;
-                if (cluster < old) while (k > 0 and info[k - 1].cluster == old) : (k -= 1) {
-                    info[k - 1].cluster = cluster;
-                };
-            } else if (i + 1 < info.len) b.mergeClusters(i, i + 2);
+            if (kept > 0) lowerLastCluster(info[0..kept], cluster) else if (i + 1 < info.len) b.mergeClusters(i, i + 2);
             continue;
         }
         info[kept] = info[i];
@@ -424,20 +413,14 @@ pub const Syllables = struct {
     at: usize = 0,
 
     pub fn next(s: *Syllables) ?[2]usize {
-        if (s.at >= s.buffer.len()) return null;
+        const info = s.buffer.info.items;
         const start = s.at;
-        s.at = s.buffer.nextSyllable(start);
+        if (start >= info.len) return null;
+        s.at += 1;
+        while (s.at < info.len and s.at < start + 1024 and info[s.at].syllable == info[start].syllable) s.at += 1;
         return .{ start, s.at };
     }
 };
-
-fn nextSyllable(b: *const Buffer, start: usize) usize {
-    const info = b.info.items;
-    if (start >= info.len) return start;
-    var end = start + 1;
-    while (end < info.len and end < start + 1024 and info[end].syllable == info[start].syllable) end += 1;
-    return end;
-}
 
 pub fn newLigature(b: *Buffer) u8 {
     b.serial +%= 1;

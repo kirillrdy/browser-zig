@@ -4,7 +4,6 @@ const Allocator = std.mem.Allocator;
 const Arena = @import("../../Arena.zig");
 const TrueType = @import("../TrueType.zig");
 const Table = TrueType.Table;
-const Outline = @import("../Outline.zig");
 const Path = @import("../../Path.zig");
 const unicode = @import("unicode.zig");
 const Buffer = @import("Buffer.zig");
@@ -28,7 +27,7 @@ arena: Arena,
 font: TrueType,
 tables: Tables,
 selectors: Table,
-plans: std.HashMapUnmanaged(Key, *Plan, KeyContext, 80) = .empty,
+plans: std.HashMapUnmanaged(Request, *Plan, KeyContext, 80) = .empty,
 boxes: std.AutoHashMapUnmanaged(u32, ?Extents) = .empty,
 
 pub const space = struct {
@@ -41,24 +40,17 @@ pub const space = struct {
 
 pub const Extents = struct { left: i32, top: i32, width: i32, height: i32 };
 
-pub const Request = struct {
-    script: unicode.Script,
-    right_to_left: bool = false,
-    language: []const u8 = "",
-    features: []const Plan.Wanted = &.{},
-};
-
-const Key = Request;
+pub const Request = Plan.Request;
 
 const KeyContext = struct {
-    pub fn hash(_: KeyContext, k: Key) u64 {
+    pub fn hash(_: KeyContext, k: Request) u64 {
         var h: std.hash.Wyhash = .init(@as(u64, @backingInt(k.script)) << 1 | @intFromBool(k.right_to_left));
         h.update(k.language);
         h.update(std.mem.sliceAsBytes(k.features));
         return h.final();
     }
 
-    pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+    pub fn eql(_: KeyContext, a: Request, b: Request) bool {
         return a.script == b.script and a.right_to_left == b.right_to_left and std.mem.eql(u8, a.language, b.language) and std.mem.eql(u8, std.mem.sliceAsBytes(a.features), std.mem.sliceAsBytes(b.features));
     }
 };
@@ -180,13 +172,7 @@ pub fn planFor(s: *Shaper, request: Request) Error!*const Plan {
     const a = s.arena.allocator();
     if (s.plans.count() >= 256) s.plans.clearRetainingCapacity();
     const p = try a.create(Plan);
-    p.* = try .init(a, &s.tables, .{
-        .script = request.script,
-        .right_to_left = request.right_to_left,
-        .language = request.language,
-        .features = request.features,
-        .legacy_kerning = s.font.kern.bytes.len > 4,
-    });
+    p.* = try .init(a, &s.tables, request, s.font.kern.bytes.len > 4);
     var key = request;
     key.language = try a.dupe(u8, request.language);
     key.features = try a.dupe(Plan.Wanted, request.features);
@@ -336,13 +322,7 @@ fn applySide(r: *Run, side: usize) Error!void {
     a.refresh();
     var i: usize = 0;
     for (r.plan.stages[side]) |stage| {
-        for (r.plan.lookups[side][i..stage.end]) |l| try a.run(l.index, .{
-            .mask = l.mask,
-            .joins_non_joiner = l.joins_non_joiner,
-            .joins_joiner = l.joins_joiner,
-            .random = l.random,
-            .per_syllable = l.per_syllable,
-        });
+        for (r.plan.lookups[side][i..stage.end]) |*l| try a.run(l);
         i = stage.end;
         if (r.b.failed) return;
         if (try pause(r, stage.pause)) a.refresh();

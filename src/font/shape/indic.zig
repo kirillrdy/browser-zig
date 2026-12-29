@@ -59,20 +59,18 @@ const broken = 4;
 
 pub fn collect(b: *Plan.Builder) Error!void {
     const local: Plan.Flags = .{ .manual_non_joiner = true, .manual_joiner = true, .per_syllable = true };
-    var all = local;
-    all.global = true;
     try b.pause(.indic_syllables);
     try b.enable(comptime tagOf("locl"), .{ .per_syllable = true });
     try b.enable(comptime tagOf("ccmp"), .{ .per_syllable = true });
     try b.pause(.indic_first);
     inline for (.{ "nukt", "akhn", "rphf", "rkrf", "pref", "blwf", "abvf", "half", "pstf", "vatu", "cjct" }) |name| {
         const tag = comptime tagOf(name);
-        try b.masked(tag, if (std.mem.indexOfScalar(u32, &tags, tag) != null) local else all);
+        if (std.mem.indexOfScalar(u32, &tags, tag) != null) try b.masked(tag, local) else try b.enable(tag, local);
         try b.pause(.none);
     }
     try b.pause(.indic_last);
     try b.masked(comptime tagOf("init"), local);
-    inline for (.{ "pres", "abvs", "blws", "psts", "haln" }) |name| try b.masked(comptime tagOf(name), all);
+    inline for (.{ "pres", "abvs", "blws", "psts", "haln" }) |name| try b.enable(comptime tagOf(name), local);
 }
 
 const Repha = enum { implicit, explicit, encoded };

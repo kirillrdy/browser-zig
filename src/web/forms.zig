@@ -1,8 +1,5 @@
 const std = @import("std");
-const dom = @import("../dom.zig");
-const Page = @import("../Page.zig");
 const Cascade = @import("../css/cascade.zig");
-const js = @import("../js/js.zig");
 const b = @import("bind.zig");
 const events = @import("events.zig");
 const tabs = @import("tabs.zig");
@@ -10,8 +7,6 @@ const tree = @import("tree.zig");
 const url_parser = @import("url.zig");
 const validation = @import("validation.zig");
 const submission = @import("submission.zig");
-const Vm = b.Vm;
-const Value = b.Value;
 const Error = b.Error;
 const Node = b.Node;
 
@@ -32,10 +27,6 @@ pub fn isTextField(n: *const Node) bool {
         .text, .search, .tel, .url, .email, .password, .date, .month, .week, .time, .datetime_local, .number => true,
         else => false,
     };
-}
-
-pub fn isDisabled(n: *const Node) bool {
-    return n.isDisabled();
 }
 
 fn restyle(n: *Node, source: ?Cascade.StateSource) Error!void {
@@ -62,24 +53,36 @@ pub fn setChecked(n: *Node, checked: bool) Error!void {
 
 fn groupChanged(n: *Node) Error!void {
     if (!b.pageOfNode(n).cascade.uses_validity) return;
-    const name = n.attr("name") orelse return;
-    const top = n.topmost();
-    var it: ?*Node = top;
-    while (it) |x| : (it = x.following(top)) {
-        if (!x.isTag(.input) or inputType(x) != .radio) continue;
-        if (std.mem.eql(u8, x.attr("name") orelse continue, name)) try validation.changed(x);
-    }
+    var it: RadioIterator = .init(n);
+    while (it.next()) |x| try validation.changed(x);
 }
 
-pub fn checkedInGroup(n: *Node) ?*Node {
-    const name = n.attr("name") orelse return null;
-    const form = formOf(n);
-    const top = n.topmost();
-    var it: ?*Node = top;
-    while (it) |x| : (it = x.following(top)) {
-        if (!x.isTag(.input) or inputType(x) != .radio or !x.isChecked()) continue;
-        if (std.mem.eql(u8, x.attr("name") orelse continue, name) and formOf(x) == form) return x;
+/// Finds the radio buttons in the tree of `n` that have its name, of any form.
+pub const RadioIterator = struct {
+    top: *Node,
+    node: ?*Node,
+    name: []const u8,
+
+    pub fn init(n: *Node) RadioIterator {
+        const top = n.topmost();
+        const name = n.attr("name") orelse return .{ .top = top, .node = null, .name = "" };
+        return .{ .top = top, .node = top, .name = name };
     }
+
+    pub fn next(it: *RadioIterator) ?*Node {
+        while (it.node) |n| {
+            it.node = n.following(it.top);
+            if (!n.isTag(.input) or inputType(n) != .radio) continue;
+            if (std.mem.eql(u8, n.attr("name") orelse continue, it.name)) return n;
+        }
+        return null;
+    }
+};
+
+pub fn checkedInGroup(n: *Node) ?*Node {
+    const form = formOf(n);
+    var it: RadioIterator = .init(n);
+    while (it.next()) |x| if (x.isChecked() and formOf(x) == form) return x;
     return null;
 }
 
@@ -178,6 +181,16 @@ pub fn reset(form: *Node) Error!void {
     try tree.leave(page);
 }
 
+pub fn textContent(a: std.mem.Allocator, n: *Node) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try n.appendTextContent(a, &out);
+    return out.items;
+}
+
+pub fn optionText(a: std.mem.Allocator, n: *Node) std.mem.Allocator.Error![]const u8 {
+    return std.mem.trim(u8, try textContent(a, n), " \t\r\n");
+}
+
 pub fn valueOf(a: std.mem.Allocator, n: *Node) std.mem.Allocator.Error![]const u8 {
     if (n.state) |s| if (s.value) |v| return v;
     switch (n.tag() orelse return "") {
@@ -189,18 +202,9 @@ pub fn valueOf(a: std.mem.Allocator, n: *Node) std.mem.Allocator.Error![]const u
                 else => "",
             };
         },
-        .textarea => {
-            var out: std.ArrayList(u8) = .empty;
-            try n.appendTextContent(a, &out);
-            return out.items;
-        },
+        .textarea => return textContent(a, n),
         .select => return if (selectedOption(n)) |o| valueOf(a, o) else "",
-        .option => {
-            if (n.attr("value")) |v| return v;
-            var out: std.ArrayList(u8) = .empty;
-            try n.appendTextContent(a, &out);
-            return std.mem.trim(u8, out.items, " \t\r\n");
-        },
+        .option => return n.attr("value") orelse optionText(a, n),
         else => return n.attr("value") orelse "",
     }
 }

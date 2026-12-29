@@ -167,12 +167,7 @@ pub const String = struct {
     }
 
     pub fn fromUtf8(h: *Heap, text: []const u8) Allocator.Error!*String {
-        var ascii = true;
-        for (text) |c| if (c >= 0x80) {
-            ascii = false;
-            break;
-        };
-        if (ascii) return try fromLatin1(h, text);
+        if (asciiLength(text) == text.len) return fromLatin1(h, text);
         var len: usize = 0;
         var max: u21 = 0;
         var it: Decoder = .{ .bytes = text };
@@ -365,7 +360,7 @@ const Leaves = struct {
     }
 };
 
-fn asciiLength(text: []const u8) usize {
+pub fn asciiLength(text: []const u8) usize {
     const Block = @Vector(32, u8);
     var i: usize = 0;
     while (i + 32 <= text.len) : (i += 32) {

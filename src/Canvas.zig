@@ -61,6 +61,11 @@ pub const Rect = struct {
     pub fn moved(r: Rect, x: i32, y: i32) Rect {
         return .{ .left = r.left +| x, .top = r.top +| y, .right = r.right +| x, .bottom = r.bottom +| y };
     }
+
+    /// The left, top, right and bottom.
+    pub fn floats(r: Rect) [4]f32 {
+        return .{ @floatFromInt(r.left), @floatFromInt(r.top), @floatFromInt(r.right), @floatFromInt(r.bottom) };
+    }
 };
 
 pub const Tiles = struct {
@@ -220,14 +225,6 @@ fn blend(under: u32, color: u32, coverage: u8) u32 {
     return source + scale(under, 256 - (source >> 24));
 }
 
-fn interpolate(under: u32, color: u32, coverage: u8) u32 {
-    const a = @as(u32, coverage) + (coverage >> 7);
-    const b = 256 - a;
-    const rb = ((color & 0x00FF00FF) * a + (under & 0x00FF00FF) * b) >> 8 & 0x00FF00FF;
-    const ag = ((color >> 8 & 0x00FF00FF) * a + (under >> 8 & 0x00FF00FF) * b) & 0xFF00FF00;
-    return rb | ag;
-}
-
 fn scale(pixel: u32, factor: u32) u32 {
     const rb = (pixel & 0x00FF00FF) * factor >> 8 & 0x00FF00FF;
     const ag = (pixel >> 8 & 0x00FF00FF) * factor & 0xFF00FF00;
@@ -261,7 +258,6 @@ pub fn drawMask(c: *Canvas, mask: Mask, x: i32, y: i32, color: Color, table: ?*c
     if (r.isEmpty()) return;
     const len: usize = @intCast(r.right - r.left);
     const packed_color = pack(color);
-    const interpolated = mask.paired.len > 0 and color.a == 255 and packed_color != 0xFF000000;
     const src_col: usize = @intCast(r.left - left);
     const dst_col: usize = @intCast(r.left);
     var row = r.top;
@@ -269,11 +265,7 @@ pub fn drawMask(c: *Canvas, mask: Mask, x: i32, y: i32, color: Color, table: ?*c
         const start = @as(usize, @intCast(row - top)) * mask.width + src_col;
         const source = mask.coverage[start..][0..len];
         const target = c.pixels[@as(usize, @intCast(row)) * c.width + dst_col ..][0..len];
-        if (interpolated) {
-            blendPaired(target, source, mask.paired[start..][0..len], packed_color, table);
-        } else if (table) |t| {
-            blendMapped(target, source, packed_color, t);
-        } else blendSpan(target, source, packed_color);
+        if (table) |t| blendMapped(target, source, packed_color, t) else blendSpan(target, source, packed_color);
     }
 }
 
@@ -315,18 +307,6 @@ fn blendMapped(target: []u32, source: []const u8, color: u32, table: *const [256
     }
 }
 
-fn blendPaired(target: []u32, source: []const u8, paired: []const bool, color: u32, table: ?*const [256]u8) void {
-    for (source, target, paired) |coverage, *p, is_paired| {
-        if (coverage == 0) continue;
-        p.* = if (coverage == 255 and table == null)
-            color
-        else if (is_paired)
-            interpolate(p.*, color, coverage)
-        else
-            blend(p.*, color, if (table) |t| t[coverage] else coverage);
-    }
-}
-
 pub fn drawPicture(c: *Canvas, gpa: std.mem.Allocator, levels: []const Bitmap, rect: Rect, invert: bool) std.mem.Allocator.Error!void {
     if (rect.isEmpty() or rect.intersect(c.clip).isEmpty()) return;
     const full = levels[0];
@@ -363,20 +343,24 @@ fn reduce(from: Bitmap, to: Bitmap) void {
         const v = rows.at(@intCast(y));
         const upper = from.pixels[v.first * from.width ..][0..from.width];
         const lower = from.pixels[v.second * from.width ..][0..from.width];
-        for (to.pixels[y * to.width ..][0..to.width], 0..) |*p, x| {
-            const u = columns.at(@intCast(x));
-            const top = mix(@floatFromInt(channels(upper[u.first])), @floatFromInt(channels(upper[u.second])), u.fraction);
-            const bottom = mix(@floatFromInt(channels(lower[u.first])), @floatFromInt(channels(lower[u.second])), u.fraction);
-            const rounded = mix(top, bottom, v.fraction) + @as(Precise, @splat(0.5));
-            p.* = @bitCast(@as(@Vector(4, u8), @trunc(rounded)));
-        }
+        for (to.pixels[y * to.width ..][0..to.width], 0..) |*p, x| p.* = sample(upper, lower, columns.at(@intCast(x)), v.fraction);
     }
+}
+
+fn sample(upper: []const u32, lower: []const u32, u: Samples.Sample, down: f32) u32 {
+    const top = mix(@floatFromInt(channels(upper[u.first])), @floatFromInt(channels(upper[u.second])), u.fraction);
+    const bottom = mix(@floatFromInt(channels(lower[u.first])), @floatFromInt(channels(lower[u.second])), u.fraction);
+    return rounded(mix(top, bottom, down));
 }
 
 const Precise = @Vector(4, f32);
 
 fn mix(a: Precise, b: Precise, t: f32) Precise {
     return a + (b - a) * @as(Precise, @splat(t));
+}
+
+fn rounded(pixel: Precise) u32 {
+    return @bitCast(@as(@Vector(4, u8), @trunc(pixel + @as(Precise, @splat(0.5)))));
 }
 
 fn drawBitmap(c: *Canvas, bitmap: Bitmap, area: [4]f32, invert: bool) void {
@@ -563,19 +547,12 @@ pub fn drawLayer(c: *Canvas, layer: Bitmap, area: [4]f32, alpha: f32) void {
             continue;
         }
         const v = rows.at(@intCast(py));
+        const upper = layer.pixels[v.first * layer.width ..][0..layer.width];
+        const lower = layer.pixels[v.second * layer.width ..][0..layer.width];
         for (target, @intCast(r.left)..) |*p, px| {
-            const u = columns.at(@intCast(px));
-            p.* = blend(p.*, sample(layer, u, v), coverage);
+            p.* = blend(p.*, sample(upper, lower, columns.at(@intCast(px)), v.fraction), coverage);
         }
     }
-}
-
-fn sample(layer: Bitmap, u: Samples.Sample, v: Samples.Sample) u32 {
-    const upper = layer.pixels[v.first * layer.width ..];
-    const lower = layer.pixels[v.second * layer.width ..];
-    const top = mix(@floatFromInt(channels(upper[u.first])), @floatFromInt(channels(upper[u.second])), u.fraction);
-    const bottom = mix(@floatFromInt(channels(lower[u.first])), @floatFromInt(channels(lower[u.second])), u.fraction);
-    return @bitCast(@as(@Vector(4, u8), @trunc(mix(top, bottom, v.fraction) + @as(Precise, @splat(0.5)))));
 }
 
 pub fn drawTransformed(c: *Canvas, layer: Bitmap, inverse: Transform, bounds: Rect, alpha: f32) void {
@@ -601,7 +578,7 @@ pub fn drawTransformed(c: *Canvas, layer: Bitmap, inverse: Transform, bounds: Re
             const fx = sx - @floor(sx);
             const top = mix(get(layer, x0, y0), get(layer, x0 + 1, y0), fx);
             const bottom = mix(get(layer, x0, y0 + 1), get(layer, x0 + 1, y0 + 1), fx);
-            const pixel: u32 = @bitCast(@as(@Vector(4, u8), @trunc(mix(top, bottom, sy - @floor(sy)) + @as(Precise, @splat(0.5)))));
+            const pixel = rounded(mix(top, bottom, sy - @floor(sy)));
             if (pixel >> 24 != 0) p.* = blend(p.*, pixel, coverage);
         }
     }

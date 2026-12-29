@@ -111,7 +111,7 @@ fn constructor(vm: *Vm, c: *const Call) Error!Value {
     }
     var source: Value = pattern;
     var own_flags: Value = flags;
-    if (pattern.isObject() and pattern.asObject().class == .regexp) {
+    if (pattern.hasClass(.regexp)) {
         const r = pattern.asObject().cell(RegExp);
         source = .string(r.source);
         if (flags == .undefined) own_flags = .string(r.flags);
@@ -128,7 +128,7 @@ fn constructor(vm: *Vm, c: *const Call) Error!Value {
 }
 
 fn thisRegExp(vm: *Vm, v: Value) Error!*Object {
-    if (!v.isObject() or v.asObject().class != .regexp) return vm.throwType("Receiver is not a RegExp", .{});
+    if (!v.hasClass(.regexp)) return vm.throwType("Receiver is not a RegExp", .{});
     return v.asObject();
 }
 
@@ -160,21 +160,19 @@ fn matchFrom(vm: *Vm, o: *Object, s: *String) Error!?[]const u32 {
     const text = try s.slice(&vm.heap);
     const uses = flags.global or flags.sticky;
     if (!uses) last = 0;
-    if (last > text.len()) {
-        if (uses) try vm.put(o, vm.name(.lastIndex), .int(0));
-        return null;
-    }
-    const captures = try matchRaw(vm, o, text, last, flags.sticky) orelse {
-        if (uses) try vm.put(o, vm.name(.lastIndex), .int(0));
-        return null;
-    };
-    if (uses) try vm.put(o, vm.name(.lastIndex), .from(captures[1]));
+    const captures = if (last > text.len()) null else try matchRaw(vm, o, text, last, flags.sticky);
+    if (uses) try vm.put(o, vm.name(.lastIndex), if (captures) |m| .from(m[1]) else .int(0));
     return captures;
 }
 
+fn captureRange(captures: []const u32, i: usize) ?[2]u32 {
+    const range = captures[i * 2 ..][0..2].*;
+    return if (range[0] == Pattern.none or range[1] == Pattern.none) null else range;
+}
+
 fn captureValue(vm: *Vm, text: String.Slice, captures: []const u32, i: usize) Error!Value {
-    if (captures[i * 2] == Pattern.none or captures[i * 2 + 1] == Pattern.none) return .undefined;
-    return try vm.newStringSlice(text.sub(captures[i * 2], captures[i * 2 + 1]));
+    const range = captureRange(captures, i) orelse return .undefined;
+    return try vm.newStringSlice(text.sub(range[0], range[1]));
 }
 
 fn groupsObject(vm: *Vm, p: *const Program, values: []const Value) Error!Value {
@@ -199,7 +197,7 @@ fn resultObject(vm: *Vm, p: *const Program, s: *String, captures: []const u32) E
     try o.addProperty(&vm.heap, vm.name(.groups), try groupsObject(vm, p, o.items()), .data);
     if (p.pattern.flags.has_indices) {
         const list = try vm.newArray(&.{});
-        for (0..n) |i| try list.push(&vm.heap, if (captures[i * 2] == Pattern.none or captures[i * 2 + 1] == Pattern.none) .undefined else .object(try vm.newArray(&.{ .from(captures[i * 2]), .from(captures[i * 2 + 1]) })));
+        for (0..n) |i| try list.push(&vm.heap, if (captureRange(captures, i)) |range| .object(try vm.newArray(&.{ .from(range[0]), .from(range[1]) })) else .undefined);
         try list.addProperty(&vm.heap, vm.name(.groups), try groupsObject(vm, p, list.items()), .data);
         try o.addProperty(&vm.heap, vm.name(.indices), .object(list), .data);
     }
@@ -332,10 +330,14 @@ fn advance(text: String.Slice, i: usize, unicode: bool) usize {
     return i + text.codePointAt(i)[1];
 }
 
-fn hasFlag(s: *String, c: u16) Error!bool {
-    const text = s.flat();
+fn hasFlag(flags: *String, c: u16) bool {
+    const text = flags.flat();
     for (0..text.len()) |i| if (text.at(i) == c) return true;
     return false;
+}
+
+fn isUnicode(flags: *String) bool {
+    return hasFlag(flags, 'u') or hasFlag(flags, 'v');
 }
 
 fn flagsOf(vm: *Vm, rx: Value) Error!*String {
@@ -350,13 +352,13 @@ fn matchMethod(vm: *Vm, c: *const Call) Error!Value {
     if (!rx.isObject()) return vm.throwType("RegExp.prototype.@@match called on non-object", .{});
     const s = try vm.toString(c.arg(0));
     const flags = try flagsOf(vm, rx);
-    if (!try hasFlag(flags, 'g')) return if (try execute(vm, rx, s)) |r| .object(r) else .null;
-    const unicode = try hasFlag(flags, 'u') or try hasFlag(flags, 'v');
+    if (!hasFlag(flags, 'g')) return if (try execute(vm, rx, s)) |r| .object(r) else .null;
+    const unicode = isUnicode(flags);
     try vm.setProperty(rx, vm.name(.lastIndex), .int(0), true);
     const list = try vm.newArray(&.{});
     if (isPristine(vm, rx)) {
         const text = try s.slice(&vm.heap);
-        const sticky = try hasFlag(flags, 'y');
+        const sticky = hasFlag(flags, 'y');
         var at: usize = 0;
         while (at <= text.len()) {
             const m = try matchRaw(vm, rx.asObject(), text, at, sticky) orelse break;
@@ -389,12 +391,12 @@ fn matchAllMethod(vm: *Vm, c: *const Call) Error!Value {
     const matcher = try vm.construct(species, &.{ rx, .string(flags) }, species);
     try vm.setProperty(matcher, vm.name(.lastIndex), .from(try vm.toLength(try vm.get(rx, vm.name(.lastIndex)))), true);
     const it = try vm.heap.create(StringIterator);
-    it.* = .{ .matcher = matcher, .text = s, .global = try hasFlag(flags, 'g'), .unicode = try hasFlag(flags, 'u') or try hasFlag(flags, 'v') };
+    it.* = .{ .matcher = matcher, .text = s, .global = hasFlag(flags, 'g'), .unicode = isUnicode(flags) };
     return .object(try vm.newCellObject(vm.realm.get(.regexp_iterator_prototype), .regexp_iterator, it));
 }
 
 fn matchAllNext(vm: *Vm, c: *const Call) Error!Value {
-    if (!c.this.isObject() or c.this.asObject().class != .regexp_iterator) return vm.throwType("next method called on incompatible receiver", .{});
+    if (!c.this.hasClass(.regexp_iterator)) return vm.throwType("next method called on incompatible receiver", .{});
     const it = c.this.asObject().cell(StringIterator);
     if (it.done) return try vm.iterResult(.undefined, true);
     const r = try execute(vm, it.matcher, it.text) orelse {
@@ -417,6 +419,10 @@ fn searchMethod(vm: *Vm, c: *const Call) Error!Value {
     return if (r) |o| vm.get(.object(o), vm.name(.index)) else .int(-1);
 }
 
+fn splitLimit(vm: *Vm, v: Value) Error!u32 {
+    return if (v == .undefined) std.math.maxInt(u32) else vm.toUint32(v);
+}
+
 fn splitMethod(vm: *Vm, c: *const Call) Error!Value {
     const rx = c.this;
     if (!rx.isObject()) return vm.throwType("RegExp.prototype.@@split called on non-object", .{});
@@ -425,7 +431,7 @@ fn splitMethod(vm: *Vm, c: *const Call) Error!Value {
     const list = try vm.newArray(&.{});
     if (isPristine(vm, rx)) {
         const flags = rx.asObject().cell(RegExp).program.pattern.flags;
-        const limit = if (c.arg(1) == .undefined) std.math.maxInt(u32) else try vm.toUint32(c.arg(1));
+        const limit = try splitLimit(vm, c.arg(1));
         if (limit == 0) return .object(list);
         if (text.len() == 0) {
             if (try matchRaw(vm, rx.asObject(), text, 0, true) == null) try list.push(&vm.heap, .string(s));
@@ -447,23 +453,22 @@ fn splitMethod(vm: *Vm, c: *const Call) Error!Value {
             try list.push(&vm.heap, try vm.newStringSlice(text.sub(from, m[0])));
             if (list.length == limit) return .object(list);
             from = m[1];
-            const end = m[1];
             const empty = m[1] == m[0];
             for (1..m.len / 2) |i| {
                 try list.push(&vm.heap, try captureValue(vm, text, m, i));
                 if (list.length == limit) return .object(list);
             }
-            at = if (empty) advance(text, end, flags.full()) else end;
+            at = if (empty) advance(text, from, flags.full()) else from;
         }
         try list.push(&vm.heap, try vm.newStringSlice(text.sub(from, text.len())));
         return .object(list);
     }
     const species = try helpers.speciesConstructor(vm, rx, .object(vm.realm.get(.regexp)));
     var flags = try flagsOf(vm, rx);
-    const unicode = try hasFlag(flags, 'u') or try hasFlag(flags, 'v');
-    if (!try hasFlag(flags, 'y')) flags = try vm.concat(flags, vm.single_characters['y']);
+    const unicode = isUnicode(flags);
+    if (!hasFlag(flags, 'y')) flags = try vm.concat(flags, vm.single_characters['y']);
     const splitter = try vm.construct(species, &.{ rx, .string(flags) }, species);
-    const limit = if (c.arg(1) == .undefined) std.math.maxInt(u32) else try vm.toUint32(c.arg(1));
+    const limit = try splitLimit(vm, c.arg(1));
     if (limit == 0) return .object(list);
     if (text.len() == 0) {
         if (try execute(vm, splitter, s) == null) try list.push(&vm.heap, .string(s));
@@ -540,6 +545,10 @@ pub const Substitution = struct {
     groups: Value = .undefined,
 };
 
+fn groupText(vm: *Vm, v: Value) Error!String.Slice {
+    return if (v == .undefined) .{ .narrow = "" } else (try vm.toString(v)).slice(&vm.heap);
+}
+
 pub fn substitute(vm: *Vm, out: *Output, template: String.Slice, m: Substitution) Error!void {
     var start: usize = 0;
     var i: usize = 0;
@@ -566,8 +575,7 @@ pub fn substitute(vm: *Vm, out: *Output, template: String.Slice, m: Substitution
                     }
                 }
                 if (k == 0 or k > m.captures.len) break :blk null;
-                const v = m.captures[k - 1];
-                break :blk if (v == .undefined) .{ .narrow = "" } else try (try vm.toString(v)).slice(&vm.heap);
+                break :blk try groupText(vm, m.captures[k - 1]);
             },
             '<' => blk: {
                 if (m.groups == .undefined) break :blk null;
@@ -576,8 +584,7 @@ pub fn substitute(vm: *Vm, out: *Output, template: String.Slice, m: Substitution
                 if (close == n) break :blk null;
                 const key = try vm.toKey(try vm.newStringSlice(template.sub(end, close)));
                 end = close + 1;
-                const v = try vm.get(m.groups, key);
-                break :blk if (v == .undefined) .{ .narrow = "" } else try (try vm.toString(v)).slice(&vm.heap);
+                break :blk try groupText(vm, try vm.get(m.groups, key));
             },
             else => null,
         };
@@ -598,6 +605,13 @@ fn hasDollar(text: String.Slice) bool {
     };
 }
 
+fn callReplacement(vm: *Vm, f: Value, captures: *Object, from: usize, s: *String, groups: Value) Error!*String {
+    try captures.push(&vm.heap, .from(from));
+    try captures.push(&vm.heap, .string(s));
+    if (groups != .undefined) try captures.push(&vm.heap, groups);
+    return vm.toString(try vm.call(f, .undefined, captures.items()));
+}
+
 fn replaceMethod(vm: *Vm, c: *const Call) Error!Value {
     const rx = c.this;
     if (!rx.isObject()) return vm.throwType("RegExp.prototype.@@replace called on non-object", .{});
@@ -606,8 +620,8 @@ fn replaceMethod(vm: *Vm, c: *const Call) Error!Value {
     const functional = Vm.isCallable(replacement);
     if (!functional) replacement = .string(try vm.toString(replacement));
     const flags = try flagsOf(vm, rx);
-    const global = try hasFlag(flags, 'g');
-    const unicode = try hasFlag(flags, 'u') or try hasFlag(flags, 'v');
+    const global = hasFlag(flags, 'g');
+    const unicode = isUnicode(flags);
     if (global) try vm.setProperty(rx, vm.name(.lastIndex), .int(0), true);
     const text = try s.slice(&vm.heap);
     var out: Output = .{ .vm = vm };
@@ -636,10 +650,7 @@ fn replaceMethod(vm: *Vm, c: *const Call) Error!Value {
                 for (0..m.len / 2) |i| try captures.push(&vm.heap, try captureValue(vm, text, m, i));
                 const groups = try groupsObject(vm, program, captures.items());
                 if (functional) {
-                    try captures.push(&vm.heap, .from(from));
-                    try captures.push(&vm.heap, .string(s));
-                    if (groups != .undefined) try captures.push(&vm.heap, groups);
-                    const r = try vm.toString(try vm.call(replacement, .undefined, captures.items()));
+                    const r = try callReplacement(vm, replacement, captures, from, s, groups);
                     try out.append(try r.slice(&vm.heap));
                 } else try substitute(vm, &out, replacement.asString().flat(), .{ .text = text, .from = from, .to = to, .captures = captures.items()[1..], .groups = groups });
             }
@@ -673,10 +684,7 @@ fn replaceMethod(vm: *Vm, c: *const Call) Error!Value {
         var groups = try vm.get(r, vm.name(.groups));
         var produced: Value = undefined;
         if (functional) {
-            try captures.push(&vm.heap, .from(from));
-            try captures.push(&vm.heap, .string(s));
-            if (groups != .undefined) try captures.push(&vm.heap, groups);
-            produced = .string(try vm.toString(try vm.call(replacement, .undefined, captures.items())));
+            produced = .string(try callReplacement(vm, replacement, captures, from, s, groups));
         } else {
             if (groups != .undefined) groups = .object(try vm.toObject(groups));
             var piece: Output = .{ .vm = vm };

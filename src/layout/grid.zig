@@ -10,6 +10,9 @@ const sizes = @import("sizes.zig");
 const Distribution = sizes.Distribution;
 const snap = sizes.snap;
 const usedMargins = sizes.usedMargins;
+const sum = sizes.sum;
+const gapsBetween = sizes.gapsBetween;
+const spanOf = sizes.spanOf;
 
 const Cell = struct {
     box: *Box,
@@ -123,16 +126,6 @@ fn isFixed(track: css.Track) bool {
 
 fn trackAt(tracks: []const css.Track, i: usize, implicit: css.Track) css.Track {
     return if (i < tracks.len) tracks[i] else implicit;
-}
-
-fn gapsBetween(gap: f32, count: usize) f32 {
-    return gap * @as(f32, @floatFromInt(count -| 1));
-}
-
-fn sum(values: []const f32) f32 {
-    var total: f32 = 0;
-    for (values) |v| total += v;
-    return total;
 }
 
 fn sizeTracks(l: *Layout, tracks: []const css.Track, implicit: css.Track, out: []f32, natural: []const f32, floors: []const f32, whole: ?f32, gaps: f32, stretch: bool) Allocator.Error!void {
@@ -253,6 +246,10 @@ pub fn intrinsicWidth(l: *Layout, box: *Box, extent: Extent) Allocator.Error!f32
     return sum(needs) + gapsBetween(snap(s.gap[1].resolve(0)), p.columns);
 }
 
+fn startOf(from: f32, sizes_before: []const f32, step: f32) f32 {
+    return from + step * @as(f32, @floatFromInt(sizes_before.len)) + sum(sizes_before);
+}
+
 fn justifyOf(container: *const css.Style, item: *const css.Style) css.Align {
     return if (item.justify_self == .auto) container.justify_items else item.justify_self;
 }
@@ -324,7 +321,7 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
     for (0..2) |pass| for (p.cells, contents) |c, *content| {
         if ((c.rows == 1) != (pass == 0)) continue;
         const item = c.box.style;
-        const area = sum(widths[c.column..][0..c.columns]) + gapsBetween(column_gap, c.columns);
+        const area = spanOf(widths, c.column, c.columns, column_gap);
         const edges = l.edgesOf(item, area);
         const margins = usedMargins(item, area);
         const fits = !justifyStretches(s, item) or item.width != .auto or item.margin[1] == .auto or item.margin[3] == .auto or c.box.replaced != null or c.box.table != null;
@@ -341,25 +338,29 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
     if (height != null) for (heights, natural, 0..) |*h, n, i| {
         if (trackAt(s.grid_rows, i, s.grid_auto_rows) == .auto) h.* = @max(h.*, n);
     };
-    const total = sum(heights) + gapsBetween(row_gap, p.rows);
+    const total = spanOf(heights, 0, p.rows, row_gap);
     const down: Distribution = if (height) |h| .init(s.align_content, h - total, p.rows) else .none;
 
+    const column_step = column_gap + across.between;
+    const row_step = row_gap + down.between;
     for (p.cells, contents) |c, content| {
         const item = c.box;
-        const area_width = sum(widths[c.column..][0..c.columns]) + gapsBetween(column_gap, c.columns);
-        const area_height = sum(heights[c.row..][0..c.rows]) + gapsBetween(row_gap, c.rows);
+        const area_width = spanOf(widths, c.column, c.columns, column_gap);
+        const area_height = spanOf(heights, c.row, c.rows, row_gap);
         l.base = area_height;
         const edges = l.edgesOf(item.style, area_width);
         const margins = usedMargins(item.style, area_width);
-        var as_item: Layout.Item = .{ .box = item, .edges = edges, .margins = margins, .base = 0, .min = 0, .max = 0, .main_extra = 0, .cross_extra = 0 };
+        const as_item: Layout.Item = .{ .box = item, .edges = edges, .margins = margins, .base = 0, .min = 0, .max = 0, .main_extra = 0, .cross_extra = 0 };
         if (Layout.stretches(s, &as_item, true) and item.replaced == null) {
             const h = sizes.constrainHeight(item.style, area_height - margins[0] - margins[2] - edges.top - edges.bottom, edges);
             try l.independent(item, 0, 0, area_width, content, h);
         } else try l.independent(item, 0, 0, area_width, content, null);
-        const left = across.start + (column_gap + across.between) * @as(f32, @floatFromInt(c.column)) + sum(widths[0..c.column]);
-        const top = down.start + (row_gap + down.between) * @as(f32, @floatFromInt(c.row)) + sum(heights[0..c.row]);
+        const left = startOf(across.start, widths[0..c.column], column_step);
+        const top = startOf(down.start, heights[0..c.row], row_step);
+        var across_item = as_item;
+        across_item.ignore_self = true;
         const across_at = if (s.is_rtl) width - left - area_width else left;
-        item.x = x + across_at + Layout.alignItem(&.{ .align_items = justifyOf(s, item.style), .is_rtl = s.is_rtl }, &.{ .box = item, .edges = edges, .margins = margins, .base = 0, .min = 0, .max = 0, .main_extra = 0, .cross_extra = 0, .ignore_self = true }, false, area_width);
+        item.x = x + across_at + Layout.alignItem(&.{ .align_items = justifyOf(s, item.style), .is_rtl = s.is_rtl }, &across_item, false, area_width);
         item.y = y + top + Layout.alignItem(s, &as_item, true, area_height);
         l.shift(item, area_width);
         l.base = null;
@@ -371,15 +372,15 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
         var area: Box.Area = .{};
         if (columns.start) |start| if (start < p.columns) {
             const end = @min(start + columns.span, p.columns);
-            const left = across.start + (column_gap + across.between) * @as(f32, @floatFromInt(start)) + sum(widths[0..start]);
-            const wide = sum(widths[start..end]) + gapsBetween(column_gap, end - start);
+            const left = startOf(across.start, widths[0..start], column_step);
+            const wide = spanOf(widths, start, end - start, column_gap);
             c.x = x + if (s.is_rtl) width - left - wide else left;
             area.x = .{ c.x, wide };
         };
         if (rows.start) |start| if (start < p.rows) {
             const end = @min(start + rows.span, p.rows);
-            c.y = y + down.start + (row_gap + down.between) * @as(f32, @floatFromInt(start)) + sum(heights[0..start]);
-            area.y = .{ c.y, sum(heights[start..end]) + gapsBetween(row_gap, end - start) };
+            c.y = startOf(y + down.start, heights[0..start], row_step);
+            area.y = .{ c.y, spanOf(heights, start, end - start, row_gap) };
         };
         c.area = area;
     };

@@ -103,7 +103,7 @@ fn toUtc(vm: *const Vm, t: f64) f64 {
     return t - offsetAt(vm, t - 86400000);
 }
 
-fn now(vm: *Vm) f64 {
+pub fn now(vm: *Vm) f64 {
     return @floor(if (vm.host.now_ms) |f| f(vm.host.context.?) else 0);
 }
 
@@ -121,7 +121,7 @@ fn constructor(vm: *Vm, c: *const Call) Error!Value {
     if (!c.isConstruct()) return formatted(vm, now(vm), .full);
     var t: f64 = undefined;
     if (c.args.len == 0) t = now(vm) else if (c.args.len == 1) {
-        if (c.args[0].isObject() and c.args[0].asObject().class == .date) t = c.args[0].asObject().data.value.asNumber() else {
+        if (c.args[0].hasClass(.date)) t = c.args[0].asObject().data.value.asNumber() else {
             const p = try vm.toPrimitive(c.args[0], .default);
             t = if (p.isString()) try parseString(vm, p.asString()) else clip(try vm.toNumber(p));
         }
@@ -220,8 +220,14 @@ fn parseIso(vm: *Vm, text: []const u8) ?f64 {
     return if (local) toUtc(vm, t) else t;
 }
 
-const month_names = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
-const day_names = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+pub const month_names = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+pub const day_names = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+
+fn digitsAt(text: []const u8, i: *usize) ?f64 {
+    const start = i.*;
+    while (i.* < text.len and std.ascii.isDigit(text[i.*])) i.* += 1;
+    return std.fmt.parseFloat(f64, text[start..i.*]) catch null;
+}
 
 fn parseLoose(vm: *Vm, text: []const u8) ?f64 {
     var numbers: [3]f64 = undefined;
@@ -243,17 +249,13 @@ fn parseLoose(vm: *Vm, text: []const u8) ?f64 {
                 };
             } else if (!std.ascii.eqlIgnoreCase(word, "t")) return null;
         } else if (std.ascii.isDigit(c)) {
-            const start = i;
-            while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
-            const n = std.fmt.parseFloat(f64, text[start..i]) catch return null;
+            const n = digitsAt(text, &i) orelse return null;
             if (i < text.len and text[i] == ':' and time == null) {
                 var parts = [3]f64{ n, 0, 0 };
                 var k: usize = 1;
                 while (k < 3 and i < text.len and text[i] == ':') : (k += 1) {
                     i += 1;
-                    const from = i;
-                    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
-                    parts[k] = std.fmt.parseFloat(f64, text[from..i]) catch return null;
+                    parts[k] = digitsAt(text, &i) orelse return null;
                 }
                 if (parts[0] > 24 or parts[1] > 59 or parts[2] > 59) return null;
                 time = makeTime(parts[0], parts[1], parts[2], 0);
@@ -265,14 +267,11 @@ fn parseLoose(vm: *Vm, text: []const u8) ?f64 {
         } else if ((c == '+' or c == '-') and time != null) {
             const start = i + 1;
             i = start;
-            while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
-            const n = std.fmt.parseFloat(f64, text[start..i]) catch return null;
+            const n = digitsAt(text, &i) orelse return null;
             var minutes = if (i - start <= 2) n * 60 else @floor(n / 100) * 60 + @mod(n, 100);
             if (i < text.len and text[i] == ':') {
-                const from = i + 1;
-                i = from;
-                while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
-                minutes = n * 60 + (std.fmt.parseFloat(f64, text[from..i]) catch return null);
+                i += 1;
+                minutes = n * 60 + (digitsAt(text, &i) orelse return null);
             }
             offset = if (c == '-') -minutes else minutes;
         } else if (c == '(') {
@@ -326,8 +325,8 @@ fn parseString(vm: *Vm, s: *String) Error!f64 {
     return clip(parseIso(vm, trimmed) orelse parseLoose(vm, trimmed) orelse nan);
 }
 
-fn thisTime(vm: *Vm, c: *const Call) Error!f64 {
-    if (!c.this.isObject() or c.this.asObject().class != .date) return vm.throwType("this is not a Date object.", .{});
+pub fn thisTime(vm: *Vm, c: *const Call) Error!f64 {
+    if (!c.this.hasClass(.date)) return vm.throwType("this is not a Date object.", .{});
     return c.this.asObject().data.value.asNumber();
 }
 
@@ -481,11 +480,9 @@ pub fn install(vm: *Vm) Error!void {
     var buffer: [40]u8 = undefined;
     for (fields) |x| for ([_][]const u8{ "", "UTC" }, 0..) |zone, utc| {
         const magic = @backingInt(x[1]) | @as(u32, @intCast(utc)) << 4;
-        const get = try vm.keyFrom(std.fmt.bufPrint(&buffer, "get{s}{s}", .{ zone, x[0] }) catch unreachable);
-        try vm.define(p, get, .object(try vm.newNative(get, getField, .{ .magic = magic })), .method);
+        _ = try helpers.method(vm, p, std.fmt.bufPrint(&buffer, "get{s}{s}", .{ zone, x[0] }) catch unreachable, getField, 0, magic);
         if (x[1] == .day) continue;
-        const set = try vm.keyFrom(std.fmt.bufPrint(&buffer, "set{s}{s}", .{ zone, x[0] }) catch unreachable);
-        try vm.define(p, set, .object(try vm.newNative(set, setField, .{ .length = x[2], .magic = magic })), .method);
+        _ = try helpers.method(vm, p, std.fmt.bufPrint(&buffer, "set{s}{s}", .{ zone, x[0] }) catch unreachable, setField, x[2], magic);
     };
     const others = [_]struct { []const u8, @import("../function.zig").NativeFn, u32, u32 }{
         .{ "getTime", getField, 0, @backingInt(Field.time) }, .{ "valueOf", getField, 0, @backingInt(Field.time) },
@@ -497,10 +494,8 @@ pub fn install(vm: *Vm) Error!void {
         .{ "toLocaleDateString", toStringMethod, 0, 6 },      .{ "toLocaleTimeString", toStringMethod, 0, 7 },
     };
     for (others) |x| {
-        const key = try vm.keyFrom(x[0]);
-        const n = try vm.newNative(key, x[1], .{ .length = x[2], .magic = x[3] });
-        try vm.define(p, key, .object(n), .method);
-        if (x[3] == 3 and x[1] == &toStringMethod) try vm.define(p, try vm.keyFrom("toGMTString"), .object(n), .method);
+        const n = try helpers.method(vm, p, x[0], x[1], x[2], x[3]);
+        if (std.mem.eql(u8, x[0], "toUTCString")) try vm.define(p, try vm.keyFrom("toGMTString"), .object(n), .method);
     }
     try helpers.methods(vm, p, &.{.{ "toJSON", toJson, 1 }});
     try vm.define(p, vm.wellKnown(.toPrimitive), .object(try vm.newNative(try vm.keyFrom("[Symbol.toPrimitive]"), toPrimitive, .{ .length = 1 })), .read_only);

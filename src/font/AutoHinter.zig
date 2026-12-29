@@ -410,15 +410,13 @@ pub fn apply(h: *const AutoHinter, gpa: Allocator, glyph: u16, outline: Outline,
     const scale = fixed.div(size, upem);
     const style: GlyphStyle = if (glyph < h.styles.len) h.styles[glyph] else .{};
     const cjk = scripts[@backingInt(style.script)].cjk;
-    const metrics = &h.metrics[@backingInt(style.script)];
-    if (metrics.* == null) {
+    const m = if (h.metrics[@backingInt(style.script)]) |*m| m else {
         for (outline.points) |*p| {
             p.x = clampCoordinate(fixed.mul(p.x, scale));
             p.y = clampCoordinate(fixed.mul(p.y, scale));
         }
         return;
-    }
-    const m = &metrics.*.?;
+    };
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const scaled = scaleMetrics(m, scale, cjk);

@@ -70,7 +70,6 @@ pub const State = struct {
     threshold: u32 = 64,
     unavailable: bool = false,
     compiled: u32 = 0,
-    refused: u32 = 0,
 
     pub fn deinit(s: *State, gpa: Allocator) void {
         const m = s.memory orelse return;
@@ -102,18 +101,17 @@ pub fn enter(vm: *Vm, frame: *Vm.Frame, target: usize) Outcome {
 
 noinline fn compile(vm: *Vm, code: *Code) bool {
     code.heat = refused_heat;
-    vm.jit.refused += 1;
     if (vm.jit.unavailable) return false;
     if (vm.jit.memory == null and !start(vm)) {
         vm.jit.unavailable = true;
         return false;
     }
-    code.native = translate.compile(vm, code) catch return false;
-    code.call_entry = code.native.?.call_entry;
-    code.construct_entry = code.native.?.construct_entry;
-    vm.jit.refused -= 1;
+    const n = translate.compile(vm, code) catch return false;
+    code.native = n;
+    code.call_entry = n.call_entry;
+    code.construct_entry = n.construct_entry;
     vm.jit.compiled += 1;
-    vm.heap.external(code.native.?.memory.len + code.native.?.entries.len * 4 + code.native.?.sites.len * @sizeOf(Site) + code.native.?.construct_sites.len * @sizeOf(ConstructSite));
+    vm.heap.external(n.memory.len + n.entries.len * 4 + n.sites.len * @sizeOf(Site) + n.construct_sites.len * @sizeOf(ConstructSite));
     return true;
 }
 

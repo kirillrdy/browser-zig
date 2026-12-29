@@ -39,7 +39,7 @@ pub fn copy(m: *const Message, gpa: Allocator) Allocator.Error!Message {
     return .{ .bytes = try gpa.dupe(u8, m.bytes) };
 }
 
-fn listed(vm: *Vm, a: Allocator, list: Value) Error![]const Value {
+pub fn listed(vm: *Vm, a: Allocator, list: Value) Error![]const Value {
     if (!list.isObject()) return &.{};
     const n: usize = @intCast(try vm.lengthOf(list.asObject()));
     const out = try a.alloc(Value, n);

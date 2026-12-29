@@ -545,9 +545,7 @@ fn decodeTiles(d: *Decoder, data: []const u8) Error!void {
         t.counts = std.mem.zeroes(entropy.Counts);
         if (c + 1 < columns) group.async(d.io, Tile.run, .{t}) else t.run();
     }
-    group.await(d.io) catch |err| switch (err) {
-        error.Canceled => d.io.recancel(),
-    };
+    d.finish(&group);
     for (tiles) |*t| try t.result;
     if (d.h.parallel) return;
     for (tiles[1..]) |*t| tiles[0].counts.merge(&t.counts);
@@ -555,6 +553,12 @@ fn decodeTiles(d: *Decoder, data: []const u8) Error!void {
     const old = &d.contexts[d.h.context];
     entropy.adaptCoefficients(&d.p, old, counts, if (!d.h.isIntra() and d.previous_header.is_key) 128 else 112);
     if (!d.h.isIntra()) entropy.adaptModes(&d.p, old, counts, d.h.interp == 4, d.h.tx_mode == 4, d.h.high_precision);
+}
+
+fn finish(d: *Decoder, group: *Io.Group) void {
+    group.await(d.io) catch |err| switch (err) {
+        error.Canceled => d.io.recancel(),
+    };
 }
 
 const Scan = struct { order: []const u16, neighbors: []const [2]u16 };
@@ -731,6 +735,12 @@ const Tile = struct {
         if (!any and size >= size_8x8) b.skip = true;
     }
 
+    fn readCounted(t: *Tile, probability: u8, counts: *[2]u32) u1 {
+        const bit = t.r.read(probability);
+        counts[bit] += 1;
+        return bit;
+    }
+
     fn readSegment(t: *Tile, at: usize, wide: u32, high: u32) u3 {
         const d = t.d;
         const s = &d.segmentation;
@@ -762,7 +772,6 @@ const Tile = struct {
     fn readModes(t: *Tile, at: usize, wide: u32, high: u32) Error!void {
         const d = t.d;
         const b = t.b;
-        const r = &t.r;
         const s = &d.segmentation;
         b.segment = t.readSegment(at, wide, high);
         if (s.get(b.segment, .skip) != null) b.skip = true else {
@@ -770,9 +779,7 @@ const Tile = struct {
             for ([_]?*const Block{ t.above, t.left }) |n| if (n) |x| {
                 ctx += @intFromBool(x.skip);
             };
-            const bit = r.read(d.p.skip[ctx]);
-            t.counts.skip[ctx][bit] += 1;
-            b.skip = bit != 0;
+            b.skip = t.readCounted(d.p.skip[ctx], &t.counts.skip[ctx]) != 0;
         }
         var is_inter = false;
         if (!d.h.isIntra()) {
@@ -783,9 +790,7 @@ const Tile = struct {
                     (if (intra_above and intra_left) 3 else @intFromBool(intra_above or intra_left))
                 else
                     2 * @as(usize, @intFromBool(intra_above or intra_left));
-                const bit = r.read(d.p.intra_inter[ctx]);
-                t.counts.intra_inter[ctx][bit] += 1;
-                is_inter = bit != 0;
+                is_inter = t.readCounted(d.p.intra_inter[ctx], &t.counts.intra_inter[ctx]) != 0;
             }
         }
         const largest: u2 = @intCast(@min(3, b.size / 3));
@@ -857,7 +862,6 @@ const Tile = struct {
     fn readRefs(t: *Tile) void {
         const d = t.d;
         const b = t.b;
-        const r = &t.r;
         if (d.segmentation.get(b.segment, .reference)) |ref| {
             b.refs = .{ @intCast(ref), -1 };
             return;
@@ -865,28 +869,21 @@ const Tile = struct {
         var compound = d.h.compound == 1;
         if (d.h.compound == 2) {
             const ctx = t.compoundContext();
-            const bit = r.read(d.p.comp_inter[ctx]);
-            t.counts.comp_inter[ctx][bit] += 1;
-            compound = bit != 0;
+            compound = t.readCounted(d.p.comp_inter[ctx], &t.counts.comp_inter[ctx]) != 0;
         }
         if (compound) {
             const fixed: usize = @intFromBool(d.h.sign_bias[@intCast(d.h.fixed_ref)]);
             const ctx = t.compoundRefContext();
-            const bit = r.read(d.p.comp_ref[ctx]);
-            t.counts.comp_ref[ctx][bit] += 1;
+            const bit = t.readCounted(d.p.comp_ref[ctx], &t.counts.comp_ref[ctx]);
             b.refs[fixed] = d.h.fixed_ref;
             b.refs[1 - fixed] = d.h.var_refs[bit];
             return;
         }
         const ctx = t.firstRefContext();
-        const bit = r.read(d.p.single_ref[ctx][0]);
-        t.counts.single_ref[ctx][0][bit] += 1;
         b.refs = .{ 1, -1 };
-        if (bit == 0) return;
+        if (t.readCounted(d.p.single_ref[ctx][0], &t.counts.single_ref[ctx][0]) == 0) return;
         const ctx2 = t.secondRefContext();
-        const bit2 = r.read(d.p.single_ref[ctx2][1]);
-        t.counts.single_ref[ctx2][1][bit2] += 1;
-        b.refs[0] = 2 + @as(i8, bit2);
+        b.refs[0] = 2 + @as(i8, t.readCounted(d.p.single_ref[ctx2][1], &t.counts.single_ref[ctx2][1]));
     }
 
     fn compoundContext(t: *const Tile) usize {
@@ -1139,12 +1136,12 @@ const Tile = struct {
         };
         for (offsets) |offset| {
             const n = t.neighbor(offset) orelse continue;
-            if (t.addOther(list, ref, n.refs, n.mv, true)) return;
+            if (t.addOther(list, ref, n.refs, n.mv)) return;
         }
-        if (old) |o| _ = t.addOther(list, ref, o.refs, o.mv, false);
+        if (old) |o| _ = t.addOther(list, ref, o.refs, o.mv);
     }
 
-    fn addOther(t: *const Tile, list: *List, ref: i8, refs: [2]i8, mvs: [2]Mv, comptime _: bool) bool {
+    fn addOther(t: *const Tile, list: *List, ref: i8, refs: [2]i8, mvs: [2]Mv) bool {
         const bias = &t.d.h.sign_bias;
         for (refs, mvs, 0..) |r, mv, i| {
             if (r <= 0 or r == ref) continue;
@@ -1405,9 +1402,7 @@ fn filterFrame(d: *Decoder) void {
     var group: Io.Group = .init;
     for (1..3) |plane| group.async(d.io, filterPlane, .{ d, plane });
     filterPlane(d, 0);
-    group.await(d.io) catch |err| switch (err) {
-        error.Canceled => d.io.recancel(),
-    };
+    d.finish(&group);
 }
 
 const Edges = struct { wide: u8 = 0, middle: u8 = 0, narrow: u8 = 0, inner: u8 = 0 };

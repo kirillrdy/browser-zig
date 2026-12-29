@@ -5,7 +5,6 @@ const js = @import("../js/js.zig");
 const b = @import("bind.zig");
 const collections = @import("collections.zig");
 const forms = @import("forms.zig");
-const tree = @import("tree.zig");
 const validation = @import("validation.zig");
 const Vm = b.Vm;
 const Value = b.Value;

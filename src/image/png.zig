@@ -251,6 +251,7 @@ fn inflate(gpa: Allocator, h: Header, colors: *const Colors, compressed: []const
     const pixels = try gpa.alloc(u32, @as(usize, h.width) * h.height);
     errdefer gpa.free(pixels);
     @memset(pixels, 0);
+    const bitmap: Bitmap = .{ .width = h.width, .height = h.height, .pixels = pixels };
     const full = h.rowBytes(h.width);
     const rows = try gpa.alloc(u8, full * 2);
     defer gpa.free(rows);
@@ -264,8 +265,8 @@ fn inflate(gpa: Allocator, h: Header, colors: *const Colors, compressed: []const
         @memset(above, 0);
         var y = pass.y;
         while (y < h.height) : (y += pass.dy) {
-            const filter = stream.reader.takeByte() catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
-            stream.reader.readSliceAll(row) catch return .{ .width = h.width, .height = h.height, .pixels = pixels };
+            const filter = stream.reader.takeByte() catch return bitmap;
+            stream.reader.readSliceAll(row) catch return bitmap;
             switch (@max(1, h.channels() * h.depth / 8)) {
                 inline 1, 2, 3, 4, 6, 8 => |step| try unfilter(filter, row, above, step),
                 else => unreachable,
@@ -285,7 +286,7 @@ fn inflate(gpa: Allocator, h: Header, colors: *const Colors, compressed: []const
             std.mem.swap([]u8, &row, &above);
         }
     }
-    return .{ .width = h.width, .height = h.height, .pixels = pixels };
+    return bitmap;
 }
 
 fn parseHeader(body: []const u8) Error!Header {

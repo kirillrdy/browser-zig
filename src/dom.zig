@@ -194,6 +194,14 @@ test "short names are compared whole" {
     }
 }
 
+pub inline fn isSpace(c: u8) bool {
+    return c == ' ' or (c >= '\t' and c <= '\r' and c != 0x0b);
+}
+
+pub fn splitWords(text: []const u8) std.mem.TokenIterator(u8, .any) {
+    return std.mem.tokenizeAny(u8, text, " \t\r\n\x0c");
+}
+
 pub const Attribute = struct {
     name: []const u8,
     value: []const u8,
@@ -230,9 +238,9 @@ pub const Element = struct {
                 e.class_value = a.value;
                 var at: usize = 0;
                 while (at < a.value.len) {
-                    while (at < a.value.len and (a.value[at] == ' ' or (a.value[at] >= '\t' and a.value[at] <= '\r' and a.value[at] != 0x0b))) at += 1;
+                    while (at < a.value.len and isSpace(a.value[at])) at += 1;
                     const start = at;
-                    while (at < a.value.len and !(a.value[at] == ' ' or (a.value[at] >= '\t' and a.value[at] <= '\r' and a.value[at] != 0x0b))) at += 1;
+                    while (at < a.value.len and !isSpace(a.value[at])) at += 1;
                     if (at > start) e.class_bloom |= classMask(a.value[start..at]);
                 }
                 return;
@@ -651,16 +659,13 @@ pub const Document = struct {
             .fragment => .fragment,
             .doctype => |d| .{ .doctype = d },
             .comment => |c| .{ .comment = c },
-            .text => |t| .{ .text = blk: {
-                var list: std.ArrayList(u8) = .empty;
-                try list.appendSlice(doc.arena, t.items);
-                break :blk list;
+            .text => |t| .{ .text = .fromOwnedSlice(try doc.arena.dupe(u8, t.items)) },
+            .element => |e| .{ .element = .{
+                .tag = e.tag,
+                .name = e.name,
+                .namespace = e.namespace,
+                .attributes = .fromOwnedSlice(try doc.arena.dupe(Attribute, e.attributes.items)),
             } },
-            .element => |e| .{ .element = .{ .tag = e.tag, .name = e.name, .namespace = e.namespace, .attributes = blk: {
-                var list: std.ArrayList(Attribute) = .empty;
-                try list.appendSlice(doc.arena, e.attributes.items);
-                break :blk list;
-            } } },
         });
         if (node.content) |content| {
             try doc.addTemplateContent(copy);
@@ -698,7 +703,7 @@ pub const Document = struct {
         try node.appendTextContent(gpa, &raw);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(gpa);
-        var words = std.mem.tokenizeAny(u8, raw.items, " \t\r\n\x0c");
+        var words = splitWords(raw.items);
         while (words.next()) |w| {
             if (out.items.len > 0) try out.append(gpa, ' ');
             try out.appendSlice(gpa, w);

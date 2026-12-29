@@ -9,6 +9,7 @@ const object = @import("../object.zig");
 const Object = object.Object;
 const number = @import("../number.zig");
 const objects = @import("object.zig");
+const strings = @import("string.zig");
 const helpers = @import("helpers.zig");
 
 fn Reader(comptime Unit: type) type {
@@ -343,11 +344,7 @@ const Writer = struct {
                 '\r' => "\\r",
                 '\t' => "\\t",
                 else => blk: {
-                    if (c >= 0xD800) {
-                        const high = c < 0xDC00;
-                        if (high and i + 1 < s.len() and s.at(i + 1) >= 0xDC00 and s.at(i + 1) < 0xE000) continue;
-                        if (!high and i > 0 and s.at(i - 1) >= 0xD800 and s.at(i - 1) < 0xDC00) continue;
-                    }
+                    if (c >= 0xD800 and !strings.loneSurrogate(s, i)) continue;
                     break :blk std.fmt.bufPrint(&buffer, "\\u{x:0>4}", .{c}) catch unreachable;
                 },
             };
