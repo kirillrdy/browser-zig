@@ -130,9 +130,9 @@ fn scan(lib: *Library, environ: *const std.process.Environ.Map) !void {
             try lib.readFontconfig(tmp, try std.fmt.allocPrint(tmp, "/etc/fonts/conf.d/{s}", .{entry.name}), &dirs);
         }
     } else |_| {}
-    for ([_][]const u8{ "/usr/share/fonts", "/usr/local/share/fonts" }) |d| try dirs.put(tmp, d, {});
+    for ([_][]const u8{ "/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts", "/Library/Fonts" }) |d| try dirs.put(tmp, d, {});
     if (environ.get("HOME")) |home| {
-        for ([_][]const u8{ ".fonts", ".local/share/fonts" }) |d| {
+        for ([_][]const u8{ ".fonts", ".local/share/fonts", "Library/Fonts" }) |d| {
             try dirs.put(tmp, try std.fmt.allocPrint(tmp, "{s}/{s}", .{ home, d }), {});
         }
     }
@@ -233,19 +233,24 @@ fn addFace(lib: *Library, path: []const u8, member: u32) !void {
 }
 
 fn familyName(arena: Allocator, name: TrueType.Table, which: u16) Allocator.Error!?[]const u8 {
+    const windows = 3;
+    const macintosh = 1;
     const strings = name.from(name.u16At(4));
-    for (0..name.u16At(2)) |i| {
+    // Some fonts of macOS only have names for the Macintosh, which take one byte per letter.
+    for ([_]u16{ windows, macintosh }) |system| for (0..name.u16At(2)) |i| {
         const record = name.from(6 + i * 12);
-        if (record.u16At(0) != 3 or record.u16At(6) != which) continue;
+        if (record.u16At(0) != system or record.u16At(6) != which) continue;
+        if (system == macintosh and (record.u16At(2) != 0 or record.u16At(4) != 0)) continue;
         const text = strings.from(record.u16At(10));
-        const len = @min(record.u16At(8), text.bytes.len) / 2;
+        const size: usize = if (system == windows) 2 else 1;
+        const len = @min(record.u16At(8), text.bytes.len) / size;
         const out = try arena.alloc(u8, len);
         for (out, 0..) |*c, j| {
-            const unit = text.u16At(j * 2);
+            const unit = if (system == windows) text.u16At(j * 2) else text.bytes[j];
             c.* = if (unit < 0x80) std.ascii.toLower(@intCast(unit)) else '?';
         }
         return out;
-    }
+    };
     return null;
 }
 
@@ -408,7 +413,7 @@ fn fallbackFor(lib: *Library, primary: *Face, cp: u21) Allocator.Error!*Face {
     const entry = try lib.fallbacks.getOrPut(lib.gpa, cp);
     if (!entry.found_existing) {
         entry.value_ptr.* = primary;
-        for ([_][]const u8{ "dejavu sans", "freeserif", "freesans", "freemono", "noto sans", "noto sans cjk kr", "unifont" }) |name| {
+        for ([_][]const u8{ "dejavu sans", "freeserif", "freesans", "freemono", "noto sans", "noto sans cjk kr", "unifont", "arial unicode ms" }) |name| {
             const f = (try lib.match(name, .{ .families = "", .weight = 400, .italic = false })) orelse continue;
             if (f.font().glyphIndex(cp) != 0) {
                 entry.value_ptr.* = f;

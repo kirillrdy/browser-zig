@@ -1,13 +1,14 @@
 # browser
 
-A web browser written from scratch in Zig. Zero dependencies, not even libc: the HTML, CSS, layout, text,
+A web browser written from scratch in Zig. Zero dependencies, on Linux not even libc: the HTML, CSS, layout, text,
 JavaScript, WebAssembly, image, video and audio code is all here, on top of Zig's standard library.
 
 https://github.com/user-attachments/assets/757d10eb-ad2d-40d6-bd7e-db2e60be7b12
 
     zig build run -Doptimize=safe -- https://ziglang.org
 
-Needs Linux, a Wayland compositor and Zig 0.17.1.
+Needs Zig 0.17.1, and either Linux with a Wayland compositor or macOS. On macOS there is no sound, no JIT and no
+colour emoji yet, and the command key works like the control key.
 
 ## Small and quick to build
 

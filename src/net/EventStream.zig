@@ -1,4 +1,5 @@
 const std = @import("std");
+const Wake = @import("../platform.zig").Wake;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Connection = @import("Connection.zig");
@@ -40,7 +41,7 @@ last_id: []const u8,
 inbox: Inbox(Event),
 running: ?Io.Future(void) = null,
 
-pub fn create(pool: *Pool, cookies: ?*Cookies, wake: ?std.posix.fd_t, request: net.Request, last_id: []const u8) Allocator.Error!*EventStream {
+pub fn create(pool: *Pool, cookies: ?*Cookies, wake: ?Wake, request: net.Request, last_id: []const u8) Allocator.Error!*EventStream {
     const s = try pool.gpa.create(EventStream);
     s.* = .{
         .arena = .init(pool.gpa),

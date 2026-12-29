@@ -8,6 +8,7 @@ const Tab = @import("Tab.zig");
 const TabStrip = @import("TabStrip.zig");
 const keys = @import("keys.zig");
 const net = @import("net.zig");
+const platform = @import("platform.zig");
 const wayland = @import("wayland.zig");
 const Engine = @import("web/Engine.zig");
 
@@ -87,7 +88,7 @@ const Rig = struct {
     lib: *Library,
     engine: *Engine,
     browser: Browser,
-    wake: std.posix.fd_t,
+    wake: platform.Wake,
     x: f32 = 0,
     y: f32 = 0,
 
@@ -100,7 +101,7 @@ const Rig = struct {
         try r.site.start();
         try r.compositor.start(gpa, io);
         r.window = try r.compositor.openWindow(width, height);
-        r.wake = try Browser.newWake();
+        r.wake = try .init();
         r.engine = try .create(gpa, io, &r.client, r.lib, r.wake);
         r.browser = .init(r.engine, r.window);
         r.x = 0;
@@ -117,13 +118,12 @@ const Rig = struct {
         r.lib.deinit();
         r.client.deinit();
         r.environ.deinit();
-        _ = std.os.linux.close(r.wake);
+        r.wake.deinit();
         gpa.destroy(r);
     }
 
     fn step(r: *Rig) !void {
-        const one: u64 = 1;
-        _ = std.os.linux.write(r.wake, std.mem.asBytes(&one), 8);
+        r.wake.ring();
         try r.browser.step();
         try std.testing.expect(!r.compositor.is_broken);
     }
@@ -152,7 +152,7 @@ const Rig = struct {
         return std.fmt.allocPrint(gpa, "http://{s}:{d}{s}", .{ host, r.site.server.socket.address.getPort(), path });
     }
 
-    fn press(r: *Rig, m: wayland.Modifiers, code: u32) !void {
+    fn press(r: *Rig, m: platform.Modifiers, code: u32) !void {
         r.compositor.modifiers(m);
         r.compositor.key(code, true);
         r.compositor.key(code, false);
@@ -160,7 +160,7 @@ const Rig = struct {
         try r.settle();
     }
 
-    fn letter(r: *Rig, m: wayland.Modifiers, c: u8) !void {
+    fn letter(r: *Rig, m: platform.Modifiers, c: u8) !void {
         for (2..60) |code| if (keys.character(@intCast(code), false) == c) return r.press(m, @intCast(code));
         unreachable;
     }
@@ -169,7 +169,7 @@ const Rig = struct {
         for (text) |c| try r.letter(.{}, c);
     }
 
-    fn clickAt(r: *Rig, x: f32, y: f32, code: u32, m: wayland.Modifiers) !void {
+    fn clickAt(r: *Rig, x: f32, y: f32, code: u32, m: platform.Modifiers) !void {
         if (r.x == 0) r.compositor.enter(x, y);
         r.compositor.move(x, y);
         r.x = x;
@@ -184,7 +184,7 @@ const Rig = struct {
         try r.clickAt(r.browser.strip.left(i) + 15, 20, code, .{});
     }
 
-    fn click(r: *Rig, id: []const u8, code: u32, m: wayland.Modifiers) !void {
+    fn click(r: *Rig, id: []const u8, code: u32, m: platform.Modifiers) !void {
         const found = try r.print("(()=>{{const q=document.getElementById('{s}').getBoundingClientRect();return [q.x+3,q.y+3].join()}})()", .{id});
         const x, const y = std.mem.cutScalar(u8, found, ',').?;
         try r.clickAt(try std.fmt.parseFloat(f32, x), try std.fmt.parseFloat(f32, y) + Browser.chrome_height, code, m);
@@ -268,8 +268,8 @@ const Rig = struct {
     }
 };
 
-const ctrl: wayland.Modifiers = .{ .ctrl = true };
-const ctrl_shift: wayland.Modifiers = .{ .ctrl = true, .shift = true };
+const ctrl: platform.Modifiers = .{ .ctrl = true };
+const ctrl_shift: platform.Modifiers = .{ .ctrl = true, .shift = true };
 
 test "browser tabs: shortcuts open, switch, close and reopen" {
     const r = try Rig.init(900, 600);

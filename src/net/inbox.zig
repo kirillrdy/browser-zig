@@ -1,4 +1,5 @@
 const std = @import("std");
+const Wake = @import("../platform.zig").Wake;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -9,7 +10,7 @@ pub fn Inbox(Event: type) type {
     return struct {
         gpa: Allocator,
         io: Io,
-        wake: ?std.posix.fd_t,
+        wake: ?Wake,
         mutex: Io.Mutex = .init,
         drained: Io.Condition = .init,
         events: std.ArrayList(Event) = .empty,
@@ -70,7 +71,7 @@ pub fn Inbox(Event: type) type {
         }
 
         pub fn notify(b: *Self) void {
-            if (b.wake) |fd| _ = std.os.linux.write(fd, std.mem.asBytes(&@as(u64, 1)), 8);
+            if (b.wake) |w| w.ring();
         }
     };
 }

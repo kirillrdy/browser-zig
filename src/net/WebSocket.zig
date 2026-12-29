@@ -1,4 +1,5 @@
 const std = @import("std");
+const Wake = @import("../platform.zig").Wake;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Header = std.http.Header;
@@ -107,7 +108,7 @@ close_received: ?Close = null,
 deadline: ?Io.Timestamp = null,
 packing: ?Packing = null,
 
-pub fn create(pool: *Pool, cookies: ?*Cookies, wake: ?std.posix.fd_t, options: Options) Allocator.Error!*WebSocket {
+pub fn create(pool: *Pool, cookies: ?*Cookies, wake: ?Wake, options: Options) Allocator.Error!*WebSocket {
     const s = try pool.gpa.create(WebSocket);
     s.* = .{
         .arena = .init(pool.gpa),

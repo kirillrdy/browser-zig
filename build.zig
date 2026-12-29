@@ -11,6 +11,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    if (target.result.os.tag == .macos) {
+        mod.link_libc = true;
+        for ([_][]const u8{ "AppKit", "QuartzCore", "IOSurface", "CoreGraphics", "CoreFoundation" }) |name| mod.linkFramework(name, .{});
+    }
 
     const exe = b.addExecutable(.{ .name = "browser", .root_module = mod });
     b.installArtifact(exe);

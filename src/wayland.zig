@@ -1,27 +1,13 @@
 const std = @import("std");
 const Canvas = @import("Canvas.zig");
+const platform = @import("platform.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
 
-pub const Event = union(enum) {
-    resize,
-    frame,
-    close,
-    pointer_move: struct { x: f32, y: f32 },
-    pointer_leave,
-    button: struct { code: u32, pressed: bool },
-    scroll: f32,
-    key: struct { code: u32, pressed: bool },
-    modifiers: Modifiers,
-    keyboard_leave,
-    repeat_info: struct { rate: u32, delay_ms: u32 },
-};
-
-pub const Modifiers = struct { shift: bool = false, ctrl: bool = false, alt: bool = false };
-
-pub const Cursor = enum(u32) { default = 1, pointer = 4, text = 9 };
+const Event = platform.Event;
+const Cursor = platform.Cursor;
 
 pub const Buffer = struct {
     id: u32,
@@ -100,10 +86,10 @@ pub const Window = struct {
         const name = environ.get("WAYLAND_DISPLAY") orelse "wayland-0";
         var path_buf: [Io.net.UnixAddress.max_len]u8 = undefined;
         const path = if (std.mem.startsWith(u8, name, "/")) name else std.fmt.bufPrint(&path_buf, "{s}/{s}", .{
-            environ.get("XDG_RUNTIME_DIR") orelse return error.NoWaylandDisplay, name,
-        }) catch return error.NoWaylandDisplay;
-        const address = Io.net.UnixAddress.init(path) catch return error.NoWaylandDisplay;
-        const stream = address.connect(io) catch return error.NoWaylandDisplay;
+            environ.get("XDG_RUNTIME_DIR") orelse return error.NoDisplay, name,
+        }) catch return error.NoDisplay;
+        const address = Io.net.UnixAddress.init(path) catch return error.NoDisplay;
+        const stream = address.connect(io) catch return error.NoDisplay;
         return openOn(gpa, io, stream, width, height);
     }
 
@@ -158,7 +144,7 @@ pub const Window = struct {
         w.gpa.destroy(w);
     }
 
-    pub fn handle(w: *const Window) posix.fd_t {
+    fn handle(w: *const Window) posix.fd_t {
         return w.stream.socket.handle;
     }
 
@@ -292,6 +278,9 @@ pub const Window = struct {
         return b;
     }
 
+    /// Gives back a buffer without showing it.
+    pub fn discard(_: *Window, _: *Buffer) void {}
+
     pub fn present(w: *Window, b: *Buffer, area: Canvas.Rect) !void {
         b.busy = true;
         if (w.compositor_version >= 3) try w.request(w.surface, 8, .{w.scale});
@@ -387,7 +376,18 @@ pub const Window = struct {
         try w.receive();
     }
 
-    pub fn receive(w: *Window) !void {
+    /// Waits for events, the signal or the end of the time, and adds what has happened to `events`.
+    pub fn waitForEvents(w: *Window, wake: platform.Wake, timeout_ms: i32, _: platform.Redraw) !void {
+        var fds = [_]posix.pollfd{
+            .{ .fd = w.handle(), .events = posix.POLL.IN },
+            .{ .fd = wake.in, .events = posix.POLL.IN },
+        };
+        _ = try posix.poll(&fds, timeout_ms);
+        if (fds[1].revents != 0) wake.clear();
+        if (fds[0].revents != 0) try w.receive();
+    }
+
+    fn receive(w: *Window) !void {
         try w.in.ensureUnusedCapacity(w.gpa, 16 * 1024);
         const space = w.in.unusedCapacitySlice();
         var control: [Io.net.cmsg.space(max_fds * 4)]u8 align(@alignOf(linux.cmsghdr)) = undefined;

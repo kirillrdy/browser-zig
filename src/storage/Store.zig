@@ -1,4 +1,5 @@
 const std = @import("std");
+const Wake = @import("../platform.zig").Wake;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const journal = @import("journal.zig");
@@ -9,7 +10,7 @@ const Store = @This();
 gpa: Allocator,
 io: Io,
 root: ?Io.Dir = null,
-wake: ?std.posix.fd_t = null,
+wake: ?Wake = null,
 limits: Limits = .{},
 mutex: Io.Mutex = .init,
 changed: Io.Condition = .init,
@@ -642,7 +643,7 @@ fn save(s: *Store, batch: *Batch) void {
         s.compact(log);
     }
     s.changed.broadcast(io);
-    if (s.wake) |fd| _ = std.os.linux.write(fd, std.mem.asBytes(&@as(u64, 1)), 8);
+    if (s.wake) |w| w.ring();
 }
 
 fn settle(log: *Log, batch: *Batch, base: u64) void {

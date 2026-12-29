@@ -1,4 +1,5 @@
 const std = @import("std");
+const Wake = @import("../platform.zig").Wake;
 const Allocator = std.mem.Allocator;
 const Arena = @import("../Arena.zig");
 const Io = std.Io;
@@ -39,7 +40,7 @@ io: Io,
 client: *net.Pool,
 lib: *Library,
 vm: *Vm,
-wake: ?std.posix.fd_t,
+wake: ?Wake,
 scratch: Arena,
 permanent: Arena,
 selectors: std.StringHashMapUnmanaged([]const selector.Selector) = .empty,
@@ -194,7 +195,7 @@ pub const Resource = struct {
     fn loadInBackground(r: *Resource) void {
         r.load();
         r.done.store(true, .release);
-        if (r.engine.wake) |fd| _ = std.os.linux.write(fd, std.mem.asBytes(&@as(u64, 1)), 8);
+        if (r.engine.wake) |w| w.ring();
     }
 
     fn dropWaiters(r: *Resource, page: *const Page) void {
@@ -246,7 +247,7 @@ const ScriptRequest = struct {
 const ua_css = @embedFile("../css/ua.css");
 const quirks_css = "table { text-align: left; font-weight: normal; font-style: normal; white-space: normal; line-height: normal }";
 
-pub fn create(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?std.posix.fd_t) !*Engine {
+pub fn create(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?Wake) !*Engine {
     const e = try createWith(gpa, io, client, lib, wake, .{});
     const a = e.permanent.allocator();
     e.user_agent = try css_parser.parseStylesheet(a, ua_css);
@@ -271,7 +272,7 @@ pub fn createForWorker(t: *Thread) !*Engine {
     return e;
 }
 
-fn createWith(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?std.posix.fd_t, options: Vm.Options) !*Engine {
+fn createWith(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?Wake, options: Vm.Options) !*Engine {
     const e = try gpa.create(Engine);
     errdefer gpa.destroy(e);
     const vm = try Vm.createWith(gpa, options);

@@ -21,7 +21,17 @@ const Node = b.Node;
 
 const Input = @This();
 
-pub const Modifiers = struct { shift: bool = false, ctrl: bool = false, alt: bool = false };
+pub const Modifiers = struct {
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+    meta: bool = false,
+
+    /// The command key does what the control key does elsewhere, but scripts can tell them apart.
+    fn scriptCtrl(m: Modifiers) bool {
+        return m.ctrl and !m.meta;
+    }
+};
 pub const Button = enum(u8) { left = 0, middle = 1, right = 2 };
 pub const Cursor = enum { default, pointer, text };
 
@@ -188,7 +198,8 @@ fn mouse(i: *Input, spot: Spot, name: []const u8, button: u8, detail: u32, relat
         .{ "screenY", .number(spot.y) },
         .{ "button", .int(button) },
         .{ "buttons", .int(i.buttons) },
-        .{ "ctrlKey", .boolean(m.ctrl) },
+        .{ "ctrlKey", .boolean(m.scriptCtrl()) },
+        .{ "metaKey", .boolean(m.meta) },
         .{ "shiftKey", .boolean(m.shift) },
         .{ "altKey", .boolean(m.alt) },
     });
@@ -571,7 +582,8 @@ pub fn wheel(i: *Input, dx: f32, dy: f32) Error!void {
         .{ "clientY", .number(spot.y) },
         .{ "deltaX", .number(dx) },
         .{ "deltaY", .number(dy) },
-        .{ "ctrlKey", .boolean(i.modifiers.ctrl) },
+        .{ "ctrlKey", .boolean(i.modifiers.scriptCtrl()) },
+        .{ "metaKey", .boolean(i.modifiers.meta) },
         .{ "shiftKey", .boolean(i.modifiers.shift) },
     } });
     if (allowed and i.isLive(spot.page)) try scrollFrom(spot.page, spot.node, dx, dy);
@@ -673,7 +685,8 @@ fn keyEvent(i: *Input, page: *Page, target: Value, name: []const u8, info: keys.
         .{ "which", .int(@intCast(code)) },
         .{ "charCode", .int(if (is_press) @intCast(code) else 0) },
         .{ "repeat", .boolean(repeat) },
-        .{ "ctrlKey", .boolean(m.ctrl) },
+        .{ "ctrlKey", .boolean(m.scriptCtrl()) },
+        .{ "metaKey", .boolean(m.meta) },
         .{ "shiftKey", .boolean(m.shift) },
         .{ "altKey", .boolean(m.alt) },
     } });

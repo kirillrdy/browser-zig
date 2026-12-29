@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
+const posix = std.posix;
 const Budget = @import("../js/Budget.zig");
 const Heap = @import("../js/Heap.zig");
 const Vm = @import("../js/Vm.zig");
@@ -132,7 +132,7 @@ pub const Memory = struct {
         if (after > (m.max orelse Module.max_pages) or after > Module.max_pages) return null;
         if (more > 0) {
             const added = m.region[@as(usize, before) * page_size ..][0 .. @as(usize, more) * page_size];
-            if (linux.errno(linux.mprotect(added.ptr, added.len, .{ .READ = true, .WRITE = true })) != .SUCCESS) return null;
+            if (posix.errno(posix.system.mprotect(@ptrCast(@alignCast(added.ptr)), added.len, .{ .READ = true, .WRITE = true })) != .SUCCESS) return null;
             if (m.budget) |b| if (!b.take(added.len)) return null;
             h.external(added.len);
         }

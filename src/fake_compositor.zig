@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
+const platform = @import("platform.zig");
 const wayland = @import("wayland.zig");
 
 const Compositor = @This();
@@ -267,7 +268,7 @@ pub fn key(c: *Compositor, code: u32, pressed: bool) void {
     c.event(c.keyboard, 3, &.{ c.serial, 0, code, @intFromBool(pressed) });
 }
 
-pub fn modifiers(c: *Compositor, m: wayland.Modifiers) void {
+pub fn modifiers(c: *Compositor, m: platform.Modifiers) void {
     const active = @as(u32, @intFromBool(m.shift)) | @as(u32, @intFromBool(m.ctrl)) << 2 | @as(u32, @intFromBool(m.alt)) << 3;
     c.event(c.keyboard, 4, &.{ c.serial, active, 0, 0, 0 });
 }

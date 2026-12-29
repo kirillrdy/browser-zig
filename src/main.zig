@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const net = @import("net.zig");
 const Browser = @import("Browser.zig");
-const wayland = @import("wayland.zig");
+const platform = @import("platform.zig");
 const Canvas = @import("Canvas.zig");
 const Library = @import("font/Library.zig");
 const Engine = @import("web/Engine.zig");
@@ -59,8 +59,8 @@ pub fn main(init: std.process.Init) !void {
     defer if (client.cache) |c| c.close();
     if (screenshot_path) |path| return screenshot(gpa, io, &client, lib, profile, urls[urls.len - 1], path);
 
-    const window = wayland.Window.open(gpa, io, init.environ_map, width, height) catch |err| switch (err) {
-        error.NoWaylandDisplay => std.process.fatal("cannot connect to a Wayland compositor; use --screenshot to render without one", .{}),
+    const window = platform.Window.open(gpa, io, init.environ_map, width, height) catch |err| switch (err) {
+        error.NoDisplay => std.process.fatal("cannot connect to {s}; use --screenshot to render without one", .{if (platform.is_darwin) "the screen" else "a Wayland compositor"}),
         else => |e| return e,
     };
     defer window.close();
@@ -194,7 +194,9 @@ test {
     _ = @import("Cookies.zig");
     _ = @import("Page.zig");
     _ = @import("Browser.zig");
-    _ = @import("browser_test.zig");
+    _ = platform;
+    // It plays the part of a Wayland compositor.
+    if (!platform.is_darwin) _ = @import("browser_test.zig");
     _ = @import("Tab.zig");
     _ = @import("TabStrip.zig");
     _ = @import("TextField.zig");

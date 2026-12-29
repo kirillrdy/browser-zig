@@ -1,8 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const posix = std.posix;
 const Canvas = @import("Canvas.zig");
 const Library = @import("font/Library.zig");
 const Profile = @import("Profile.zig");
@@ -13,7 +11,7 @@ const paint_mod = @import("paint.zig");
 const Painter = paint_mod.Painter;
 const keys = @import("keys.zig");
 const net = @import("net.zig");
-const wayland = @import("wayland.zig");
+const platform = @import("platform.zig");
 const Player = @import("media/Player.zig");
 const Tab = @import("Tab.zig");
 const TabStrip = @import("TabStrip.zig");
@@ -30,8 +28,8 @@ const Browser = @This();
 gpa: Allocator,
 io: Io,
 lib: *Library,
-window: *wayland.Window,
-wake: posix.fd_t,
+window: *platform.Window,
+wake: platform.Wake,
 engine: *Engine,
 
 tabs: std.ArrayList(*Tab) = .empty,
@@ -56,7 +54,7 @@ mouse_down: ?Target = null,
 drag_offset: f32 = 0,
 hovered_link: std.ArrayList(u8) = .empty,
 menu_shown: ?*dom.Node = null,
-modifiers: wayland.Modifiers = .{},
+modifiers: platform.Modifiers = .{},
 repeat_rate: u32 = 25,
 repeat_delay_ms: u32 = 400,
 repeat: ?struct { code: u32, at_ms: i64 } = null,
@@ -70,9 +68,9 @@ const max_closed = 25;
 
 const Target = enum { strip, address, scrollbar, content, menu, bar };
 
-pub fn run(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, window: *wayland.Window, sound: ?*const Player.Sound, profile: Profile, urls: []const []const u8) !void {
-    const wake = try newWake();
-    defer _ = linux.close(wake);
+pub fn run(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, window: *platform.Window, sound: ?*const Player.Sound, profile: Profile, urls: []const []const u8) !void {
+    const wake: platform.Wake = try .init();
+    defer wake.deinit();
     const engine = try Engine.create(gpa, io, client, lib, wake);
     defer engine.destroy();
     engine.sound = sound;
@@ -89,12 +87,7 @@ pub fn run(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, window: *wa
     }
 }
 
-pub fn newWake() !posix.fd_t {
-    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-    return if (linux.errno(rc) == .SUCCESS) @intCast(rc) else error.SystemResources;
-}
-
-pub fn init(engine: *Engine, window: *wayland.Window) Browser {
+pub fn init(engine: *Engine, window: *platform.Window) Browser {
     return .{ .gpa = engine.gpa, .io = engine.io, .lib = engine.lib, .window = window, .wake = engine.wake.?, .engine = engine };
 }
 
@@ -216,7 +209,7 @@ fn show(b: *Browser, i: usize) !void {
     try contexts.activate(b.engine, t.core);
     b.size(t);
     if (t.core.page) |p| try p.setViewport(t.core.viewport);
-    t.input.modifiers = .{ .shift = b.modifiers.shift, .ctrl = b.modifiers.ctrl, .alt = b.modifiers.alt };
+    t.input.modifiers = .{ .shift = b.modifiers.shift, .ctrl = b.modifiers.ctrl, .alt = b.modifiers.alt, .meta = b.modifiers.command };
     try t.input.unpause();
     b.strip.reveal(i);
     if (b.mouse) |p| try b.pointerMoved(p) else try b.updateHover();
@@ -236,6 +229,24 @@ fn sizeStrip(b: *Browser) void {
 }
 
 pub fn step(b: *Browser) !void {
+    try b.draw();
+    if (b.quit) return;
+    try b.window.flush();
+    b.engine.tidy();
+    try b.wait();
+    if (b.repeat) |r| if (b.now() >= r.at_ms) {
+        b.repeat = .{ .code = r.code, .at_ms = b.now() + @divTrunc(1000, @max(1, b.repeat_rate)) };
+        try b.keyPressed(r.code, true);
+    };
+    if (b.collect_at) |at| if (b.now() >= at) {
+        b.collect_at = null;
+        for (b.tabs.items) |t| t.input.forgetDead();
+        try contexts.collect(b.engine);
+    };
+}
+
+/// Runs what is due in the pages, and shows the result if it is time for another frame.
+fn draw(b: *Browser) !void {
     try b.engine.turn();
     try b.follow();
     if (b.quit) return;
@@ -283,38 +294,25 @@ pub fn step(b: *Browser) !void {
                 buffer.chrome_content = b.chrome_content;
             }
             try b.window.present(buffer, area);
-        }
-    };
-    try b.window.flush();
-    b.engine.tidy();
-    try b.wait();
-    if (b.repeat) |r| if (b.now() >= r.at_ms) {
-        b.repeat = .{ .code = r.code, .at_ms = b.now() + @divTrunc(1000, @max(1, b.repeat_rate)) };
-        try b.keyPressed(r.code, true);
-    };
-    if (b.collect_at) |at| if (b.now() >= at) {
-        b.collect_at = null;
-        for (b.tabs.items) |t| t.input.forgetDead();
-        try contexts.collect(b.engine);
+        } else b.window.discard(buffer);
     };
 }
 
 fn wait(b: *Browser) !void {
-    var fds = [_]posix.pollfd{
-        .{ .fd = b.window.handle(), .events = posix.POLL.IN },
-        .{ .fd = b.wake, .events = posix.POLL.IN },
-    };
     var left: f64 = b.engine.timeout() orelse 10_000;
     if (b.repeat) |r| left = @min(left, @as(f64, @floatFromInt(r.at_ms - b.now())));
     if (b.collect_at) |at| left = @min(left, @as(f64, @floatFromInt(at - b.now())));
-    _ = try posix.poll(&fds, @ceil(std.math.clamp(left, 0, 10_000)));
+    try b.window.waitForEvents(b.wake, @ceil(std.math.clamp(left, 0, 10_000)), .{ .context = b, .call = redraw });
+    try b.handleEvents();
+}
 
-    if (fds[1].revents != 0) {
-        var count: u64 = 0;
-        _ = linux.read(b.wake, std.mem.asBytes(&count), 8);
-    }
-    if (fds[0].revents == 0) return;
-    try b.window.receive();
+fn redraw(context: *anyopaque) anyerror!void {
+    const b: *Browser = @ptrCast(@alignCast(context));
+    try b.handleEvents();
+    if (!b.quit) try b.draw();
+}
+
+fn handleEvents(b: *Browser) !void {
     var i: usize = 0;
     const list = &b.window.events;
     while (i < list.items.len and !b.quit) : (i += 1) {
@@ -332,7 +330,7 @@ fn scale(b: *const Browser, zoom: f32) f32 {
     return @as(f32, @floatFromInt(b.window.scale)) * zoom;
 }
 
-fn handle(b: *Browser, event: wayland.Event) !void {
+fn handle(b: *Browser, event: platform.Event) !void {
     const t = b.current() orelse return;
     switch (event) {
         .resize => try b.resized(),
@@ -359,7 +357,7 @@ fn handle(b: *Browser, event: wayland.Event) !void {
         },
         .modifiers => |m| {
             b.modifiers = m;
-            t.input.modifiers = .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt };
+            t.input.modifiers = .{ .shift = m.shift, .ctrl = m.ctrl, .alt = m.alt, .meta = m.command };
         },
         .keyboard_leave => b.repeat = null,
         .repeat_info => |info| {
@@ -805,7 +803,7 @@ fn singleLine(gpa: Allocator, text: []const u8) ![]u8 {
     return line.toOwnedSlice(gpa);
 }
 
-fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect, iframe_only: bool) !void {
+fn paint(b: *Browser, buffer: *platform.Buffer, everything: Canvas.Rect, iframe_only: bool) !void {
     var canvas: Canvas = .init(buffer.pixels(), buffer.width, buffer.height);
     if (!iframe_only) b.video_area = .empty;
     const ui: Ui = .{ .canvas = &canvas, .lib = b.lib, .scale = @floatFromInt(b.window.scale) };

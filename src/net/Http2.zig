@@ -538,6 +538,9 @@ const Peer = struct {
             var out = stream.writer(io, &out_buffer);
             const p: Peer = .{ .out = &out.interface, .canceled = canceled };
             p.serve(&in.interface) catch {};
+            // Being canceled is only reported once, so that another `accept` would wait forever.
+            if (in.err) |err| if (err == error.Canceled) return;
+            if (out.err) |err| if (err == error.Canceled) return;
         }
     }
 };

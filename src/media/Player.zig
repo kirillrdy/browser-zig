@@ -1,7 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const platform = @import("../platform.zig");
+const Wake = platform.Wake;
 const posix = std.posix;
 const PulseAudio = @import("PulseAudio.zig");
 const Track = @import("Track.zig");
@@ -19,6 +20,8 @@ pub const Sound = struct {
     cookie: [256]u8 = @splat(0),
 
     pub fn find(io: Io, environ: *const std.process.Environ.Map, buffer: *[Io.net.UnixAddress.max_len]u8) ?Sound {
+        // PulseAudio is the only sound server so far.
+        if (platform.is_darwin) return null;
         const path = if (environ.get("PULSE_SERVER")) |server|
             std.fmt.bufPrint(buffer, "{s}", .{std.mem.cutPrefix(u8, server, "unix:") orelse return null}) catch return null
         else
@@ -41,12 +44,12 @@ const preroll = 80 * ns_per_ms;
 
 gpa: Allocator,
 io: Io,
-wake: ?posix.fd_t,
+wake: ?Wake,
 sound: ?*const Sound,
 
 mutex: Io.Mutex = .init,
 changed: Io.Condition = .init,
-bell: ?posix.fd_t = null,
+bell: ?Wake = null,
 tasks: [2]?Io.Future(void) = .{ null, null },
 stopping: bool = false,
 
@@ -79,7 +82,7 @@ total: u32 = 0,
 dropped: u32 = 0,
 news: std.atomic.Value(bool) = .init(false),
 
-pub fn create(gpa: Allocator, io: Io, wake: ?posix.fd_t, sound: ?*const Sound) Allocator.Error!*Player {
+pub fn create(gpa: Allocator, io: Io, wake: ?Wake, sound: ?*const Sound) Allocator.Error!*Player {
     const p = try gpa.create(Player);
     p.* = .{ .gpa = gpa, .io = io, .wake = wake, .sound = sound };
     return p;
@@ -100,7 +103,7 @@ pub fn stop(p: *Player) void {
         task.cancel(io);
         t.* = null;
     };
-    if (p.bell) |fd| _ = linux.close(fd);
+    if (p.bell) |bell| bell.deinit();
     p.emptyQueue();
     if (p.shown) |s| s.frame.release();
     p.video.deinit(p.gpa);
@@ -113,8 +116,8 @@ fn notify(p: *Player) void {
     ring(p.bell);
 }
 
-fn ring(event: ?posix.fd_t) void {
-    if (event) |fd| _ = linux.write(fd, std.mem.asBytes(&@as(u64, 1)), 8);
+fn ring(event: ?Wake) void {
+    if (event) |w| w.ring();
 }
 
 fn announce(p: *Player) void {
@@ -135,9 +138,7 @@ pub fn startVideo(p: *Player) void {
 
 pub fn startAudio(p: *Player) void {
     if (p.tasks[1] != null or p.sound == null) return;
-    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-    if (linux.errno(rc) != .SUCCESS) return;
-    p.bell = @intCast(rc);
+    p.bell = Wake.init() catch return;
     p.has_sound = true;
     p.tasks[1] = p.io.concurrent(playAudio, .{p}) catch {
         p.has_sound = false;
@@ -452,6 +453,7 @@ fn playAudio(p: *Player) void {
 }
 
 fn runAudio(p: *Player) PulseAudio.Error!void {
+    if (platform.is_darwin) return error.SoundServerFailed;
     const io = p.io;
     var output: ?PulseAudio = null;
     defer if (output) |*o| o.close();
@@ -524,14 +526,11 @@ fn runAudio(p: *Player) PulseAudio.Error!void {
         }
 
         var fds = [_]posix.pollfd{
-            .{ .fd = p.bell.?, .events = posix.POLL.IN },
+            .{ .fd = p.bell.?.in, .events = posix.POLL.IN },
             .{ .fd = if (output) |*o| o.handle() else -1, .events = posix.POLL.IN },
         };
         _ = posix.poll(&fds, if (is_playing) 50 else -1) catch return error.SoundServerFailed;
-        if (fds[0].revents != 0) {
-            var count: u64 = 0;
-            _ = linux.read(p.bell.?, std.mem.asBytes(&count), 8);
-        }
+        if (fds[0].revents != 0) p.bell.?.clear();
         if (output) |*o| if (fds[1].revents != 0) {
             try o.receive();
             if (o.position) |position| {

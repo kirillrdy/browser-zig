@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
+const Wake = @import("../../platform.zig").Wake;
 const Budget = @import("../../js/Budget.zig");
 const Mail = @import("mail.zig").Mail;
 
@@ -9,7 +9,7 @@ const Mailbox = @This();
 
 gpa: Allocator,
 io: Io,
-wake: ?std.posix.fd_t,
+wake: ?Wake,
 budget: *Budget,
 owns_wake: bool = false,
 refs: std.atomic.Value(u32) = .init(1),
@@ -24,17 +24,15 @@ pub const Letter = struct { mail: Mail, weight: usize };
 pub const max_held = 512 << 20;
 const max_free = 4096;
 
-pub fn create(gpa: Allocator, io: Io, wake: ?std.posix.fd_t, budget: *Budget) Allocator.Error!*Mailbox {
+pub fn create(gpa: Allocator, io: Io, wake: ?Wake, budget: *Budget) Allocator.Error!*Mailbox {
     const m = try gpa.create(Mailbox);
     m.* = .{ .gpa = gpa, .io = io, .wake = wake, .budget = budget };
     return m;
 }
 
 pub fn createWithWake(gpa: Allocator, io: Io, budget: *Budget) error{ OutOfMemory, SystemResources }!*Mailbox {
-    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-    if (linux.errno(rc) != .SUCCESS) return error.SystemResources;
-    const wake: std.posix.fd_t = @intCast(rc);
-    errdefer _ = linux.close(wake);
+    const wake: Wake = try .init();
+    errdefer wake.deinit();
     const m = try create(gpa, io, wake, budget);
     m.owns_wake = true;
     return m;
@@ -48,7 +46,7 @@ pub fn retain(m: *Mailbox) *Mailbox {
 pub fn release(m: *Mailbox) void {
     if (m.refs.fetchSub(1, .acq_rel) != 1) return;
     m.letters.deinit(m.gpa);
-    if (m.owns_wake) _ = linux.close(m.wake.?);
+    if (m.owns_wake) m.wake.?.deinit();
     m.gpa.destroy(m);
 }
 
@@ -76,15 +74,14 @@ fn put(m: *Mailbox, mail: Mail) error{ OutOfMemory, Closed }!void {
 }
 
 pub fn ring(m: *const Mailbox) void {
-    if (m.wake) |fd| _ = linux.write(fd, std.mem.asBytes(&@as(u64, 1)), 8);
+    if (m.wake) |w| w.ring();
 }
 
 pub fn wait(m: *const Mailbox, ms: ?f64) void {
-    var fds = [_]std.posix.pollfd{.{ .fd = m.wake.?, .events = std.posix.POLL.IN, .revents = 0 }};
+    var fds = [_]std.posix.pollfd{.{ .fd = m.wake.?.in, .events = std.posix.POLL.IN, .revents = 0 }};
     const limit: i32 = if (ms) |x| @ceil(std.math.clamp(x, 0, 1e6)) else -1;
     _ = std.posix.poll(&fds, limit) catch {};
-    var count: u64 = 0;
-    _ = linux.read(m.wake.?, std.mem.asBytes(&count), 8);
+    m.wake.?.clear();
 }
 
 pub fn isEmpty(m: *Mailbox) bool {
