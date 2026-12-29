@@ -84,8 +84,12 @@ fn newVm() !*Vm {
 
 const endless = "for (;;) {}";
 
+/// Gives the loop time to be compiled, however busy the computer is.
 fn stop(vm: *Vm) void {
-    testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+    for (0..500) |_| {
+        testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        if (@atomicLoad(@TypeOf(vm.jit.compiled), &vm.jit.compiled, .monotonic) > 0) break;
+    }
     @atomicStore(bool, &vm.interrupt, true, .monotonic);
 }
 
