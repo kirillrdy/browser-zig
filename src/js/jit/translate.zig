@@ -817,11 +817,7 @@ fn getProperty(t: *Translator, i: Instruction) Error!void {
         try a.load(.qword, .rdx, at(.rdx, @offsetOf(Object, "shape")));
         try a.aluMemory(.qword, .cmp, .rdx, at(.rcx, @offsetOf(Cache, "quick_shape")));
         try a.jumpIf(.not_equal, other.entry);
-        try a.load(.dword, .rdx, at(machine, vm_offset.prototype_epoch));
-        try a.aluMemory(.dword, .cmp, .rdx, at(.rcx, @offsetOf(Cache, "quick_epoch")));
-        try a.jumpIf(.not_equal, other.entry);
-        try a.load(.qword, .rax, at(.rcx, @offsetOf(Cache, "quick_place")));
-        try a.load(.qword, .rax, at(.rax, 0));
+        try t.quickInherited(other.entry);
         if (known != .string) {
             try a.jump(c.done);
             a.bind(not_string);
@@ -847,15 +843,21 @@ fn getProperty(t: *Translator, i: Instruction) Error!void {
         try a.aluMemory(.qword, .cmp, .rdx, at(.rcx, @offsetOf(Cache, "quick_shape")));
         try a.jumpIf(.not_equal, other.entry);
         if (cache.quick_slot == Cache.inherited) {
-            try a.load(.dword, .rdx, at(machine, vm_offset.prototype_epoch));
-            try a.aluMemory(.dword, .cmp, .rdx, at(.rcx, @offsetOf(Cache, "quick_epoch")));
-            try a.jumpIf(.not_equal, other.entry);
-            try a.load(.qword, .rax, at(.rcx, @offsetOf(Cache, "quick_place")));
-            try a.load(.qword, .rax, at(.rax, 0));
+            try t.quickInherited(other.entry);
         } else try a.load(.qword, .rax, try t.quickSlot(.rax, cache.quick_slot));
     } else try t.anyProperty(c.entry, c.done);
     a.bind(c.done);
     try t.result(i.a, .any);
+}
+
+/// Loads what the cache at rcx found on a prototype, unless prototypes have changed since.
+fn quickInherited(t: *Translator, outdated: Label) Error!void {
+    const a = &t.a;
+    try a.load(.dword, .rdx, at(machine, vm_offset.prototype_epoch));
+    try a.aluMemory(.dword, .cmp, .rdx, at(.rcx, @offsetOf(Cache, "quick_epoch")));
+    try a.jumpIf(.not_equal, outdated);
+    try a.load(.qword, .rax, at(.rcx, @offsetOf(Cache, "quick_place")));
+    try a.load(.qword, .rax, at(.rax, 0));
 }
 
 fn quickSlot(t: *Translator, base: Assembler.Reg, index: u32) Error!Mem {

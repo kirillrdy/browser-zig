@@ -10,7 +10,6 @@ const keys = @import("keys.zig");
 const net = @import("net.zig");
 const wayland = @import("wayland.zig");
 const Engine = @import("web/Engine.zig");
-const contexts = @import("web/tabs.zig");
 
 const gpa = std.testing.allocator;
 const io = std.testing.io;

@@ -152,7 +152,6 @@ const Parser = struct {
     disjunctions: u32 = 0,
     sets: std.ArrayList(Set) = .empty,
     message: []const u8 = "Invalid regular expression",
-    max_reference: u32 = 0,
     references: std.ArrayList([]const u16) = .empty,
     depth: u32 = 0,
 

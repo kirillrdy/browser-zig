@@ -90,16 +90,7 @@ fn ancestorsOf(s: *const selector.Selector) Filter {
     return out;
 }
 
-const FastStringContext = struct {
-    pub fn hash(_: FastStringContext, s: []const u8) u64 {
-        var h: u64 = 0xcbf29ce484222325;
-        for (s) |c| h = (h ^ c) *% 0x100000001b3;
-        return h ^ (h >> 32);
-    }
-    pub fn eql(_: FastStringContext, a: []const u8, b: []const u8) bool {
-        return a.len == b.len and (a.ptr == b.ptr or std.mem.eql(u8, a, b));
-    }
-};
+const FastStringContext = @import("../Index.zig").FastStringContext;
 
 const Bucket = std.HashMapUnmanaged([]const u8, std.ArrayList(Candidate), FastStringContext, 80);
 

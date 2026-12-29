@@ -68,13 +68,6 @@ pub fn contentWidth(s: *const Style, value: css.Length, container_width: f32, ed
     return @max(0, if (s.border_box) w - edges.horizontal() else w);
 }
 
-pub fn constrainWidth(s: *const Style, width: f32, container_width: f32, edges: Edges) f32 {
-    var w = width;
-    if (contentWidth(s, s.max_width, container_width, edges)) |max| w = @min(w, max);
-    if (contentWidth(s, s.min_width, container_width, edges)) |min| w = @max(w, min);
-    return @max(0, w);
-}
-
 pub fn contentHeight(s: *const Style, value: css.Length, edges: Edges) ?f32 {
     if (value != .value or (value.value.percent != 0 and edges.base == null)) return null;
     const h = @max(0, snap(value.resolve(edges.base orelse 0)));

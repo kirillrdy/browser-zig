@@ -7,7 +7,6 @@ const net = @import("net.zig");
 const Cookies = @import("Cookies.zig");
 const css = @import("css/style.zig");
 const Cascade = @import("css/cascade.zig");
-const css_parser = @import("css/parser.zig");
 const Image = @import("Image.zig");
 const layout = @import("layout.zig");
 const Builder = @import("layout/Builder.zig");

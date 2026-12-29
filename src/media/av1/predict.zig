@@ -46,7 +46,6 @@ pub const Style = struct { mode: Mode, delta: i32 = 0, filters_edges: bool = fal
 
 const base_angles = [8]i32{ 90, 180, 45, 135, 113, 157, 203, 67 };
 
-const lanes = 8;
 const Pixels = @Vector(4, u16);
 const Ints = @Vector(4, i32);
 

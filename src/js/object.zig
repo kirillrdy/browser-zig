@@ -306,7 +306,6 @@ pub const Object = struct {
     is_prototype: bool = false,
     callable: bool = false,
     length_writable: bool = true,
-    is_html_dda: bool = false,
 
     pub const lazy_finalize = true;
     pub const inline_count = 4;

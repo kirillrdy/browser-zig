@@ -623,19 +623,13 @@ pub fn queue(e: *Engine, page: *Page, run: *const fn (*Page) Error!void) Allocat
     try e.tasks.append(e.gpa, .{ .page = page, .work = .{ .run = run } });
 }
 
-fn topOf(page: *const Page) *const Page {
-    var p = page;
-    while (p.parent) |x| p = x;
-    return p;
-}
-
 pub fn topSiteOf(a: Allocator, page: *const Page) Allocator.Error!?[]const u8 {
-    const top = topOf(page);
+    const top = contexts.topOf(page);
     return if (top.context) |x| x.top_site else siteOf(a, top);
 }
 
 pub fn cacheModeFor(page: *const Page) net.Cache.Mode {
-    const top = topOf(page);
+    const top = contexts.topOf(page);
     if (top.context) |x| return if (top.is_starting) x.cache else .default;
     if (top.loader.phase == .complete) return .default;
     return if (top.bypasses_cache) .reload else if (top.prefers_cache) .force_cache else .default;
@@ -666,13 +660,13 @@ fn isUsable(e: *const Engine, r: *Resource, top: *const Page) bool {
 fn keyFor(e: *Engine, page: *const Page, url: []const u8, is_own: bool) Allocator.Error![]const u8 {
     const a = e.scratch.allocator();
     if (is_own) return std.fmt.allocPrint(a, "{d} {s}", .{ page.id, url });
-    const top = topOf(page);
+    const top = contexts.topOf(page);
     if (try topSiteOf(a, page)) |site| return std.fmt.allocPrint(a, "{s} {s} {s}", .{ site, try siteOf(a, page) orelse "-", url });
     return std.fmt.allocPrint(a, "#{d} {s}", .{ top.id, url });
 }
 
 pub fn fetch(e: *Engine, options: net.Request, waiter: Waiter, use_cache: bool) Allocator.Error!*Resource {
-    const top = topOf(waiter.page);
+    const top = contexts.topOf(waiter.page);
     const worker = try workers.handlerFor(e, options, waiter.page);
     const controller = if (waiter.page.context) |x| x.controller else 0;
     const is_asked = controller != 0 and workers.isRemote(options.url);

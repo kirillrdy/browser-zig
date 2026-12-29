@@ -149,19 +149,11 @@ pub fn fill(c: *Canvas, rect: Rect, color: Color) void {
         return;
     }
     const factor: u32 = 256 - (source >> 24);
-    const src_v: @Vector(4, u32) = @splat(source);
-    const fac_v: @Vector(4, u32) = @splat(factor);
-    const mask_rb: @Vector(4, u32) = @splat(0x00FF00FF);
-    const mask_ag: @Vector(4, u32) = @splat(0xFF00FF00);
     for (@intCast(r.top)..@intCast(r.bottom)) |y| {
         const row = c.pixels[y * c.width ..][left..right];
         var i: usize = 0;
         while (i + 4 <= row.len) : (i += 4) {
-            const ptr: *align(1) @Vector(4, u32) = @ptrCast(&row[i]);
-            const under = ptr.*;
-            const rb = ((under & mask_rb) * fac_v >> @splat(8)) & mask_rb;
-            const ag = (((under >> @splat(8)) & mask_rb) * fac_v) & mask_ag;
-            ptr.* = src_v + (rb | ag);
+            row[i..][0..4].* = @as(Four, @splat(source)) + scaleFour(row[i..][0..4].*, @splat(factor));
         }
         for (row[i..]) |*p| p.* = source + scale(p.*, factor);
     }
@@ -230,6 +222,21 @@ fn scale(pixel: u32, factor: u32) u32 {
     return rb | ag;
 }
 
+const Four = @Vector(4, u32);
+
+inline fn blendFour(under: Four, color: Four, coverage: Four) Four {
+    const source = scaleFour(color, coverage + @as(Four, @splat(1)));
+    return source + scaleFour(under, @as(Four, @splat(256)) - (source >> @splat(24)));
+}
+
+inline fn scaleFour(pixels: Four, factors: Four) Four {
+    const low: Four = @splat(0x00FF00FF);
+    const high: Four = @splat(0xFF00FF00);
+    const rb = (pixels & low) * factors >> @splat(8) & low;
+    const ag = (pixels >> @splat(8) & low) * factors & high;
+    return rb | ag;
+}
+
 pub fn drawMask(c: *Canvas, mask: Mask, x: i32, y: i32, color: Color, table: ?*const [256]u8) void {
     const left = x +| mask.left;
     const top = y +| mask.top;
@@ -245,158 +252,66 @@ pub fn drawMask(c: *Canvas, mask: Mask, x: i32, y: i32, color: Color, table: ?*c
     const interpolated = mask.paired.len > 0 and color.a == 255 and packed_color != 0xFF000000;
     const src_col: usize = @intCast(r.left - left);
     const dst_col: usize = @intCast(r.left);
-    if (!interpolated and table == null and color.a == 255) {
-        const v8: @Vector(8, u32) = @splat(packed_color);
-        const mask_rb: @Vector(4, u32) = @splat(0x00FF00FF);
-        const mask_ag: @Vector(4, u32) = @splat(0xFF00FF00);
-        const src_rb_base: @Vector(4, u32) = @splat(packed_color & 0x00FF00FF);
-        const src_ag_base: @Vector(4, u32) = @splat((packed_color >> 8) & 0x00FF00FF);
-        const one4: @Vector(4, u32) = @splat(1);
-        const c256: @Vector(4, u32) = @splat(256);
-        const zero4: @Vector(4, u32) = @splat(0);
-        const c255: @Vector(4, u32) = @splat(255);
-        const full4: @Vector(4, u32) = @splat(packed_color);
-        var row = r.top;
-        while (row < r.bottom) : (row += 1) {
-            const start = @as(usize, @intCast(row - top)) * mask.width + src_col;
-            const source = mask.coverage[start..][0..len];
-            const target = c.pixels[@as(usize, @intCast(row)) * c.width + dst_col ..][0..len];
-            var i: usize = 0;
-            while (i + 16 <= len) : (i += 16) {
-                const v: @Vector(16, u8) = source[i..][0..16].*;
-                if (@reduce(.Or, v) == 0) continue;
-                if (@reduce(.And, v) == 255) {
-                    @as(*align(1) @Vector(8, u32), @ptrCast(&target[i])).* = v8;
-                    @as(*align(1) @Vector(8, u32), @ptrCast(&target[i + 8])).* = v8;
-                    continue;
-                }
-                inline for (0..4) |chunk| {
-                    const off = i + chunk * 4;
-                    const cv8: @Vector(4, u8) = source[off..][0..4].*;
-                    if (@reduce(.Or, cv8) != 0) {
-                        const cov: @Vector(4, u32) = cv8;
-                        const dst_ptr: *align(1) @Vector(4, u32) = @ptrCast(&target[off]);
-                        if (@reduce(.And, cv8) == 255) {
-                            dst_ptr.* = full4;
-                        } else {
-                            const cov1 = cov + one4;
-                            const s_rb = ((src_rb_base * cov1) >> @splat(8)) & mask_rb;
-                            const s_ag = (src_ag_base * cov1) & mask_ag;
-                            const scaled_src = s_rb | s_ag;
-                            const fac = c256 - (scaled_src >> @splat(24));
-                            const under = dst_ptr.*;
-                            const d_rb = ((under & mask_rb) * fac >> @splat(8)) & mask_rb;
-                            const d_ag = (((under >> @splat(8)) & mask_rb) * fac) & mask_ag;
-                            const blended = @select(u32, cov == c255, full4, scaled_src + (d_rb | d_ag));
-                            dst_ptr.* = @select(u32, cov != zero4, blended, under);
-                        }
-                    }
-                }
-            }
-            for (source[i..], target[i..]) |cov, *p| {
-                if (cov == 0) continue;
-                p.* = if (cov == 255) packed_color else blend(p.*, packed_color, cov);
-            }
-        }
-        return;
-    }
-    if (!interpolated and table != null) {
-        const tbl = table.?;
-        const opaque_full = color.a == 255 and tbl[255] == 255;
-        const mask_rb: @Vector(4, u32) = @splat(0x00FF00FF);
-        const mask_ag: @Vector(4, u32) = @splat(0xFF00FF00);
-        const src_rb_base: @Vector(4, u32) = @splat(packed_color & 0x00FF00FF);
-        const src_ag_base: @Vector(4, u32) = @splat((packed_color >> 8) & 0x00FF00FF);
-        const one4: @Vector(4, u32) = @splat(1);
-        const c256: @Vector(4, u32) = @splat(256);
-        const zero4: @Vector(4, u32) = @splat(0);
-        var row = r.top;
-        while (row < r.bottom) : (row += 1) {
-            const start = @as(usize, @intCast(row - top)) * mask.width + src_col;
-            const source = mask.coverage[start..][0..len];
-            const target = c.pixels[@as(usize, @intCast(row)) * c.width + dst_col ..][0..len];
-            var i: usize = 0;
-            while (i + 4 <= len) : (i += 4) {
-                const cv8: @Vector(4, u8) = source[i..][0..4].*;
-                if (@reduce(.Or, cv8) == 0) continue;
-                const mapped: @Vector(4, u32) = .{ tbl[source[i]], tbl[source[i + 1]], tbl[source[i + 2]], tbl[source[i + 3]] };
-                const cov1 = mapped + one4;
-                const s_rb = ((src_rb_base * cov1) >> @splat(8)) & mask_rb;
-                const s_ag = (src_ag_base * cov1) & mask_ag;
-                const scaled_src = s_rb | s_ag;
-                const fac = c256 - (scaled_src >> @splat(24));
-                const dst_ptr: *align(1) @Vector(4, u32) = @ptrCast(&target[i]);
-                const under = dst_ptr.*;
-                const d_rb = ((under & mask_rb) * fac >> @splat(8)) & mask_rb;
-                const d_ag = (((under >> @splat(8)) & mask_rb) * fac) & mask_ag;
-                const raw_nz: @Vector(4, u32) = cv8;
-                dst_ptr.* = @select(u32, raw_nz != zero4, scaled_src + (d_rb | d_ag), under);
-            }
-            for (source[i..], target[i..]) |cov, *p| {
-                if (cov == 0) continue;
-                if (opaque_full and cov == 255) {
-                    p.* = packed_color;
-                } else {
-                    p.* = blend(p.*, packed_color, tbl[cov]);
-                }
-            }
-        }
-        return;
-    }
-    if (!interpolated and table == null) {
-        const factor: u32 = 256 - (packed_color >> 24);
-        const src_v: @Vector(4, u32) = @splat(packed_color);
-        const fac_v: @Vector(4, u32) = @splat(factor);
-        const mask_rb: @Vector(4, u32) = @splat(0x00FF00FF);
-        const mask_ag: @Vector(4, u32) = @splat(0xFF00FF00);
-        var row = r.top;
-        while (row < r.bottom) : (row += 1) {
-            const start = @as(usize, @intCast(row - top)) * mask.width + src_col;
-            const source = mask.coverage[start..][0..len];
-            const target = c.pixels[@as(usize, @intCast(row)) * c.width + dst_col ..][0..len];
-            var i: usize = 0;
-            while (i + 16 <= len) : (i += 16) {
-                const v: @Vector(16, u8) = source[i..][0..16].*;
-                if (@reduce(.Or, v) == 0) continue;
-                if (@reduce(.And, v) == 255) {
-                    inline for (0..4) |chunk| {
-                        const under: @Vector(4, u32) = target[i + chunk * 4 ..][0..4].*;
-                        const rb = ((under & mask_rb) * fac_v >> @splat(8)) & mask_rb;
-                        const ag = (((under >> @splat(8)) & mask_rb) * fac_v) & mask_ag;
-                        target[i + chunk * 4 ..][0..4].* = src_v + (rb | ag);
-                    }
-                    continue;
-                }
-                for (source[i..][0..16], target[i..][0..16]) |cov, *p| {
-                    if (cov == 0) continue;
-                    p.* = if (cov == 255) packed_color + scale(p.*, factor) else blend(p.*, packed_color, cov);
-                }
-            }
-            for (source[i..], target[i..]) |cov, *p| {
-                if (cov == 0) continue;
-                p.* = if (cov == 255) packed_color + scale(p.*, factor) else blend(p.*, packed_color, cov);
-            }
-        }
-        return;
-    }
     var row = r.top;
     while (row < r.bottom) : (row += 1) {
         const start = @as(usize, @intCast(row - top)) * mask.width + src_col;
         const source = mask.coverage[start..][0..len];
         const target = c.pixels[@as(usize, @intCast(row)) * c.width + dst_col ..][0..len];
-        const paired = mask.paired[start..][0..len];
-        for (source, target, paired) |coverage, *p, is_paired| {
-            if (coverage == 0) continue;
-            if (coverage == 255 and table == null) {
-                p.* = packed_color;
-                continue;
-            }
-            if (is_paired) {
-                p.* = interpolate(p.*, packed_color, coverage);
-                continue;
-            }
-            p.* = blend(p.*, packed_color, if (table) |t| t[coverage] else coverage);
+        if (interpolated) {
+            blendPaired(target, source, mask.paired[start..][0..len], packed_color, table);
+        } else if (table) |t| {
+            blendMapped(target, source, packed_color, t);
+        } else blendSpan(target, source, packed_color);
+    }
+}
+
+fn blendSpan(target: []u32, source: []const u8, color: u32) void {
+    const colors: Four = @splat(color);
+    const rest: Four = @splat(256 - (color >> 24));
+    const is_opaque = color >> 24 == 255;
+    var i: usize = 0;
+    while (i + 16 <= target.len) : (i += 16) {
+        const all: @Vector(16, u8) = source[i..][0..16].*;
+        if (@reduce(.Or, all) == 0) continue;
+        const is_full = @reduce(.And, all) == 255;
+        inline for (0..4) |chunk| {
+            const pixels = target[i + chunk * 4 ..][0..4];
+            const coverage: @Vector(4, u8) = source[i + chunk * 4 ..][0..4].*;
+            if (is_full) {
+                pixels.* = if (is_opaque) colors else colors + scaleFour(pixels.*, rest);
+            } else if (@reduce(.Or, coverage) != 0) pixels.* = blendFour(pixels.*, colors, coverage);
         }
+    }
+    for (source[i..], target[i..]) |coverage, *p| {
+        if (coverage == 0) continue;
+        p.* = if (is_opaque and coverage == 255) color else blend(p.*, color, coverage);
+    }
+}
+
+fn blendMapped(target: []u32, source: []const u8, color: u32, table: *const [256]u8) void {
+    var i: usize = 0;
+    while (i + 4 <= target.len) : (i += 4) {
+        const coverage: @Vector(4, u8) = source[i..][0..4].*;
+        if (@reduce(.Or, coverage) == 0) continue;
+        const mapped: Four = .{ table[source[i]], table[source[i + 1]], table[source[i + 2]], table[source[i + 3]] };
+        const pixels = target[i..][0..4];
+        const under: Four = pixels.*;
+        pixels.* = @select(u32, coverage != @as(@Vector(4, u8), @splat(0)), blendFour(under, @splat(color), mapped), under);
+    }
+    for (source[i..], target[i..]) |coverage, *p| {
+        if (coverage != 0) p.* = blend(p.*, color, table[coverage]);
+    }
+}
+
+fn blendPaired(target: []u32, source: []const u8, paired: []const bool, color: u32, table: ?*const [256]u8) void {
+    for (source, target, paired) |coverage, *p, is_paired| {
+        if (coverage == 0) continue;
+        p.* = if (coverage == 255 and table == null)
+            color
+        else if (is_paired)
+            interpolate(p.*, color, coverage)
+        else
+            blend(p.*, color, if (table) |t| t[coverage] else coverage);
     }
 }
 
@@ -631,25 +546,13 @@ pub fn drawLayer(c: *Canvas, layer: Bitmap, area: [4]f32, alpha: f32) void {
             const row: usize = @intCast(@as(i32, @intCast(py)) - snap(y));
             const start: usize = @intCast(r.left - snap(x));
             const src = layer.pixels[row * layer.width + start ..][0..target.len];
-            const cov1: @Vector(4, u32) = @splat(@as(u32, coverage) + 1);
-            const mask_rb: @Vector(4, u32) = @splat(0x00FF00FF);
-            const mask_ag: @Vector(4, u32) = @splat(0xFF00FF00);
-            const c256: @Vector(4, u32) = @splat(256);
-            const zero4: @Vector(4, u32) = @splat(0);
             var i: usize = 0;
             while (i + 4 <= target.len) : (i += 4) {
-                const sv = @as(*align(1) const @Vector(4, u32), @ptrCast(&src[i])).*;
-                const sa = sv >> @splat(24);
-                if (@reduce(.Or, sa) == 0) continue;
-                const s_rb = ((sv & mask_rb) * cov1 >> @splat(8)) & mask_rb;
-                const s_ag = (((sv >> @splat(8)) & mask_rb) * cov1) & mask_ag;
-                const scaled_src = s_rb | s_ag;
-                const fac = c256 - (scaled_src >> @splat(24));
-                const dst_ptr: *align(1) @Vector(4, u32) = @ptrCast(&target[i]);
-                const under = dst_ptr.*;
-                const d_rb = ((under & mask_rb) * fac >> @splat(8)) & mask_rb;
-                const d_ag = (((under >> @splat(8)) & mask_rb) * fac) & mask_ag;
-                dst_ptr.* = @select(u32, sa != zero4, scaled_src + (d_rb | d_ag), under);
+                const pixels: Four = src[i..][0..4].*;
+                const opacity = pixels >> @splat(24);
+                if (@reduce(.Or, opacity) == 0) continue;
+                const under: Four = target[i..][0..4].*;
+                target[i..][0..4].* = @select(u32, opacity != @as(Four, @splat(0)), blendFour(under, pixels, @splat(coverage)), under);
             }
             for (target[i..], src[i..]) |*p, source| if (source >> 24 != 0) {
                 p.* = blend(p.*, source, coverage);
@@ -851,27 +754,11 @@ pub fn fillShadow(c: *Canvas, area: [4]f32, hole: Rect, deviation: f32, color: C
 fn blendShadowSpan(row: []u32, columns: []const f32, source: u32, down: f32) void {
     const down_v: @Vector(4, f32) = @splat(down);
     const half_v: @Vector(4, f32) = @splat(0.5);
-    const mask_rb: @Vector(4, u32) = @splat(0x00FF00FF);
-    const mask_ag: @Vector(4, u32) = @splat(0xFF00FF00);
-    const src_rb_base: @Vector(4, u32) = @splat(source & 0x00FF00FF);
-    const src_ag_base: @Vector(4, u32) = @splat((source >> 8) & 0x00FF00FF);
-    const one_v: @Vector(4, u32) = @splat(1);
-    const c256_v: @Vector(4, u32) = @splat(256);
-    const zero_v: @Vector(4, u32) = @splat(0);
     var i: usize = 0;
     while (i + 4 <= row.len) : (i += 4) {
         const amounts = down_v * columns[i..][0..4].*;
         if (!@reduce(.Or, amounts >= half_v)) continue;
-        const cov: @Vector(4, u32) = @intFromFloat(@round(amounts));
-        const cov1 = cov + one_v;
-        const s_rb = ((src_rb_base * cov1) >> @splat(8)) & mask_rb;
-        const s_ag = (src_ag_base * cov1) & mask_ag;
-        const scaled_src = s_rb | s_ag;
-        const fac = c256_v - (scaled_src >> @splat(24));
-        const under = @as(*align(1) const @Vector(4, u32), @ptrCast(&row[i])).*;
-        const d_rb = ((under & mask_rb) * fac >> @splat(8)) & mask_rb;
-        const d_ag = (((under >> @splat(8)) & mask_rb) * fac) & mask_ag;
-        @as(*align(1) @Vector(4, u32), @ptrCast(&row[i])).* = @select(u32, cov != zero_v, scaled_src + (d_rb | d_ag), under);
+        row[i..][0..4].* = blendFour(row[i..][0..4].*, @splat(source), @intFromFloat(@round(amounts)));
     }
     for (row[i..], columns[i..]) |*p, v| {
         const amount = down * v;

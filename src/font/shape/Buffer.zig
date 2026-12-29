@@ -139,10 +139,6 @@ pub const Info = struct {
         return i.character.category == .Cf and i.character.high & non_joiner != 0;
     }
 
-    pub fn isSelector(i: *const Info) bool {
-        return i.character.category == .Cf and i.character.high & selector != 0;
-    }
-
     pub fn setSelector(i: *Info, is_selector: bool) void {
         i.setCategory(if (is_selector) .Cf else .Mn);
         if (is_selector) i.character.high = selector;
@@ -388,16 +384,6 @@ pub fn removeIgnorables(b: *Buffer) void {
 pub fn reverse(b: *Buffer) void {
     std.mem.reverse(Info, b.info.items);
     if (b.positions.items.len == b.len()) std.mem.reverse(Position, b.positions.items);
-}
-
-pub fn reverseClusters(b: *Buffer) void {
-    var start: usize = 0;
-    const info = b.info.items;
-    for (0..info.len) |i| if (i + 1 == info.len or info[i + 1].cluster != info[i].cluster) {
-        std.mem.reverse(Info, info[start .. i + 1]);
-        start = i + 1;
-    };
-    std.mem.reverse(Info, info);
 }
 
 pub fn reverseGraphemes(b: *Buffer) void {

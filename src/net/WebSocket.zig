@@ -22,7 +22,6 @@ const close_wait_ms = 2000;
 const reply_wait_ms = 60_000;
 const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-pub const code_normal = 1000;
 pub const code_leaving = 1001;
 pub const code_none = 1005;
 pub const code_abnormal = 1006;

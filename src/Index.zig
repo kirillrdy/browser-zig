@@ -15,7 +15,8 @@ lengths: u64 = 0,
 
 const wanted = 8;
 
-const FastStringContext = struct {
+/// Hashes short strings faster than the standard library does.
+pub const FastStringContext = struct {
     pub fn hash(_: FastStringContext, s: []const u8) u64 {
         var h: u64 = 0xcbf29ce484222325;
         for (s) |c| h = (h ^ c) *% 0x100000001b3;
@@ -103,11 +104,6 @@ pub fn find(x: *Index, doc: *dom.Document, name: []const u8, value: []const u8) 
 }
 
 /// Takes a tree that has just become part of the document, or is about to leave it.
-pub fn treeChanged(x: *Index, doc: *dom.Document, root: *Node, by: Change) void {
-    if (!x.is_active or root.scope != .document) return;
-    x.treeChangedConnected(doc, root, by);
-}
-
 pub fn treeChangedConnected(x: *Index, doc: *dom.Document, root: *Node, by: Change) void {
     if (!x.is_active) return;
     var it: ?*Node = root;

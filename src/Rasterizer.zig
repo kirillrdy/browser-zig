@@ -102,7 +102,9 @@ pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Boun
         .cubic => |pts| r.addCubic(pts),
     };
 
-    r.finish(coverage, rule);
+    switch (rule) {
+        inline else => |known| r.finish(coverage, known),
+    }
     return mask;
 }
 
@@ -304,81 +306,48 @@ fn addCubic(r: *Rasterizer, pts: [4]Path.Point) void {
     r.addLine(px, py, p3[0], p3[1]);
 }
 
-inline fn covNonZero(w: f32) u8 {
-    const a = @min(@abs(w), 1.0);
-    return @intFromFloat(a * 255.0 + 0.5);
+inline fn coverageOf(comptime rule: Path.FillRule, winding: f32) u8 {
+    const a = @abs(winding);
+    const inside = switch (rule) {
+        .nonzero => a,
+        .evenodd => blk: {
+            const m = a - 2.0 * @floor(a * 0.5);
+            break :blk if (m > 1.0) 2.0 - m else m;
+        },
+    };
+    return @intFromFloat(@min(inside, 1.0) * 255.0 + 0.5);
 }
 
-inline fn covEvenOdd(w: f32) u8 {
-    const a = @abs(w);
-    const m = a - 2.0 * @floor(a * 0.5);
-    const c = @min(if (m > 1.0) 2.0 - m else m, 1.0);
-    return @intFromFloat(c * 255.0 + 0.5);
-}
-
-fn finish(r: *const Rasterizer, coverage: []u8, rule: Path.FillRule) void {
+fn finish(r: *const Rasterizer, coverage: []u8, comptime rule: Path.FillRule) void {
     const width = r.width;
-    const stride = r.stride;
-    const deltas = r.deltas;
     const zero8: @Vector(8, f32) = @splat(0.0);
-    if (rule == .nonzero) {
-        for (0..r.height) |iy| {
-            const out_row = coverage[iy * width ..][0..width];
-            const span = r.row_spans[iy];
-            if (span[0] >= span[1]) {
-                @memset(out_row, 0);
-                continue;
-            }
-            const start: usize = span[0];
-            const end: usize = @min(width, span[1]);
-            if (start > 0) @memset(out_row[0..start], 0);
-            const drow = deltas[iy * stride ..];
-            var w: f32 = 0.0;
-            var x = start;
-            while (x < end) {
-                if (x + 8 <= end) {
-                    const d8: @Vector(8, f32) = drow[x..][0..8].*;
-                    if (!@reduce(.Or, d8 != zero8)) {
-                        out_row[x..][0..8].* = @splat(covNonZero(w));
-                        x += 8;
-                        continue;
-                    }
-                }
-                w += drow[x];
-                out_row[x] = covNonZero(w);
-                x += 1;
-            }
-            if (end < width) @memset(out_row[end..width], covNonZero(w));
+    for (0..r.height) |iy| {
+        const out_row = coverage[iy * width ..][0..width];
+        const span = r.row_spans[iy];
+        if (span[0] >= span[1]) {
+            @memset(out_row, 0);
+            continue;
         }
-    } else {
-        for (0..r.height) |iy| {
-            const out_row = coverage[iy * width ..][0..width];
-            const span = r.row_spans[iy];
-            if (span[0] >= span[1]) {
-                @memset(out_row, 0);
-                continue;
-            }
-            const start: usize = span[0];
-            const end: usize = @min(width, span[1]);
-            if (start > 0) @memset(out_row[0..start], 0);
-            const drow = deltas[iy * stride ..];
-            var w: f32 = 0.0;
-            var x = start;
-            while (x < end) {
-                if (x + 8 <= end) {
-                    const d8: @Vector(8, f32) = drow[x..][0..8].*;
-                    if (!@reduce(.Or, d8 != zero8)) {
-                        out_row[x..][0..8].* = @splat(covEvenOdd(w));
-                        x += 8;
-                        continue;
-                    }
+        const start: usize = span[0];
+        const end: usize = @min(width, span[1]);
+        if (start > 0) @memset(out_row[0..start], 0);
+        const drow = r.deltas[iy * r.stride ..];
+        var w: f32 = 0.0;
+        var x = start;
+        while (x < end) {
+            if (x + 8 <= end) {
+                const d8: @Vector(8, f32) = drow[x..][0..8].*;
+                if (!@reduce(.Or, d8 != zero8)) {
+                    out_row[x..][0..8].* = @splat(coverageOf(rule, w));
+                    x += 8;
+                    continue;
                 }
-                w += drow[x];
-                out_row[x] = covEvenOdd(w);
-                x += 1;
             }
-            if (end < width) @memset(out_row[end..width], covEvenOdd(w));
+            w += drow[x];
+            out_row[x] = coverageOf(rule, w);
+            x += 1;
         }
+        if (end < width) @memset(out_row[end..width], coverageOf(rule, w));
     }
 }
 

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("../dom.zig");
+const Index = @import("../Index.zig");
 const Page = @import("../Page.zig");
 const loading = @import("loading.zig");
 const geometry = @import("geometry.zig");
@@ -419,23 +420,31 @@ pub fn firstMatch(top: *Node, list: []const selector.Selector) ?*Node {
     if (simpleKind(list)) |s| if (s == .id) {
         if (top.data == .document) return elementById(top.document, s.id);
     };
-    if (list.len == 1 and top.data == .document) {
-        const context: selector.Context = .{ .anchor = top };
-        for (list[0].compounds[0].parts) |*part| {
-            const name, const value = switch (part.*) {
-                .class => |v| .{ "class", v },
-                .attribute => |a| if (a.op == .equals and !a.ignore_case) .{ a.name, a.value } else continue,
-                else => continue,
-            };
-            switch (top.document.index.find(top.document, name, value)) {
-                .unknown => continue,
-                .none => return null,
-                .only => |n| return if (selector.matchesIn(&list[0], n, context)) n else null,
-            }
-        }
+    switch (findIndexed(top, list, .{ .anchor = top })) {
+        .unknown => {},
+        .none => return null,
+        .only => |n| return n,
     }
     var search: selector.Search = .init(list, top, .{ .anchor = top, .scope = if (top.isShadowRoot()) top else null });
     return search.next();
+}
+
+/// Answers for a whole document from its index, where that is certain.
+fn findIndexed(top: *Node, list: []const selector.Selector, context: selector.Context) Index.Answer {
+    if (list.len != 1 or top.data != .document) return .unknown;
+    for (list[0].compounds[0].parts) |*part| {
+        const name, const value = switch (part.*) {
+            .class => |v| .{ "class", v },
+            .attribute => |a| if (a.op == .equals and !a.ignore_case) .{ a.name, a.value } else continue,
+            else => continue,
+        };
+        switch (top.document.index.find(top.document, name, value)) {
+            .unknown => continue,
+            .none => return .none,
+            .only => |n| return if (selector.matchesIn(&list[0], n, context)) .{ .only = n } else .none,
+        }
+    }
+    return .unknown;
 }
 
 pub fn elementById(doc: *dom.Document, id: []const u8) ?*Node {
@@ -458,25 +467,10 @@ fn querySelectorAll(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisNode(vm, c);
     const list = try parseSelector(vm, try b.argString(vm, c, 0));
     const context: selector.Context = .{ .anchor = n, .scope = if (n.isShadowRoot()) n else null };
-    if (list.len == 1 and n.data == .document) {
-        for (list[0].compounds[0].parts) |*part| {
-            const name, const value = switch (part.*) {
-                .class => |v| .{ "class", v },
-                .attribute => |a| if (a.op == .equals and !a.ignore_case) .{ a.name, a.value } else continue,
-                else => continue,
-            };
-            switch (n.document.index.find(n.document, name, value)) {
-                .unknown => continue,
-                .none => return collections.static(b.pageOfNode(n), &.{}),
-                .only => |only| {
-                    if (selector.matchesIn(&list[0], only, context)) {
-                        const single = [1]*Node{only};
-                        return collections.static(b.pageOfNode(n), &single);
-                    }
-                    return collections.static(b.pageOfNode(n), &.{});
-                },
-            }
-        }
+    switch (findIndexed(n, list, context)) {
+        .unknown => {},
+        .none => return collections.static(b.pageOfNode(n), &.{}),
+        .only => |only| return collections.static(b.pageOfNode(n), &.{only}),
     }
     var out: std.ArrayList(*Node) = .empty;
     const a = b.scratch(vm);

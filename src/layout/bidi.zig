@@ -19,10 +19,6 @@ pub const Char = struct {
         return .{ .code = code, .class = class, .original = class };
     }
 
-    pub fn ofClass(class: Class) Char {
-        return .{ .class = class, .original = class };
-    }
-
     pub fn isRemoved(c: *const Char) bool {
         return switch (c.original) {
             .LRE, .RLE, .LRO, .RLO, .PDF, .BN => true,

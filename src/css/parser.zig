@@ -268,30 +268,15 @@ pub fn scanTo(text: []const u8, start: usize, stops: []const u8) usize {
     var depth: usize = 0;
     const s0: u8 = if (stops.len > 0) stops[0] else 0;
     const s1: u8 = if (stops.len > 1) stops[1] else s0;
-    if (stops.len <= 2) {
-        while (i < text.len) : (i += 1) {
-            const c = text[i];
-            if (depth == 0 and (c == s0 or c == s1)) return i;
-            switch (c) {
-                '\\' => i += 1,
-                '"', '\'' => {
-                    i += 1;
-                    while (i < text.len and text[i] != c and text[i] != '\n') : (i += 1) {
-                        if (text[i] == '\\') i += 1;
-                    }
-                },
-                '(', '[', '{' => depth += 1,
-                ')', ']', '}' => depth -|= 1,
-                else => {},
-            }
-        }
-        return text.len;
+    const is_short = stops.len <= 2;
+    var stop_table: [256]bool = undefined;
+    if (!is_short) {
+        stop_table = @splat(false);
+        for (stops) |s| stop_table[s] = true;
     }
-    var stop_table: [256]bool = @splat(false);
-    for (stops) |s| stop_table[s] = true;
     while (i < text.len) : (i += 1) {
         const c = text[i];
-        if (depth == 0 and stop_table[c]) return i;
+        if (depth == 0 and (if (is_short) c == s0 or c == s1 else stop_table[c])) return i;
         switch (c) {
             '\\' => i += 1,
             '"', '\'' => {
