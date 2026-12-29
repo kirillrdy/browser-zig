@@ -146,6 +146,50 @@ pub fn looseEquals(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
     return @intFromBool(vm.looseEquals(frame.registers[x], frame.registers[y]) catch |err| return fail(vm, err));
 }
 
+pub fn inOp(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
+    const i = frame.code.instructions[index];
+    const target = frame.registers[i.c];
+    if (!target.isObject()) return fail(vm, vm.throwType("Cannot use 'in' operator to search for a key in a non-object", .{}));
+    const key = vm.toKey(frame.registers[i.b]) catch |err| return fail(vm, err);
+    const has = vm.hasProperty(target.asObject(), key) catch |err| return fail(vm, err);
+    return @backingInt(Value.boolean(has));
+}
+
+pub fn instanceOf(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
+    const i = frame.code.instructions[index];
+    const ok = vm.instanceOf(frame.registers[i.b], frame.registers[i.c]) catch |err| return fail(vm, err);
+    return @backingInt(Value.boolean(ok));
+}
+
+pub fn copyProperties(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
+    const i = frame.code.instructions[index];
+    const excluded: []const Value = if (i.x == 1) frame.registers[i.c..][0..frame.code.instructions[index + 1].a] else &.{};
+    interpreter.copyProperties(vm, frame.registers[i.a].asObject(), frame.registers[i.b], excluded) catch |err| return fail(vm, err);
+    return 0;
+}
+
+pub fn createRest(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
+    const i = frame.code.instructions[index];
+    const o = vm.newArray(if (frame.arguments.len > i.b) frame.arguments[i.b..] else &.{}) catch |err| return fail(vm, err);
+    return @backingInt(Value.object(o));
+}
+
+pub fn createArguments(vm: *Vm, frame: *Vm.Frame, _: u32) callconv(.c) u64 {
+    const o = interpreter.createArguments(vm, frame) catch |err| return fail(vm, err);
+    return @backingInt(Value.object(o));
+}
+
+pub fn arraySpread(vm: *Vm, frame: *Vm.Frame, index: u32) callconv(.c) u64 {
+    const i = frame.code.instructions[index];
+    const Context = struct { vm: *Vm, o: *object.Object };
+    vm.iterate(frame.registers[i.b], Context{ .vm = vm, .o = frame.registers[i.a].asObject() }, struct {
+        fn each(c: Context, v: Value) Vm.Error!void {
+            try c.o.push(&c.vm.heap, v);
+        }
+    }.each) catch |err| return fail(vm, err);
+    return 0;
+}
+
 pub fn truthy(v: Value) callconv(.c) u64 {
     return @intFromBool(v.truthy());
 }
@@ -187,11 +231,109 @@ pub fn call(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(.c) u64
     return 0;
 }
 
-pub fn construct(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(.c) u64 {
+pub fn callNativeGetter(vm: *Vm, frame: *Vm.Frame, index: u32, getter: *object.Object, receiver: Value) callconv(.c) u64 {
+    frame.pc = index + 1;
+    vm.checkNative() catch |err| return fail(vm, err);
+    const n = getter.cell(function.Native);
+    const saved = vm.realm;
+    vm.realm = n.realm;
+    const v = n.function(vm, &.{ .this = receiver, .args = &.{}, .callee = getter });
+    vm.realm = saved;
+    return give(vm, v);
+}
+
+pub fn callJsGetter(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize, getter: *object.Object, receiver: Value) callconv(.c) u64 {
+    frame.pc = index + 1;
+    const code = getter.cell(bytecode.Closure).code;
+    if (code.call_entry != 0 and code.isPlain()) {
+        vm.pushFrame(getter, receiver, .undefined, &.{}, false) catch |err| return fail(vm, err);
+        vm.frames[vm.depth - 1].destination = frame.code.instructions[index].a;
+        frame.return_address = back;
+        vm.jit.target = jit.entry(code, 0);
+        return entered_getter;
+    }
+    return give(vm, vm.call(.object(getter), receiver, &.{}));
+}
+
+pub fn callNativeSetter(vm: *Vm, frame: *Vm.Frame, index: u32, setter: *object.Object, receiver: Value, value: Value) callconv(.c) u64 {
+    frame.pc = index + 1;
+    vm.checkNative() catch |err| return fail(vm, err);
+    const n = setter.cell(function.Native);
+    const saved = vm.realm;
+    vm.realm = n.realm;
+    const args = [1]Value{value};
+    _ = n.function(vm, &.{ .this = receiver, .args = &args, .callee = setter }) catch |err| {
+        vm.realm = saved;
+        return fail(vm, err);
+    };
+    vm.realm = saved;
+    return 0;
+}
+
+pub fn callNative(vm: *Vm, frame: *Vm.Frame, index: u32, callee: *object.Object, args_base: [*]const Value, argc: usize) callconv(.c) u64 {
+    frame.pc = index + 1;
+    vm.checkNative() catch |err| return fail(vm, err);
+    const n = callee.cell(function.Native);
+    const saved = vm.realm;
+    vm.realm = n.realm;
+    const v = n.function(vm, &.{ .this = args_base[0], .args = args_base[1..][0..argc], .callee = callee });
+    vm.realm = saved;
+    return give(vm, v);
+}
+
+pub fn callNativeApply(vm: *Vm, frame: *Vm.Frame, index: u32, callee: *object.Object, args_ptr: [*]const Value, argc: usize) callconv(.c) u64 {
+    frame.pc = index + 1;
+    vm.checkNative() catch |err| return fail(vm, err);
+    const i = frame.code.instructions[index];
+    const this_val = if (i.c >= 1) frame.registers[i.b + 2] else Value.undefined;
+    var buf: [16]Value = undefined;
+    if (argc > 0) @memcpy(buf[0..argc], args_ptr[0..argc]);
+    const n = callee.cell(function.Native);
+    const saved = vm.realm;
+    vm.realm = n.realm;
+    const v = n.function(vm, &.{ .this = this_val, .args = buf[0..argc], .callee = callee });
+    vm.realm = saved;
+    return give(vm, v);
+}
+
+pub fn construct(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize, site_ptr: usize) callconv(.c) u64 {
     const i = frame.code.instructions[index];
     const entered = interpreter.beginConstruct(vm, frame, i) catch |err| return fail(vm, err);
     frame.return_address = back;
-    if (entered) return pushed(vm);
+    if (entered) {
+        const next = &vm.frames[vm.depth - 1];
+        const entry = pushed(vm);
+        if (site_ptr != 0 and entry > 1 and next.is_construct and next.this.isObject() and next.callee.class == .function) {
+            const c = next.callee.cell(bytecode.Closure);
+            if (!c.code.is_derived and c.code.construct_entry != 0) {
+                if (next.callee.shape.find(vm.name(.prototype))) |e| {
+                    if (!e.flags.accessor and e.slot < object.Object.inline_count) {
+                        const proto_val = next.callee.inline_slots[e.slot];
+                        if (proto_val.isObject()) {
+                            const proto = proto_val.asObject();
+                            if (proto.child_shape == next.this.asObject().shape) {
+                                const site: *jit.ConstructSite = @ptrFromInt(site_ptr);
+                                site.* = .{
+                                    .callee = next.callee,
+                                    .callee_shape = next.callee.shape,
+                                    .expected_proto = proto_val,
+                                    .instance_shape = next.this.asObject().shape,
+                                    .closure = c,
+                                    .code = c.code,
+                                    .realm = c.realm,
+                                    .upvalue_table = c.upvalues().ptr,
+                                    .entry = c.code.construct_entry,
+                                    .register_count = c.code.register_count,
+                                    .proto_offset = @offsetOf(object.Object, "inline_slots") + @as(usize, e.slot) * 8,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return entry;
+    }
     vm.jit.result = frame.registers[i.a];
     return 0;
 }

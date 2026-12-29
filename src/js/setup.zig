@@ -67,7 +67,11 @@ pub fn newRealm(vm: *Vm) Error!*Realm {
         };
         const o = try vm.newObjectWith(r.get(parent), class);
         switch (which) {
-            .string_prototype => o.data = .{ .value = vm.name(.empty) },
+            .string_prototype => {
+                o.data = .{ .value = vm.name(.empty) };
+                // Strings look here without having a shape that says so, and what is remembered of it must not outlive a change.
+                o.is_prototype = true;
+            },
             .number_prototype => o.data = .{ .value = .int(0) },
             .boolean_prototype => o.data = .{ .value = .false },
             else => {},

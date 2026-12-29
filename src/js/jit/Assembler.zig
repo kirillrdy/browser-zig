@@ -258,6 +258,10 @@ pub fn multiply(a: *Assembler, size: Size, d: Reg, s: Reg) Error!void {
     try a.withRegister(size, null, &.{ 0x0F, 0xAF }, n(d), n(s));
 }
 
+pub fn bitScanForward(a: *Assembler, size: Size, d: Reg, s: Reg) Error!void {
+    try a.withRegister(size, null, &.{ 0x0F, 0xBC }, n(d), n(s));
+}
+
 pub fn divideUnsigned(a: *Assembler, s: Reg) Error!void {
     try a.withRegister(.dword, null, &.{0xF7}, 6, n(s));
 }

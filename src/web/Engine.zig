@@ -308,6 +308,7 @@ fn createWith(gpa: Allocator, io: Io, client: *net.Pool, lib: *Library, wake: ?s
     vm.host = .{
         .context = e,
         .trace = traceAll,
+        .after_mark = forgetDeadWrappers,
         .unhandled_rejection = rejected,
         .import = importModule,
         .import_meta = importMeta,
@@ -443,6 +444,26 @@ fn traceAll(context: *anyopaque, h: *Heap) void {
         h.markOptional(r.*.module);
     }
     h.markOptional(e.prelude);
+}
+
+fn forgetDeadWrappers(context: *anyopaque) void {
+    const e: *Engine = @ptrCast(@alignCast(context));
+    const bind = @import("bind.zig");
+    for (e.pages.items) |page| {
+        var i: usize = 0;
+        while (i < page.wrappers.items.len) {
+            const o = page.wrappers.items[i];
+            if (Heap.isMarked(o)) {
+                i += 1;
+            } else if ((o.class == .platform or o.class == .host) and o.data.host.class == &bind.node_class) {
+                const node: *@import("../dom.zig").Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+                if (node.wrapper == @as(?*anyopaque, o)) node.wrapper = null;
+                _ = page.wrappers.swapRemove(i);
+            } else {
+                _ = page.wrappers.swapRemove(i);
+            }
+        }
+    }
 }
 
 pub const Notice = struct { page: *Page, node: *@import("../dom.zig").Node, text: []const u8 };

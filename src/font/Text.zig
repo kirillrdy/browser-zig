@@ -452,6 +452,45 @@ pub const GlyphIterator = struct {
     at: usize = 0,
     tail: u21 = 0,
 
+    pub fn advancePlain(it: *GlyphIterator, limit: usize) Error!?f32 {
+        if (it.at < it.run.len or it.pos >= limit) return null;
+        if (it.latin == null) {
+            it.latin = try .of(it.lib, &it.style);
+            it.scale = it.style.face.advanceScale(it.style.size);
+        }
+        if (it.pos >= it.plain_end) {
+            if (it.text[it.pos] < 0x20) return null;
+            const is_plain = !it.style.is_rtl and if (it.style.web) |w| w.is_plain else true;
+            if (!is_plain) return null;
+            it.plain_end = it.plainEnd();
+        }
+        const end = @min(limit, it.plain_end);
+        if (it.pos >= end) return null;
+        const l = it.latin.?;
+        const scale = it.scale;
+        const spacing = it.style.letter_spacing;
+        var x = it.x;
+        var letter = it.letter;
+        var pos = it.pos;
+        var lead: f32 = 0;
+        const start = pos;
+        while (pos < end) : (pos += 1) {
+            const c = it.text[pos];
+            if (letter != 0) {
+                const k = l.kerning[letter][c];
+                const dx = (if (k != Latin.unknown) @as(f32, @floatFromInt(k)) else try l.kern(it.lib, letter, c)) * scale;
+                x += dx;
+                if (pos == start) lead = dx;
+            }
+            x += spacing + l.advance[c] * scale;
+            letter = c;
+        }
+        it.x = x;
+        it.letter = letter;
+        it.pos = pos;
+        return lead;
+    }
+
     pub fn next(it: *GlyphIterator) Error!?Library.Glyph {
         while (true) {
             if (it.at < it.run.len) return try it.nextShaped();

@@ -439,7 +439,16 @@ pub const Glyph = struct {
 
 pub const GlyphIterator = Text.GlyphIterator;
 
-pub fn decode(text: []const u8, pos: *usize) u21 {
+pub inline fn decode(text: []const u8, pos: *usize) u21 {
+    const first = text[pos.*];
+    if (first < 0x80) {
+        pos.* += 1;
+        return first;
+    }
+    return decodeSlow(text, pos);
+}
+
+fn decodeSlow(text: []const u8, pos: *usize) u21 {
     const rest = text[pos.*..];
     const len = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
     if (len != 0 and len <= rest.len) {
@@ -454,6 +463,7 @@ pub fn decode(text: []const u8, pos: *usize) u21 {
 
 pub fn textWidth(lib: *Library, style: TextStyle, text: []const u8) Allocator.Error!f32 {
     var it: GlyphIterator = .{ .lib = lib, .style = style, .text = text };
+    _ = try it.advancePlain(text.len);
     while (try it.next()) |_| {}
     return it.x;
 }

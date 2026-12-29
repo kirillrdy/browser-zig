@@ -45,6 +45,7 @@ const Candidate = struct {
     layer: *const u16 = &unlayered,
     container: ?*const parser.Container = null,
     ancestors: Filter,
+    trivial_head: bool = false,
 };
 
 const unlayered: u16 = std.math.maxInt(u16);
@@ -89,7 +90,18 @@ fn ancestorsOf(s: *const selector.Selector) Filter {
     return out;
 }
 
-const Bucket = std.StringHashMapUnmanaged(std.ArrayList(Candidate));
+const FastStringContext = struct {
+    pub fn hash(_: FastStringContext, s: []const u8) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        for (s) |c| h = (h ^ c) *% 0x100000001b3;
+        return h ^ (h >> 32);
+    }
+    pub fn eql(_: FastStringContext, a: []const u8, b: []const u8) bool {
+        return a.len == b.len and (a.ptr == b.ptr or std.mem.eql(u8, a, b));
+    }
+};
+
+const Bucket = std.HashMapUnmanaged([]const u8, std.ArrayList(Candidate), FastStringContext, 80);
 
 const Invalidation = packed struct {
     self: bool = false,
@@ -119,6 +131,8 @@ pub const RuleSet = struct {
     parents: std.ArrayList(PositionRule) = .empty,
     states: std.ArrayList(StateRule) = .empty,
     states_above: std.ArrayList(StateRule) = .empty,
+    has_sibling_rules: bool = false,
+    has_has: bool = false,
 };
 
 const StateRule = struct {
@@ -141,7 +155,7 @@ const Applied = struct {
     key: u128,
 };
 
-const Memo = struct { parent: *const Style, pseudo: selector.PseudoElement, matched: []const Matched, style: *const Style };
+const Memo = struct { parent: *const Style, pseudo: selector.PseudoElement, own: ?[]const u8, matched: []const Matched, style: *const Style };
 
 arena: Allocator,
 rules_arena: Allocator,
@@ -276,17 +290,20 @@ fn addSheet(c: *Cascade, rules: *RuleSet, sheet: *const parser.Stylesheet, origi
                 .host => is_host = true,
                 else => {},
             };
+            var placed = candidate;
             const list = if (is_host)
                 &rules.host
-            else if (id) |k|
-                (try rules.by_id.getOrPutValue(a, k, .empty)).value_ptr
-            else if (class) |k|
-                (try rules.by_class.getOrPutValue(a, k, .empty)).value_ptr
-            else if (tag) |k|
-                (try rules.by_type.getOrPutValue(a, k, .empty)).value_ptr
-            else
-                &rules.universal;
-            try list.append(a, candidate);
+            else if (id) |k| blk: {
+                placed.trivial_head = s.compounds[0].parts.len == 1;
+                break :blk (try rules.by_id.getOrPutValue(a, k, .empty)).value_ptr;
+            } else if (class) |k| blk: {
+                placed.trivial_head = s.compounds[0].parts.len == 1;
+                break :blk (try rules.by_class.getOrPutValue(a, k, .empty)).value_ptr;
+            } else if (tag) |k| blk: {
+                placed.trivial_head = s.compounds[0].parts.len == 1;
+                break :blk (try rules.by_type.getOrPutValue(a, k, .empty)).value_ptr;
+            } else &rules.universal;
+            try list.append(a, placed);
         }
     }
 }
@@ -298,6 +315,7 @@ fn recordFeatures(a: Allocator, rules: *RuleSet, s: *const selector.Selector) Al
         if (i > 0) switch (s.compounds[i - 1].combinator) {
             .child, .descendant => effect = .{ .descendants = true, .siblings = effect.siblings },
             .adjacent, .sibling => {
+                rules.has_sibling_rules = true;
                 try rules.positions.append(a, .{ .compound = &s.compounds[i - 1], .effect = effect });
                 effect = .{ .siblings = true, .descendants = effect.descendants };
             },
@@ -314,12 +332,16 @@ fn recordPart(a: Allocator, rules: *RuleSet, part: *const selector.Simple, compo
         .not, .is => |list| try recordList(a, rules, list, compound, effect),
         .host => |maybe| if (maybe) |list| try recordList(a, rules, list, compound, .{ .self = true, .descendants = true }),
         .has => |list| {
+            rules.has_has = true;
             const all: Invalidation = .{ .self = true, .descendants = true, .siblings = true };
             try rules.positions.append(a, .{ .compound = null, .effect = all });
             try rules.parents.append(a, .{ .compound = null, .effect = .{ .self = true } });
             for (list) |*s| for (s.compounds) |*inner| for (inner.parts) |*p| try recordPart(a, rules, p, null, all);
         },
-        .nth => try rules.positions.append(a, .{ .compound = compound, .effect = effect }),
+        .nth => |nth| {
+            if (nth.a != 0 or nth.b != 1 or nth.of_type) rules.has_sibling_rules = true;
+            try rules.positions.append(a, .{ .compound = compound, .effect = effect });
+        },
         .empty => try rules.parents.append(a, .{ .compound = compound, .effect = effect }),
         .state, .custom_state, .checked, .disabled, .enabled => try rules.states.append(a, .{
             .compound = compound,
@@ -347,7 +369,10 @@ fn recordList(a: Allocator, rules: *RuleSet, list: []const selector.Selector, co
         const alone = s.compounds.len == 1;
         const reach: Invalidation = if (alone) effect else .{ .self = true, .descendants = true, .siblings = true };
         for (s.compounds[0 .. s.compounds.len - 1]) |*inner| switch (inner.combinator) {
-            .adjacent, .sibling => try rules.positions.append(a, .{ .compound = null, .effect = reach }),
+            .adjacent, .sibling => {
+                rules.has_sibling_rules = true;
+                try rules.positions.append(a, .{ .compound = null, .effect = reach });
+            },
             .child, .descendant => {},
         };
         for (s.compounds) |*inner| for (inner.parts) |*p| try recordPart(a, rules, p, if (alone) compound else null, reach);
@@ -506,7 +531,9 @@ pub fn restyle(c: *Cascade, root: *Node) Allocator.Error!void {
     const initial = try c.arena.create(Style);
     initial.* = .{ .fonts = c.fallback.fonts };
     var child = root.first_child;
-    while (child) |n| : (child = n.next) if (n.data == .element) try c.element(n, c.rootParent(initial), if (root.dirty.subtree) .all else .none, true, @splat(0));
+    while (child) |n| : (child = n.next) if (n.data == .element) {
+        _ = try c.element(n, c.rootParent(initial), if (root.dirty.subtree) .all else .none, true, @splat(0), null, null);
+    };
     c.filter = everything;
     root.dirty.child = false;
     root.dirty.subtree = false;
@@ -602,16 +629,52 @@ fn samePseudo(a: ?*const Style, b: ?*const Style) bool {
 
 const Force = enum { none, inherited, all };
 
-fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root: bool, filter: Filter) Allocator.Error!void {
+fn canShareSibling(c: *const Cascade, node: *const Node, prev: *const Node) bool {
+    if (c.provider != null or c.has_auto_direction) return false;
+    if (c.document_rules.has_sibling_rules or c.user_agent.has_sibling_rules) return false;
+    if (c.document_rules.has_has or c.user_agent.has_has) return false;
+    if (node.shadow != null or prev.shadow != null) return false;
+    if (node.state != null or prev.state != null) return false;
+    if ((node.first_child == null) != (prev.first_child == null)) return false;
+    if (node.prevElement() == null or node.nextElement() == null) return false;
+    if (prev.prevElement() == null or prev.nextElement() == null) return false;
+    const e1 = node.element().?;
+    const e2 = prev.element().?;
+    if (e1.tag != e2.tag or e1.namespace != e2.namespace) return false;
+    if (e1.tag == .unknown and !std.mem.eql(u8, e1.name, e2.name)) return false;
+    const a1 = e1.attributes.items;
+    const a2 = e2.attributes.items;
+    if (a1.len != a2.len or a1.len > 2) return false;
+    for (a1, a2) |x, y| {
+        if (!std.mem.eql(u8, x.name, y.name)) return false;
+        if (x.name.len == 2 and x.name[0] == 'i' and x.name[1] == 'd') return false;
+        if (!std.mem.eql(u8, x.value, y.value)) return false;
+    }
+    const doc = node.document;
+    inline for (.{ doc.hovered, doc.active, doc.focused, doc.target }) |special| {
+        if (special) |s| if (s == node or s == prev or node.contains(s) or prev.contains(s)) return false;
+    }
+    return true;
+}
+
+fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root: bool, filter: Filter, sibling: ?*const Node, sibling_computed: ?*const Computed) Allocator.Error!*const Computed {
     const old = c.previousStyle(node);
     var computed = old;
     var all = force == .all or node.dirty.subtree or old == null;
     var descend = false;
     if (all or force == .inherited or node.dirty.style) {
         const previous_root = c.root_font_size;
-        c.filter = filter;
-        const new = try c.computeAll(node, parent, is_root);
-        c.filter = everything;
+        const new = if (!is_root and sibling != null and sibling_computed != null and c.canShareSibling(node, sibling.?)) blk: {
+            const shared = sibling_computed.?;
+            node.computed = shared;
+            node.style_generation = c.generation;
+            break :blk shared;
+        } else blk: {
+            c.filter = filter;
+            const res = try c.computeAll(node, parent, is_root);
+            c.filter = everything;
+            break :blk res;
+        };
         if (is_root and previous_root != c.root_font_size) all = true;
         if (old) |o| {
             if (sameStyle(o.style, new.style)) {
@@ -643,16 +706,24 @@ fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root
     if (style.display == .none) {
         if (all or descend) node.dirty.subtree = true;
         node.dirty.child = false;
-        return;
+        return computed.?;
     }
     if (all or descend or node.dirty.child) {
         var it = node.flatChildren();
         const inner = filter | filterOf(node);
-        while (it.next()) |n| if (n.data == .element) try c.element(n, style, if (all) .all else if (descend) .inherited else .none, false, inner);
+        const child_force: Force = if (all) .all else if (descend) .inherited else .none;
+        var prev_node: ?*const Node = null;
+        var prev_computed: ?*const Computed = null;
+        while (it.next()) |n| if (n.data == .element) {
+            const res = try c.element(n, style, child_force, false, inner, prev_node, prev_computed);
+            prev_node = n;
+            prev_computed = res;
+        };
     }
     node.dirty.child = false;
     node.dirty.subtree = false;
     node.dirty.positions = false;
+    return computed.?;
 }
 
 pub fn markLayout(node: *Node) void {
@@ -703,7 +774,7 @@ fn compute(c: *Cascade, node: *Node, pseudo: selector.PseudoElement, parent: *co
     const reads_attributes = pseudo != .none and for (matched) |m| {
         if (readsAttribute(m.candidate.declarations)) break true;
     } else false;
-    const sharable = hints.len == 0 and own == null and !is_root and !reads_attributes;
+    const sharable = hints.len == 0 and !is_root and !reads_attributes;
     var hash: u64 = 0;
     if (sharable) {
         hash = @intFromPtr(parent) +% @backingInt(pseudo);
@@ -711,13 +782,26 @@ fn compute(c: *Cascade, node: *Node, pseudo: selector.PseudoElement, parent: *co
             hash = (hash ^ @intFromPtr(m.candidate)) *% 0x9E37_79B9_7F4A_7C15;
             hash ^= hash >> 32;
         }
-        if (c.memo.get(hash)) |memo| if (memo.parent == parent and memo.pseudo == pseudo and sameMatches(memo.matched, matched)) return memo.style;
+        if (own) |text| {
+            hash ^= std.hash.Wyhash.hash(0x517cc1b727220a95, text);
+            hash ^= hash >> 32;
+        }
+        if (c.memo.get(hash)) |memo| if (memo.parent == parent and memo.pseudo == pseudo and sameOptionalText(memo.own, own) and sameMatches(memo.matched, matched)) return memo.style;
     }
     c.applied.clearRetainingCapacity();
     for (matched) |m| try c.addDeclarations(m.candidate.declarations, m.candidate.origin, m.inner, m.candidate.layer.*, m.candidate.selector.specificity, m.candidate.order);
     if (hints.len > 0) try c.addDeclarations(hints, .hint, false, unlayered, .{}, 0);
     if (own) |text| try c.addDeclarations(try parser.parseDeclarations(c.arena, text), .inline_style, false, unlayered, .{}, 0);
-    std.sort.block(Applied, c.applied.items, {}, struct {
+    if (c.applied.items.len <= 24) {
+        const items = c.applied.items;
+        var i: usize = 1;
+        while (i < items.len) : (i += 1) {
+            const key = items[i];
+            var j = i;
+            while (j > 0 and items[j - 1].key > key.key) : (j -= 1) items[j] = items[j - 1];
+            items[j] = key;
+        }
+    } else std.sort.block(Applied, c.applied.items, {}, struct {
         fn lessThan(_: void, a: Applied, b: Applied) bool {
             return a.key < b.key;
         }
@@ -727,8 +811,13 @@ fn compute(c: *Cascade, node: *Node, pseudo: selector.PseudoElement, parent: *co
         finish(node, style, is_root);
         if (c.previousStyle(node)) |old| shareValues(style, old.style);
     }
-    if (sharable) try c.memo.put(c.arena, hash, .{ .parent = parent, .pseudo = pseudo, .matched = try c.arena.dupe(Matched, matched), .style = style });
+    if (sharable) try c.memo.put(c.arena, hash, .{ .parent = parent, .pseudo = pseudo, .own = if (own) |text| try c.arena.dupe(u8, text) else null, .matched = try c.arena.dupe(Matched, matched), .style = style });
     return style;
+}
+
+fn sameOptionalText(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 fn previousStyle(c: *const Cascade, node: *const Node) ?*const Computed {
@@ -755,22 +844,32 @@ fn sameMatches(a: []const Matched, b: []const Matched) bool {
 
 fn collectScope(c: *Cascade, scope: Scope, node: *Node) Allocator.Error!void {
     const rules = scope.rules;
-    if (rules.by_id.count() > 0) if (node.attr("id")) |id| if (rules.by_id.get(id)) |list| {
-        for (list.items) |*x| try c.consider(x, node, scope.context, scope.inner);
-    };
-    if (rules.by_class.count() > 0) if (node.attr("class")) |class| {
-        var it = std.mem.tokenizeAny(u8, class, " \t\r\n\x0c");
-        while (it.next()) |name| if (rules.by_class.get(name)) |list| {
-            for (list.items) |*x| try c.consider(x, node, scope.context, scope.inner);
-        };
-    };
-    if (rules.by_type.get(node.element().?.name)) |list| for (list.items) |*x| try c.consider(x, node, scope.context, scope.inner);
+    const e = node.element().?;
+    const want_id = rules.by_id.count() > 0;
+    const want_class = rules.by_class.count() > 0;
+    if (want_id or want_class) {
+        for (e.attributes.items) |a| {
+            if (want_id and a.name.len == 2 and a.name[0] == 'i' and a.name[1] == 'd') {
+                if (rules.by_id.get(a.value)) |list| for (list.items) |*x| try c.consider(x, node, scope.context, scope.inner);
+            } else if (want_class and a.name.len == 5 and std.mem.eql(u8, a.name, "class")) {
+                var it = std.mem.tokenizeAny(u8, a.value, " \t\r\n\x0c");
+                while (it.next()) |name| if (rules.by_class.get(name)) |list| {
+                    for (list.items) |*x| try c.consider(x, node, scope.context, scope.inner);
+                };
+            }
+        }
+    }
+    if (rules.by_type.get(e.name)) |list| for (list.items) |*x| try c.consider(x, node, scope.context, scope.inner);
     for (rules.universal.items) |*x| try c.consider(x, node, scope.context, scope.inner);
 }
 
 fn consider(c: *Cascade, candidate: *const Candidate, node: *const Node, context: selector.Context, inner: bool) Allocator.Error!void {
     if (@reduce(.Or, candidate.ancestors & ~c.filter) != 0) return;
-    if (!selector.matchesIn(candidate.selector, node, context)) return;
+    if (candidate.trivial_head) {
+        if (!selector.matchesRest(candidate.selector, node, context)) return;
+    } else {
+        if (!selector.matchesIn(candidate.selector, node, context)) return;
+    }
     if (candidate.container) |q| if (!c.containerMatches(q, if (candidate.selector.pseudo_element == .none) node.flatParent() else node)) return;
     try c.matched.getPtr(candidate.selector.pseudo_element).append(c.arena, .{ .candidate = candidate, .inner = inner });
 }
@@ -854,7 +953,7 @@ fn apply(c: *Cascade, node: *const Node, parent: *const Style, is_root: bool) Al
     };
     for (c.applied.items) |m| if (m.declaration.property == .direction) {
         const value = m.declaration.value;
-        const known = if (std.mem.find(u8, value, "var(") != null) (try css.substitute(c.arena, value, style.custom, 0)) orelse "unset" else value;
+        const known = if (m.declaration.has_var) (try css.substitute(c.arena, value, style.custom, 0)) orelse "unset" else value;
         try ctx.apply(.direction, parser.trim(known));
     };
     inline for (.{ true, false }) |font_pass| {
@@ -864,7 +963,7 @@ fn apply(c: *Cascade, node: *const Node, parent: *const Style, is_root: bool) Al
             const is_font = d.property == .font_size or d.property == .font;
             if (font_pass and !is_font) continue;
             ctx.font_pass = font_pass;
-            var value = if (std.mem.find(u8, d.value, "var(") != null)
+            var value = if (d.has_var)
                 (try css.substitute(c.arena, d.value, style.custom, 0)) orelse "unset"
             else
                 d.value;

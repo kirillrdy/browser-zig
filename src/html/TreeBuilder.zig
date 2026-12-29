@@ -320,7 +320,7 @@ fn inBody(b: *TreeBuilder, token: Tokenizer.Token) Allocator.Error!void {
 
 fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Error!void {
     if (b.inForeign()) return b.foreignStartTag(token);
-    const tag: Tag = .fromName(token.name);
+    const tag = token.tag;
     switch (tag) {
         .svg => {
             try b.reconstructFormatting();
@@ -335,6 +335,7 @@ fn bodyStartTag(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Erro
         .image => {
             var img = token;
             img.name = "img";
+            img.tag = .img;
             return b.bodyStartTag(img);
         },
         .head, .frameset, .frame => return,
@@ -570,7 +571,7 @@ fn insertText(b: *TreeBuilder, text: []const u8) Allocator.Error!void {
 }
 
 fn insertElement(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Error!*Node {
-    const node = try b.doc.createElement(token.name);
+    const node = try b.doc.createElementWithTag(token.name, token.tag);
     node.data.element.attributes = token.attributes;
     if (b.stack.items.len >= max_depth) _ = b.stack.pop();
     b.insertNode(node);
@@ -580,7 +581,7 @@ fn insertElement(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Err
 }
 
 fn insertNamed(b: *TreeBuilder, name: []const u8) Allocator.Error!*Node {
-    return b.insertElement(.{ .name = name, .attributes = .empty, .self_closing = false });
+    return b.insertElement(.{ .name = name, .tag = .fromName(name), .attributes = .empty, .self_closing = false });
 }
 
 fn insertVoid(b: *TreeBuilder, token: Tokenizer.Token.StartTag) Allocator.Error!void {

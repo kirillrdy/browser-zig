@@ -23,6 +23,22 @@ fn traceNode(o: *Object, h: *Heap) void {
     const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
     const page: *Page = @ptrCast(@alignCast(node.document.page orelse return));
     if (page.window) |w| h.markCell(w);
+    if (!node.isConnected()) {
+        var p = node.parent;
+        while (p) |anc| : (p = anc.parent) if (anc.wrapper) |w| {
+            h.markCell(w);
+            break;
+        };
+        var it = node.first_child;
+        while (it) |child| {
+            if (child.wrapper) |w| {
+                h.markCell(w);
+                it = child.followingSkippingChildren(node);
+            } else {
+                it = child.following(node);
+            }
+        }
+    }
 }
 
 fn traceWindow(o: *Object, h: *Heap) void {

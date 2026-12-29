@@ -9,7 +9,8 @@ const Profile = @import("Profile.zig");
 const Page = @import("Page.zig");
 const css = @import("css/style.zig");
 const dom = @import("dom.zig");
-const Painter = @import("paint.zig").Painter;
+const paint_mod = @import("paint.zig");
+const Painter = paint_mod.Painter;
 const keys = @import("keys.zig");
 const net = @import("net.zig");
 const wayland = @import("wayland.zig");
@@ -42,6 +43,10 @@ collect_at: ?i64 = null,
 title: std.ArrayList(u8) = .empty,
 needs_paint: bool = true,
 content: u32 = 0,
+top_content: u32 = 1,
+chrome_content: u32 = 1,
+last_thumb: ?[2]f32 = null,
+frame_record: ?paint_mod.FrameRecord = null,
 video_area: Canvas.Rect = .empty,
 quit: bool = false,
 save_cookies_at: f64 = 0,
@@ -234,19 +239,49 @@ pub fn step(b: *Browser) !void {
     try b.engine.turn();
     try b.follow();
     if (b.quit) return;
-    if (b.page()) |p| if (p.needs_paint and p.loader.canRender()) {
-        b.needs_paint = true;
-    };
+    const page_dirty = if (b.page()) |p| p.needs_paint and p.loader.canRender() else false;
     const has_new_frame = if (b.page()) |p| p.has_new_frame else false;
-    if (b.needs_paint or has_new_frame) if (try b.window.acquire()) |buffer| {
-        if (b.needs_paint) b.content +%= 1;
+    if (b.needs_paint or page_dirty or has_new_frame) if (try b.window.acquire()) |buffer| {
         const everything: Canvas.Rect = .{ .left = 0, .top = 0, .right = @intCast(buffer.width), .bottom = @intCast(buffer.height) };
-        const area = if (buffer.content == b.content) b.video_area else everything;
+        const thumb_now = b.thumb();
+        const thumb_changed = !std.meta.eql(thumb_now, b.last_thumb);
+        const status_shown = b.hovered_link.items.len > 0 or (if (b.current()) |t| t.core.next != null else false);
+        const has_overlay = b.menu_shown != null or b.engine.liveNotice() != null or (if (b.current()) |t| t.input.menu != null or t.clearing != .no else false);
+        const is_frame_only = !b.needs_paint and page_dirty and !has_overlay and !status_shown and !thumb_changed and
+            (if (b.page()) |p| p.frame_only and p.dirty_frame != null else false);
+        if (b.needs_paint or thumb_changed or status_shown or has_overlay) {
+            b.chrome_content +%= 1;
+            b.last_thumb = thumb_now;
+        }
+        if (b.needs_paint or (page_dirty and !is_frame_only)) {
+            b.top_content +%= 1;
+            b.frame_record = null;
+        }
+        if (b.needs_paint or page_dirty) b.content +%= 1;
+        const fast_iframe = is_frame_only and
+            buffer.top_content == b.top_content and
+            buffer.chrome_content == b.chrome_content and
+            (if (b.frame_record) |rec| rec.page == b.page().?.dirty_frame.? else false);
+        const area = if (fast_iframe)
+            b.frame_record.?.clip.intersect(everything)
+        else if (buffer.content == b.content)
+            b.video_area
+        else
+            everything;
         b.needs_paint = false;
-        if (b.page()) |p| p.has_new_frame = false;
+        if (b.page()) |p| {
+            p.has_new_frame = false;
+            p.needs_paint = false;
+            p.frame_only = false;
+            p.dirty_frame = null;
+        }
         if (!area.isEmpty()) {
-            try b.paint(buffer, area);
+            try b.paint(buffer, area, fast_iframe);
             buffer.content = b.content;
+            if (!fast_iframe and std.meta.eql(area, everything)) {
+                buffer.top_content = b.top_content;
+                buffer.chrome_content = b.chrome_content;
+            }
             try b.window.present(buffer, area);
         }
     };
@@ -770,9 +805,9 @@ fn singleLine(gpa: Allocator, text: []const u8) ![]u8 {
     return line.toOwnedSlice(gpa);
 }
 
-fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
+fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect, iframe_only: bool) !void {
     var canvas: Canvas = .init(buffer.pixels(), buffer.width, buffer.height);
-    b.video_area = .empty;
+    if (!iframe_only) b.video_area = .empty;
     const ui: Ui = .{ .canvas = &canvas, .lib = b.lib, .scale = @floatFromInt(b.window.scale) };
     const width: f32 = @floatFromInt(b.window.width);
     const height: f32 = @floatFromInt(b.window.height);
@@ -783,6 +818,29 @@ fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
         if (shown.loader.canRender()) try shown.ensureLayout();
         shown.needs_paint = false;
         const factor = ui.scale * t.zoom;
+        if (iframe_only) {
+            if (b.frame_record) |rec| if (!rec.has_radius and !rec.after_overlap and rec.page.loader.canRender() and rec.page.tree.root != null) {
+                const child = rec.page;
+                try child.ensureLayout();
+                canvas.clip = rec.clip.intersect(canvas.clip);
+                canvas.tiles = .{ .top = Canvas.snap(rec.origin[1] - child.scroll[1] * factor), .width = @intCast(canvas.width) };
+                defer canvas.tiles = null;
+                if (Painter.backdropColor(child.tree).a != 255) canvas.fill(canvas.clip, rec.under_color);
+                var inner: Painter = .{
+                    .canvas = &canvas,
+                    .lib = b.lib,
+                    .scale = factor,
+                    .x = rec.origin[0] - child.scroll[0] * factor,
+                    .y = rec.origin[1] - child.scroll[1] * factor,
+                    .scroll = child.scroll,
+                    .video_area = &b.video_area,
+                    .stage = b.engine.stage.begin(b.engine.now()),
+                };
+                try inner.contents(child.tree);
+                try inner.selection(child);
+                return;
+            };
+        }
         var painter: Painter = .{
             .canvas = &canvas,
             .lib = b.lib,
@@ -791,14 +849,20 @@ fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
             .y = @round(chrome_height * ui.scale - shown.scroll[1] * factor),
             .scroll = shown.scroll,
             .video_area = &b.video_area,
+            .frame_record = if (iframe_only) null else &b.frame_record,
             .stage = b.engine.stage.begin(b.engine.now()),
         };
         try painter.document(shown.tree);
-        try painter.selection(shown);
+        if (!iframe_only) try painter.selection(shown);
     } else canvas.fill(canvas.clip, .white);
 
-    ui.fill(width - scrollbar_width, chrome_height, scrollbar_width, height, .rgb(0xf0f0f0));
-    if (b.thumb()) |bar| ui.fill(width - scrollbar_width + 2, bar[0], scrollbar_width - 4, bar[1], .rgb(0xa0a0a0));
+    if (iframe_only) return;
+
+    const paint_chrome = buffer.chrome_content != b.chrome_content or !std.meta.eql(everything, Canvas.Rect{ .left = 0, .top = 0, .right = @intCast(buffer.width), .bottom = @intCast(buffer.height) });
+    if (paint_chrome) {
+        ui.fill(width - scrollbar_width, chrome_height, scrollbar_width, height, .rgb(0xf0f0f0));
+        if (b.thumb()) |bar| ui.fill(width - scrollbar_width + 2, bar[0], scrollbar_width - 4, bar[1], .rgb(0xa0a0a0));
+    }
     b.menu_shown = t.input.menu;
     try b.paintMenu(ui);
     try b.paintNotice(ui, width);
@@ -811,12 +875,14 @@ fn paint(b: *Browser, buffer: *wayland.Buffer, everything: Canvas.Rect) !void {
         try ui.text(8, height - 7, status, .rgb(0x333333));
     }
 
-    canvas.clip = everything;
-    if (t.clearing != .no) try b.paintBar(ui, t, width);
-    try b.strip.paint(ui, b.tabs.items, b.active);
-    ui.fill(0, TabStrip.height, width, toolbar_height, .rgb(0xe8e8e8));
-    ui.fill(0, chrome_height - 1, width, 1, .rgb(0xbbbbbb));
-    try b.paintAddress(ui, t, 8, width - 16);
+    if (paint_chrome) {
+        canvas.clip = everything;
+        if (t.clearing != .no) try b.paintBar(ui, t, width);
+        try b.strip.paint(ui, b.tabs.items, b.active);
+        ui.fill(0, TabStrip.height, width, toolbar_height, .rgb(0xe8e8e8));
+        ui.fill(0, chrome_height - 1, width, 1, .rgb(0xbbbbbb));
+        try b.paintAddress(ui, t, 8, width - 16);
+    }
 }
 
 fn paintNotice(b: *Browser, ui: Ui, width: f32) !void {

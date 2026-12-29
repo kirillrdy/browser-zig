@@ -8,6 +8,7 @@ pub const Declaration = struct {
     custom_name: []const u8 = "",
     value: []const u8,
     important: bool = false,
+    has_var: bool = false,
 };
 
 pub const Rule = struct {
@@ -247,11 +248,12 @@ pub fn parseDeclarations(arena: Allocator, text: []const u8) Allocator.Error![]c
                 value = trim(value[0..bang]);
             }
         }
+        const has_var = std.mem.find(u8, value, "var(") != null;
         if (std.mem.startsWith(u8, name, "--")) {
-            try out.append(arena, .{ .property = .custom, .custom_name = name, .value = value, .important = important });
+            try out.append(arena, .{ .property = .custom, .custom_name = name, .value = value, .important = important, .has_var = has_var });
         } else if (value.len > 0) {
             const property = Property.fromName(name) orelse continue;
-            try out.append(arena, .{ .property = property, .value = value, .important = important });
+            try out.append(arena, .{ .property = property, .value = value, .important = important, .has_var = has_var });
         }
     }
     return out.items;
@@ -264,9 +266,32 @@ pub fn trim(text: []const u8) []const u8 {
 pub fn scanTo(text: []const u8, start: usize, stops: []const u8) usize {
     var i = start;
     var depth: usize = 0;
+    const s0: u8 = if (stops.len > 0) stops[0] else 0;
+    const s1: u8 = if (stops.len > 1) stops[1] else s0;
+    if (stops.len <= 2) {
+        while (i < text.len) : (i += 1) {
+            const c = text[i];
+            if (depth == 0 and (c == s0 or c == s1)) return i;
+            switch (c) {
+                '\\' => i += 1,
+                '"', '\'' => {
+                    i += 1;
+                    while (i < text.len and text[i] != c and text[i] != '\n') : (i += 1) {
+                        if (text[i] == '\\') i += 1;
+                    }
+                },
+                '(', '[', '{' => depth += 1,
+                ')', ']', '}' => depth -|= 1,
+                else => {},
+            }
+        }
+        return text.len;
+    }
+    var stop_table: [256]bool = @splat(false);
+    for (stops) |s| stop_table[s] = true;
     while (i < text.len) : (i += 1) {
         const c = text[i];
-        if (depth == 0 and std.mem.findScalar(u8, stops, c) != null) return i;
+        if (depth == 0 and stop_table[c]) return i;
         switch (c) {
             '\\' => i += 1,
             '"', '\'' => {

@@ -66,7 +66,7 @@ regexp_cache: @import("regexp.zig").Cache = .empty,
 regexp_scratch: @import("Pattern.zig").Scratch = .{},
 guarded: std.ArrayList(*const std.ArrayList(Value)) = .empty,
 joining: std.ArrayList(*Object) = .empty,
-lookups: [2048]Lookup = @splat(.{}),
+lookups: [16384]Lookup = @splat(.{}),
 function_shapes: [2]Growth = @splat(.{}),
 result_shape: Growth = .{},
 absent: ?*Object = null,
@@ -75,11 +75,12 @@ global_epochs: u32 = 0,
 wasm: @import("../wasm/store.zig").State,
 jit: native.State = .{},
 
-const Growth = struct { from: ?*Shape = null, to: *Shape = undefined };
+pub const Growth = struct { from: ?*Shape = null, to: *Shape = undefined };
 
 pub const Host = struct {
     context: ?*anyopaque = null,
     trace: ?*const fn (*anyopaque, *Heap) void = null,
+    after_mark: ?*const fn (*anyopaque) void = null,
     unhandled_rejection: ?*const fn (*anyopaque, *Vm, *Object) void = null,
     import: ?*const fn (*anyopaque, *Vm, *Closure, []const u8) Error!Value = null,
     import_meta: ?*const fn (*anyopaque, *Vm, *Module) Error!Value = null,
@@ -291,6 +292,7 @@ pub noinline fn collect(vm: *Vm) void {
     if (h.collecting) return;
     h.collecting = true;
     defer h.collecting = false;
+    h.flushFreeWords();
     h.markAll(&vm.names);
     h.markOptional(vm.absent);
     for (vm.symbols) |s| h.markCell(s);
@@ -331,6 +333,7 @@ pub noinline fn collect(vm: *Vm) void {
     if (vm.host.trace) |f| f(vm.host.context.?, h);
     markNativeStack(h, vm.native_base);
     h.drain();
+    if (vm.host.after_mark) |f| f(vm.host.context.?);
     vm.forgetDead();
     vm.atoms.dropDead();
     h.sweep();
@@ -493,8 +496,10 @@ pub const NativeOptions = struct {
 };
 
 pub fn newNative(vm: *Vm, own_name: Value, f: function.NativeFn, options: NativeOptions) Allocator.Error!*Object {
+    const object_builtins = @import("builtins/object.zig");
     const n = try vm.heap.create(function.Native);
-    n.* = .{ .function = f, .realm = vm.realm, .constructor = options.constructor, .magic = options.magic, .captures = options.captures, .host = options.host };
+    const dispatch: function.Native.Dispatch = if (f == &object_builtins.call) .call_fn else if (f == &object_builtins.apply) .apply_fn else .direct;
+    n.* = .{ .function = f, .realm = vm.realm, .constructor = options.constructor, .dispatch = dispatch, .magic = options.magic, .captures = options.captures, .host = options.host };
     const o = try vm.newCellObject(options.prototype orelse vm.realm.get(.function_prototype), .native_function, n);
     o.callable = true;
     try o.addProperty(&vm.heap, vm.name(.length), .from(options.length), .read_only);
@@ -503,6 +508,12 @@ pub fn newNative(vm: *Vm, own_name: Value, f: function.NativeFn, options: Native
 }
 
 pub fn newClosure(vm: *Vm, code: *Code, frame: *Frame) Allocator.Error!*Object {
+    if (code.upvalues.len == 0) {
+        const c = try vm.heap.create(Closure);
+        c.* = .{ .code = code, .realm = vm.realm, .module = frame.closure.module };
+        if (code.kind == .arrow) c.home = frame.closure.home;
+        return try vm.functionObject(c);
+    }
     const size = code.upvalues.len * @sizeOf(*Upvalue);
     const large = size > Heap.max_cell - @sizeOf(Closure);
     const c = try vm.heap.createWithTail(Closure, if (large) 0 else size);
@@ -510,6 +521,7 @@ pub fn newClosure(vm: *Vm, code: *Code, frame: *Frame) Allocator.Error!*Object {
     if (large) {
         c.owned = try vm.gpa.alloc(*Upvalue, code.upvalues.len);
         c.external = c.owned.?.ptr;
+        vm.heap.registerFinalizer(c);
     }
     const own = frame.closure.upvalues();
     const tail = c.upvalues().ptr;
@@ -862,7 +874,21 @@ pub fn knownGetter(vm: *Vm, o: *Object, key: Value) ?*Object {
 
 pub fn getCached(vm: *Vm, base: Value, cache: *Cache) Error!Value {
     if (!base.isObject()) {
-        if (base.isString() and cache.key == vm.name(.length)) return .from(base.asString().len);
+        if (base.isString()) {
+            if (cache.key == vm.name(.length)) return .from(base.asString().len);
+            if (!cache.key.isInt()) {
+                const sp = vm.realm.get(.string_prototype);
+                const seen = vm.lookup(sp.shape, cache.key);
+                if (seen.shape == sp.shape and seen.key == cache.key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
+                    const holder = seen.holder orelse sp;
+                    const v = holder.slot(seen.place.slot).*;
+                    if (!seen.place.accessor and v != .empty) {
+                        cache.fill(sp.shape, holder, seen.place.slot, vm.heap.prototype_epoch);
+                        return v;
+                    }
+                }
+            }
+        }
         return try vm.get(base, cache.key);
     }
     const o = base.asObject();
@@ -939,7 +965,7 @@ pub const Lookup = struct {
 
     pub const Place = packed struct(u32) { slot: u30, writable: bool = false, accessor: bool = false };
     pub const factor = 0x9E37_79B9_7F4A_7C15;
-    pub const shift = 53;
+    pub const shift = 50;
 };
 
 fn lookup(vm: *Vm, shape: *const object.Shape, key: Value) *Lookup {
@@ -957,11 +983,21 @@ pub fn setCached(vm: *Vm, base: Value, cache: *Cache, value: Value, strict: bool
         } and !cache.key.isInt();
         if (plain) {
             const seen = vm.lookup(o.shape, cache.key);
-            if (seen.shape == o.shape and seen.key == cache.key and seen.holder == null and seen.place.writable and !seen.place.accessor) {
-                cache.next_shape = null;
-                cache.fill(o.shape, null, seen.place.slot, 0);
-                o.slot(seen.place.slot).* = value;
-                return;
+            if (seen.shape == o.shape and seen.key == cache.key) {
+                if (seen.holder == null and seen.place.writable and !seen.place.accessor) {
+                    cache.next_shape = null;
+                    cache.fill(o.shape, null, seen.place.slot, 0);
+                    o.slot(seen.place.slot).* = value;
+                    return;
+                }
+                if (seen.place.accessor and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
+                    const setter = (seen.holder orelse o).slot(seen.place.slot).asCell(Accessor).setter orelse {
+                        if (strict) return vm.throwKey("Cannot assign to read only property '{s}' of object", cache.key);
+                        return;
+                    };
+                    _ = try vm.call(.object(setter), base, &.{value});
+                    return;
+                }
             }
             if (o.shape.find(cache.key)) |e| {
                 if (e.flags.writable and !e.flags.accessor) {
@@ -1011,6 +1047,23 @@ pub fn putNamed(vm: *Vm, o: *Object, text: []const u8, value: Value) Error!void 
 }
 
 pub fn setOn(vm: *Vm, start: *Object, key: Value, value: Value, receiver: Value) Error!bool {
+    if (!key.isInt()) switch (start.class) {
+        .object, .function, .platform => {
+            const seen = vm.lookup(start.shape, key);
+            if (seen.shape == start.shape and seen.key == key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
+                if (seen.place.accessor) {
+                    const setter = (seen.holder orelse start).slot(seen.place.slot).asCell(Accessor).setter orelse return false;
+                    _ = try vm.call(.object(setter), receiver, &.{value});
+                    return true;
+                }
+                if (seen.holder == null and seen.place.writable and receiver.isObject() and receiver.asObject() == start) {
+                    start.slot(seen.place.slot).* = value;
+                    return true;
+                }
+            }
+        },
+        else => {},
+    };
     var it: ?*Object = start;
     var is_plain = !key.isInt() and !start.shape.dictionary;
     while (it) |o| : (it = o.shape.prototype) {
@@ -1039,21 +1092,30 @@ pub fn setOn(vm: *Vm, start: *Object, key: Value, value: Value, receiver: Value)
                 return true;
             }
         }
+        var found_entry: ?*object.Entry = null;
         const p = switch (o.class) {
             .string, .array, .module_namespace, .typed_array => try vm.getOwn(o, key) orelse continue,
             else => blk: {
                 if (key.isInt() and key.asInt() < o.element_count and o.elements[@intCast(key.asInt())] != .empty) break :blk Property{ .flags = .data };
-                break :blk propertyAt(o, o.shape.find(key) orelse continue);
+                found_entry = o.shape.find(key) orelse continue;
+                break :blk propertyAt(o, found_entry.?);
             },
         };
         if (p.flags.accessor) {
+            if (is_plain and found_entry != null) vm.lookup(start.shape, key).* = .{
+                .shape = start.shape,
+                .key = key,
+                .holder = if (o == start) null else o,
+                .epoch = vm.heap.prototype_epoch,
+                .place = .{ .slot = @intCast(found_entry.?.slot), .writable = false, .accessor = true },
+            };
             const setter = p.setter orelse return false;
             _ = try vm.call(.object(setter), receiver, &.{value});
             return true;
         }
         if (!p.flags.writable) return false;
         if (own) {
-            const e = o.shape.find(key) orelse return false;
+            const e = found_entry orelse o.shape.find(key) orelse return false;
             o.slot(e.slot).* = value;
             return true;
         }

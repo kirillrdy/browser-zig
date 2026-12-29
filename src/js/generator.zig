@@ -343,6 +343,9 @@ pub const ForIn = struct {
     index: usize = 0,
     own: usize = 0,
     shape: ?*object.Shape = null,
+    uses_shape: bool = false,
+
+    pub const lazy_finalize = true;
 
     pub fn trace(f: *ForIn, h: *Heap) void {
         h.markOptional(f.shape);
@@ -379,7 +382,10 @@ pub const ForIn = struct {
                 if (key.isSymbol()) continue;
                 const p = try vm.getOwn(x, key) orelse continue;
                 if ((try seen.getOrPut(vm.gpa, key)).found_existing) continue;
-                if (p.flags.enumerable) try f.keys.append(vm.gpa, key);
+                if (p.flags.enumerable) {
+                    if (f.keys.capacity == 0) vm.heap.registerFinalizer(f);
+                    try f.keys.append(vm.gpa, key);
+                }
             }
         }
         return .cell(f);
@@ -399,15 +405,36 @@ pub const ForIn = struct {
             if (!isPlain(p) or p.element_count > 0) return false;
             for (p.shape.entries()) |e| if (e.flags.enumerable and !e.key.isSymbol() and e.key != .empty) return false;
         }
-        try f.keys.ensureTotalCapacityPrecise(vm.gpa, @as(usize, o.element_count) + o.shape.count);
-        for (o.items(), 0..) |v, i| if (v != .empty) f.keys.appendAssumeCapacity(.int(@intCast(i)));
-        for (o.shape.entries()) |e| if (e.flags.enumerable and e.key.isString()) f.keys.appendAssumeCapacity(e.key);
+        if (o.element_count == 0) {
+            f.own = o.shape.count;
+            f.shape = o.shape;
+            f.uses_shape = true;
+            return true;
+        }
+        const cap = @as(usize, o.element_count) + o.shape.count;
+        if (cap > 0) {
+            vm.heap.registerFinalizer(f);
+            try f.keys.ensureTotalCapacityPrecise(vm.gpa, cap);
+            for (o.items(), 0..) |v, i| if (v != .empty) f.keys.appendAssumeCapacity(.int(@intCast(i)));
+            for (o.shape.entries()) |e| if (e.flags.enumerable and e.key.isString()) f.keys.appendAssumeCapacity(e.key);
+        }
         f.own = f.keys.items.len;
         f.shape = o.shape;
         return true;
     }
 
     pub fn nextOwn(f: *ForIn) ?Value {
+        if (f.uses_shape) {
+            const o = f.object orelse return null;
+            if (o.shape != f.shape) return null;
+            const entries = o.shape.entries();
+            while (f.index < f.own) {
+                const e = entries[f.index];
+                f.index += 1;
+                if (e.flags.enumerable and e.key.isString()) return e.key;
+            }
+            return null;
+        }
         if (f.index >= f.own or f.object.?.shape != f.shape) return null;
         const key = f.keys.items[f.index];
         if (!key.isString()) return null;
@@ -416,6 +443,17 @@ pub const ForIn = struct {
     }
 
     pub fn next(f: *ForIn, vm: *Vm) Error!?Value {
+        if (f.uses_shape) {
+            const entries = f.shape.?.entries();
+            while (f.index < f.own) {
+                const e = entries[f.index];
+                f.index += 1;
+                if (!e.flags.enumerable or !e.key.isString()) continue;
+                if (!try vm.hasProperty(f.object.?, e.key)) continue;
+                return e.key;
+            }
+            return null;
+        }
         while (f.index < f.keys.items.len) {
             const key = f.keys.items[f.index];
             f.index += 1;

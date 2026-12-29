@@ -263,6 +263,7 @@ pub const Code = struct {
     heat: u32 = 0,
     native: ?*jit.Native = null,
     call_entry: usize = 0,
+    construct_entry: usize = 0,
 
     pub const Kind = enum { normal, arrow, method, constructor };
 
@@ -296,9 +297,16 @@ pub const Code = struct {
 
     /// The caches do not keep what they refer to alive.
     pub fn forgetDead(c: *Code) void {
-        if (c.native) |n| for (n.sites) |*s| {
-            if (!isLive(s.callee)) s.callee = null;
-        };
+        if (c.native) |n| {
+            for (n.sites) |*s| {
+                if (!isLive(s.callee)) s.callee = null;
+                if (!isLive(s.native_callee)) s.native_callee = null;
+            }
+            for (n.construct_sites) |*s| {
+                if (!isLive(s.callee) or !isLive(s.instance_shape) or !isLive(s.callee_shape)) s.callee = null;
+                if (s.expected_proto.isObject() and !Heap.isMarked(s.expected_proto.asObject())) s.callee = null;
+            }
+        }
         for (c.caches) |*k| {
             if (!isLive(k.quick_shape)) k.quick_shape = null;
             if (k.shape == null and k.holder == null and k.next_shape == null) continue;
@@ -362,6 +370,8 @@ pub const Closure = struct {
     upvalue_count: u32 = 0,
     external: ?[*]*Upvalue = null,
     owned: ?[]*Upvalue = null,
+
+    pub const lazy_finalize = true;
 
     pub fn finalize(c: *Closure, gpa: Allocator) void {
         if (c.owned) |o| gpa.free(o);

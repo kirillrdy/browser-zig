@@ -148,10 +148,14 @@ fn parseInto(vm: *Vm, context: *Node, html: []const u8) Error!*Node {
     const page = b.pageOfNode(context);
     const fragment = try TreeBuilder.parseFragment(context.document, context, try page.arena.allocator().dupe(u8, html));
     var it: ?*Node = fragment;
-    while (it) |n| : (it = n.following(fragment)) if (n.isTag(.script)) {
-        (try n.ensureState()).script_done = true;
-    };
-    try nodes.handlersOf(vm, fragment);
+    while (it) |n| : (it = n.following(fragment)) {
+        if (n.element()) |e| {
+            if (e.tag == .script) (try n.ensureState()).script_done = true;
+            for (e.attributes.items) |a| {
+                if (a.name.len > 2 and a.name[0] == 'o' and a.name[1] == 'n') try events.attributeHandler(vm, n, a.name, a.value);
+            }
+        }
+    }
     return fragment;
 }
 
@@ -209,6 +213,7 @@ fn attachShadow(vm: *Vm, c: *const Call) Error!Value {
     const root = try n.document.createNode(.fragment);
     root.host = n;
     n.shadow = root;
+    if (n.scope != .detached) root.setScope(.shadow);
     const mode = try b.string(vm, try b.member(vm, c.arg(0), "mode"));
     if (std.mem.eql(u8, mode, "closed")) (try root.ensureState()).closed = true;
     if (try b.flag(vm, c.arg(0), "delegatesFocus")) (try root.ensureState()).delegates_focus = true;

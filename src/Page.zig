@@ -115,6 +115,8 @@ needs_rules: bool = true,
 needs_style: bool = true,
 needs_layout: bool = true,
 needs_paint: bool = true,
+frame_only: bool = false,
+dirty_frame: ?*Page = null,
 has_new_frame: bool = false,
 rebuild: bool = true,
 title_changed: bool = false,
@@ -199,6 +201,7 @@ fn createAs(engine: *Engine, parent: ?*Page, frame: ?*Node, viewport: css.Viewpo
     const w = page.realm.global;
     w.class = .platform;
     w.data = .{ .host = .{ .class = &b.window_class, .ptr = page } };
+    page.engine.vm.heap.registerFinalizer(w);
     page.window = w;
     try page.setDocument("about:blank");
     try page.entries.append(gpa, .{ .url = page.url, .state = .null });
@@ -280,7 +283,14 @@ pub fn trace(page: *Page, h: *Heap) void {
     for (page.event_prototypes[0..page.event_count]) |o| h.markCell(o);
     for (page.prototypes[0..page.prototype_count]) |o| h.markCell(o);
     for (page.constructors) |o| h.markOptional(o);
-    for (page.wrappers.items) |o| h.markCell(o);
+    for (page.wrappers.items) |o| {
+        if ((o.class == .platform or o.class == .host) and o.data.host.class == &b.node_class) {
+            const node: *Node = @ptrCast(@alignCast(o.data.host.ptr.?));
+            if ((node.parent != null or node.data == .document) and node.isConnected()) h.markCell(o);
+        } else {
+            h.markCell(o);
+        }
+    }
     for (page.retained.items) |p| h.markOptional(p.window);
     h.markAll(&.{ page.notify_observers, page.prelude, page.geometry_observer });
     var definitions = page.definitions.valueIterator();
@@ -475,6 +485,8 @@ pub fn stateChanged(page: *Page, node: *Node) Error!void {
     try page.cascade.stateChanged(node, null);
     page.needs_style = true;
     page.needs_paint = true;
+    page.frame_only = false;
+    page.dirty_frame = null;
     switch (node.tag() orelse return) {
         .input, .textarea, .select, .option => {
             Cascade.markLayout(node);
@@ -531,6 +543,8 @@ pub fn ensureStyle(page: *Page) Allocator.Error!void {
     try page.cascade.restyle(page.document.root);
     if (page.cascade.changed) page.needs_layout = true;
     page.needs_paint = true;
+    page.frame_only = false;
+    page.dirty_frame = null;
 }
 
 pub fn ensureLayout(page: *Page) Allocator.Error!void {
@@ -588,6 +602,8 @@ fn layOut(page: *Page) Allocator.Error!void {
     });
     if (page.layout_size == 0) page.layout_size = page.layout_arena.queryCapacity();
     page.needs_paint = true;
+    page.frame_only = false;
+    page.dirty_frame = null;
     page.clampScroll();
 }
 
@@ -637,7 +653,16 @@ pub fn updateRendering(page: *Page) Error!void {
     try page.revealTarget();
     var top = page;
     while (top.parent) |p| top = p;
-    if (top != page and page.needs_paint) top.needs_paint = true;
+    if (top != page and page.needs_paint) {
+        if (!top.needs_paint and page.parent == top) {
+            top.dirty_frame = page;
+            top.frame_only = true;
+        } else if (top.frame_only and (page.parent != top or top.dirty_frame != page)) {
+            top.frame_only = false;
+            top.dirty_frame = null;
+        }
+        top.needs_paint = true;
+    }
     if (page.parent != null) page.needs_paint = false;
 }
 
@@ -684,6 +709,8 @@ pub fn scrollTo(page: *Page, x: ?f32, y: ?f32) Error!void {
     page.clampScroll();
     if (std.meta.eql(before, page.scroll)) return;
     page.needs_paint = true;
+    page.frame_only = false;
+    page.dirty_frame = null;
     try page.engine.queue(page, fireScroll);
 }
 
@@ -704,6 +731,8 @@ pub fn scrollElement(page: *Page, node: *Node, x: ?f32, y: ?f32) Error!void {
     for (&state.scroll, wanted, limit) |*v, w, max| v.* = std.math.clamp(w, 0, max);
     if (std.meta.eql(before, state.scroll)) return;
     page.needs_paint = true;
+    page.frame_only = false;
+    page.dirty_frame = null;
     const vm = page.engine.vm;
     const saved = vm.realm;
     vm.realm = page.realm;
@@ -799,6 +828,8 @@ pub fn setFocus(page: *Page, node: ?*Node) Error!void {
 pub fn selectionMoved(page: *Page, r: *range.Range) void {
     if (page.selection != r) return;
     page.needs_paint = true;
+    page.frame_only = false;
+    page.dirty_frame = null;
     if (page.loader.selection_queued) return;
     page.engine.queue(page, fireSelectionChange) catch return;
     page.loader.selection_queued = true;

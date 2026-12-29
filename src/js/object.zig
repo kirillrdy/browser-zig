@@ -32,39 +32,75 @@ pub const Entry = struct { key: Value, slot: u32, flags: Flags };
 
 pub const PropertyTable = struct {
     entries: std.ArrayList(Entry) = .empty,
-    index: std.HashMapUnmanaged(Value, u32, Value.HashContext, 70) = .empty,
+    buckets: []u32 = &.{},
+    live_count: u32 = 0,
 
-    const linear_limit = 8;
+    const linear_limit = 6;
 
     pub fn trace(t: *PropertyTable, h: *Heap) void {
         for (t.entries.items) |e| h.mark(e.key);
-        h.countExternal(t.entries.capacity * @sizeOf(Entry) + t.index.capacity() * 13);
+        h.countExternal(t.entries.capacity * @sizeOf(Entry) + t.buckets.len * @sizeOf(u32));
     }
 
     pub fn finalize(t: *PropertyTable, gpa: Allocator) void {
         t.entries.deinit(gpa);
-        t.index.deinit(gpa);
+        if (t.buckets.len > 0) gpa.free(t.buckets);
+    }
+
+    inline fn bucketHash(key: Value, mask: usize) usize {
+        const x = (@backingInt(key) >> 3) *% 0x9E37_79B9_7F4A_7C15;
+        return @intCast((x >> 32) & mask);
+    }
+
+    fn growBuckets(t: *PropertyTable, gpa: Allocator, min_cap: usize) Allocator.Error!void {
+        var cap: usize = 16;
+        while (cap < min_cap) cap <<= 1;
+        const new_buckets = try gpa.alloc(u32, cap);
+        @memset(new_buckets, 0);
+        const mask = cap - 1;
+        for (t.entries.items, 0..) |e, i| {
+            if (e.key == .empty) continue;
+            var h = bucketHash(e.key, mask);
+            while (new_buckets[h] != 0) h = (h + 1) & mask;
+            new_buckets[h] = @intCast(i + 1);
+        }
+        if (t.buckets.len > 0) gpa.free(t.buckets);
+        t.buckets = new_buckets;
     }
 
     fn append(t: *PropertyTable, h: *Heap, entry: Entry) Allocator.Error!void {
         const n: u32 = @intCast(t.entries.items.len);
         try t.entries.append(h.gpa, entry);
         errdefer _ = t.entries.pop();
+        t.live_count += 1;
         if (n + 1 > linear_limit) {
-            if (t.index.count() == 0) {
-                for (t.entries.items, 0..) |e, i| if (e.key != .empty) try t.index.put(h.gpa, e.key, @intCast(i));
-            } else try t.index.put(h.gpa, entry.key, n);
+            if (t.buckets.len == 0 or (n + 1) * 2 > t.buckets.len) {
+                try t.growBuckets(h.gpa, (n + 1) * 2);
+            } else {
+                const mask = t.buckets.len - 1;
+                var idx = bucketHash(entry.key, mask);
+                while (t.buckets[idx] != 0) idx = (idx + 1) & mask;
+                t.buckets[idx] = n + 1;
+            }
         }
         h.external(@sizeOf(Entry));
     }
 
-    fn find(t: *const PropertyTable, key: Value, count: u32) ?u32 {
-        if (t.index.count() > 0) {
-            const i = t.index.get(key) orelse return null;
-            return if (i < count) i else null;
+    pub inline fn find(t: *const PropertyTable, key: Value, count: u32) ?u32 {
+        const items = t.entries.items;
+        if (t.buckets.len == 0) {
+            for (items[0..count], 0..) |e, i| if (e.key == key) return @intCast(i);
+            return null;
         }
-        for (t.entries.items[0..count], 0..) |e, i| if (e.key == key) return @intCast(i);
-        return null;
+        const mask = t.buckets.len - 1;
+        var h = bucketHash(key, mask);
+        while (true) {
+            const slot = t.buckets[h];
+            if (slot == 0) return null;
+            const idx = slot - 1;
+            if (items[idx].key == key) return if (idx < count) idx else null;
+            h = (h + 1) & mask;
+        }
     }
 };
 
@@ -74,10 +110,11 @@ pub const Shape = struct {
     count: u32 = 0,
     slot_count: u32 = 0,
     dictionary: bool = false,
-    transitions: union(enum) { none, one: Transition, many: *TransitionMap } = .none,
+    transitions: union(enum) { none, few: FewTransitions, many: *TransitionMap } = .none,
 
     const TransitionKey = struct { key: Value, flags: Flags };
     const Transition = struct { key: TransitionKey, shape: *Shape };
+    const FewTransitions = struct { items: [4]Transition, len: u8 };
     const TransitionMap = std.HashMapUnmanaged(TransitionKey, *Shape, TransitionContext, 80);
     const TransitionContext = struct {
         pub fn hash(_: TransitionContext, t: TransitionKey) u64 {
@@ -93,7 +130,7 @@ pub const Shape = struct {
         h.markCell(s.table);
         switch (s.transitions) {
             .none => {},
-            .one => |t| {
+            .few => |*f| for (f.items[0..f.len]) |t| {
                 h.mark(t.key.key);
                 h.markCell(t.shape);
             },
@@ -106,6 +143,8 @@ pub const Shape = struct {
             },
         }
     }
+
+    pub const lazy_finalize = true;
 
     pub fn finalize(s: *Shape, gpa: Allocator) void {
         if (s.transitions == .many) {
@@ -122,7 +161,7 @@ pub const Shape = struct {
         return s;
     }
 
-    pub fn find(s: *const Shape, key: Value) ?*Entry {
+    pub inline fn find(s: *const Shape, key: Value) ?*Entry {
         const i = s.table.find(key, s.count) orelse return null;
         return &s.table.entries.items[i];
     }
@@ -135,7 +174,9 @@ pub const Shape = struct {
         const transition: TransitionKey = .{ .key = key, .flags = flags };
         switch (s.transitions) {
             .none => {},
-            .one => |t| if (std.meta.eql(t.key, transition)) return t.shape,
+            .few => |*f| for (f.items[0..f.len]) |t| {
+                if (t.key.key == key and t.key.flags == flags) return t.shape;
+            },
             .many => |m| if (m.get(transition)) |shape| return shape,
         }
         const entry: Entry = .{ .key = key, .slot = s.slot_count, .flags = flags };
@@ -149,13 +190,23 @@ pub const Shape = struct {
         const next = try h.create(Shape);
         next.* = .{ .prototype = s.prototype, .table = table, .count = s.count + 1, .slot_count = s.slot_count + 1 };
         switch (s.transitions) {
-            .none => s.transitions = .{ .one = .{ .key = transition, .shape = next } },
-            .one => |t| {
-                const map = try h.gpa.create(TransitionMap);
-                map.* = .empty;
-                try map.put(h.gpa, t.key, t.shape);
-                try map.put(h.gpa, transition, next);
-                s.transitions = .{ .many = map };
+            .none => {
+                var items: [4]Transition = undefined;
+                items[0] = .{ .key = transition, .shape = next };
+                s.transitions = .{ .few = .{ .items = items, .len = 1 } };
+            },
+            .few => |*f| {
+                if (f.len < f.items.len) {
+                    f.items[f.len] = .{ .key = transition, .shape = next };
+                    f.len += 1;
+                } else {
+                    const map = try h.gpa.create(TransitionMap);
+                    map.* = .empty;
+                    for (f.items[0..f.len]) |t| try map.put(h.gpa, t.key, t.shape);
+                    try map.put(h.gpa, transition, next);
+                    s.transitions = .{ .many = map };
+                    h.registerFinalizer(s);
+                }
             },
             .many => |m| try m.put(h.gpa, transition, next),
         }
@@ -257,6 +308,7 @@ pub const Object = struct {
     length_writable: bool = true,
     is_html_dda: bool = false,
 
+    pub const lazy_finalize = true;
     pub const inline_count = 4;
 
     pub const Data = union {
@@ -269,6 +321,7 @@ pub const Object = struct {
     pub fn init(h: *Heap, shape: *Shape, class: Class) Allocator.Error!*Object {
         const o = try h.create(Object);
         o.* = .{ .shape = shape, .class = class };
+        if (class == .host or class == .platform) h.registerFinalizer(o);
         return o;
     }
 
@@ -325,6 +378,7 @@ pub const Object = struct {
         const capacity = @max(4, (count - inline_count) + (count - inline_count) / 2);
         const memory = if (o.slot_capacity == 0) try h.pool.alloc(h.gpa, capacity) else try h.pool.realloc(h.gpa, o.slots[0..o.slot_capacity], capacity);
         h.external((memory.len - o.slot_capacity) * 8);
+        if (o.slot_capacity == 0 and o.element_capacity == 0) h.registerFinalizer(o);
         o.slots = memory.ptr;
         o.slot_capacity = @intCast(memory.len);
     }
@@ -363,12 +417,10 @@ pub const Object = struct {
         const table = o.shape.table;
         const i = table.find(key, o.shape.count).?;
         table.entries.items[i].key = .empty;
-        _ = table.index.remove(key);
-        var dead: usize = 0;
+        table.live_count -|= 1;
         if (o.shape.count > 32) {
-            for (table.entries.items) |entry| dead += @intFromBool(entry.key == .empty);
-            if (dead * 2 > o.shape.count) try o.compact(h);
-        } else if (table.index.count() == 0 and o.shape.count > PropertyTable.linear_limit) try o.compact(h);
+            if (table.live_count * 2 < o.shape.count) try o.compact(h);
+        } else if (table.live_count == 0 and o.shape.count > PropertyTable.linear_limit) try o.compact(h);
     }
 
     fn compact(o: *Object, h: *Heap) Allocator.Error!void {
@@ -419,6 +471,7 @@ pub const Object = struct {
         if (capacity > std.math.maxInt(u32)) return error.OutOfMemory;
         const memory = if (o.element_capacity == 0) try h.pool.alloc(h.gpa, capacity) else try h.pool.realloc(h.gpa, o.elements[0..o.element_capacity], capacity);
         h.external((memory.len - o.element_capacity) * 8);
+        if (o.element_capacity == 0 and o.slot_capacity == 0) h.registerFinalizer(o);
         o.elements = memory.ptr;
         o.element_capacity = @intCast(memory.len);
     }

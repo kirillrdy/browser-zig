@@ -206,6 +206,39 @@ pub const Element = struct {
     name: []const u8,
     attributes: std.ArrayList(Attribute) = .empty,
     namespace: Namespace = .html,
+    class_bloom: u64 = 0,
+    class_value: ?[]const u8 = null,
+    class_ready: bool = false,
+
+    pub inline fn classMask(word: []const u8) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        for (word) |c| h = (h ^ c) *% 0x100000001b3;
+        h ^= h >> 29;
+        return (@as(u64, 1) << @truncate(h)) | (@as(u64, 1) << @truncate(h >> 6));
+    }
+
+    pub inline fn ensureClass(e: *Element) void {
+        if (!e.class_ready) e.computeClass();
+    }
+
+    fn computeClass(e: *Element) void {
+        e.class_ready = true;
+        e.class_bloom = 0;
+        e.class_value = null;
+        for (e.attributes.items) |a| {
+            if (a.name.len == 5 and std.mem.eql(u8, a.name, "class")) {
+                e.class_value = a.value;
+                var at: usize = 0;
+                while (at < a.value.len) {
+                    while (at < a.value.len and (a.value[at] == ' ' or (a.value[at] >= '\t' and a.value[at] <= '\r' and a.value[at] != 0x0b))) at += 1;
+                    const start = at;
+                    while (at < a.value.len and !(a.value[at] == ' ' or (a.value[at] >= '\t' and a.value[at] <= '\r' and a.value[at] != 0x0b))) at += 1;
+                    if (at > start) e.class_bloom |= classMask(a.value[start..at]);
+                }
+                return;
+            }
+        }
+    }
 };
 
 pub const Validity = enum { none, valid, invalid };
@@ -269,6 +302,9 @@ pub const Node = struct {
         lead: bool = false,
         positions: bool = false,
     } = .{},
+    scope: Scope = .detached,
+
+    pub const Scope = enum(u8) { detached = 0, document = 1, shadow = 2 };
 
     pub const Data = union(enum) {
         document,
@@ -307,6 +343,7 @@ pub const Node = struct {
 
     pub fn setAttribute(node: *Node, gpa: Allocator, name: []const u8, value: []const u8) Allocator.Error!void {
         const list = &node.data.element.attributes;
+        if (name.len == 5 and std.mem.eql(u8, name, "class")) node.data.element.class_ready = false;
         if (std.mem.eql(u8, name, "id")) node.document.noteId(value);
         for (list.items) |*a| if (std.mem.eql(u8, a.name, name)) {
             const old = a.value;
@@ -319,6 +356,7 @@ pub const Node = struct {
 
     pub fn removeAttribute(node: *Node, name: []const u8) void {
         const list = &node.data.element.attributes;
+        if (name.len == 5 and std.mem.eql(u8, name, "class")) node.data.element.class_ready = false;
         for (list.items, 0..) |a, i| if (std.mem.eql(u8, a.name, name)) {
             const old = a.value;
             _ = list.orderedRemove(i);
@@ -331,26 +369,38 @@ pub const Node = struct {
         parent.insertBefore(child, null);
     }
 
+    pub fn setScope(node: *Node, target: Scope) void {
+        if (node.scope == target) return;
+        const shadow_target: Scope = if (target == .detached) .detached else .shadow;
+        var it: ?*Node = node;
+        while (it) |n| : (it = n.following(node)) {
+            n.scope = target;
+            if (n.shadow) |s| s.setScope(shadow_target);
+        }
+    }
+
     pub fn insertBefore(parent: *Node, child: *Node, reference: ?*Node) void {
         child.remove();
         child.document = parent.document;
-        if (child.data == .element) if (child.attr("id")) |id| parent.document.noteId(id);
+        if (child.data == .element and child.data.element.attributes.items.len > 0) if (child.attr("id")) |id| parent.document.noteId(id);
         child.parent = parent;
         child.next = reference;
         child.prev = if (reference) |r| r.prev else parent.last_child;
         if (child.prev) |p| p.next = child else parent.first_child = child;
         if (reference) |r| r.prev = child else parent.last_child = child;
-        parent.document.index.treeChanged(parent.document, child, .add);
+        if (child.scope != parent.scope) child.setScope(parent.scope);
+        if (parent.scope == .document and parent.document.index.is_active) parent.document.index.treeChangedConnected(parent.document, child, .add);
     }
 
     pub fn remove(node: *Node) void {
         const parent = node.parent orelse return;
-        parent.document.index.treeChanged(parent.document, node, .remove);
+        if (node.scope == .document and parent.document.index.is_active) parent.document.index.treeChangedConnected(parent.document, node, .remove);
         if (node.prev) |p| p.next = node.next else parent.first_child = node.next;
         if (node.next) |n| n.prev = node.prev else parent.last_child = node.prev;
         node.parent = null;
         node.prev = null;
         node.next = null;
+        if (node.scope != .detached) node.setScope(.detached);
     }
 
     pub fn nextElement(node: *const Node) ?*Node {
@@ -442,14 +492,8 @@ pub const Node = struct {
         return node.data == .fragment and node.host != null and node.host.?.shadow == node;
     }
 
-    pub fn isConnected(node: *Node) bool {
-        var it = node;
-        while (true) {
-            it = it.topmost();
-            if (it.data == .document) return true;
-            if (!it.isShadowRoot()) return false;
-            it = it.host.?;
-        }
+    pub inline fn isConnected(node: *const Node) bool {
+        return node.scope != .detached;
     }
 
     pub fn flatParent(node: *const Node) ?*Node {
@@ -537,6 +581,7 @@ pub const Document = struct {
         const doc = try arena.create(Document);
         doc.* = .{ .arena = arena, .root = undefined };
         doc.root = try doc.createNode(.document);
+        doc.root.scope = .document;
         return doc;
     }
 
@@ -570,8 +615,12 @@ pub const Document = struct {
     }
 
     pub fn createElement(doc: *Document, name: []const u8) Allocator.Error!*Node {
-        const node = try doc.createNode(.{ .element = .{ .tag = .fromName(name), .name = name } });
-        if (node.isTag(.template)) try doc.addTemplateContent(node);
+        return doc.createElementWithTag(name, .fromName(name));
+    }
+
+    pub fn createElementWithTag(doc: *Document, name: []const u8, tag_kind: Tag) Allocator.Error!*Node {
+        const node = try doc.createNode(.{ .element = .{ .tag = tag_kind, .name = name } });
+        if (tag_kind == .template) try doc.addTemplateContent(node);
         return node;
     }
 

@@ -91,7 +91,7 @@ pub fn draw(p: *Painter, m: *const Media, area: Canvas.Rect) Allocator.Error!voi
     const start = left + track_inset * scale;
     const end = right - (track_inset + 0.5) * scale;
     if (end <= start) return;
-    p.canvas.roundShadow(.{ start, top + 1.5 * scale, end, top + 5.5 * scale }, 2 * scale, 4 * scale, .{ .r = 0, .g = 0, .b = 0, .a = 102 });
+    p.canvas.roundShadow(.{ start, top + 1.5 * scale, end, top + 5.5 * scale }, .empty, 2 * scale, 4 * scale, .{ .r = 0, .g = 0, .b = 0, .a = 102 });
     var track: Path = .{ .gpa = p.lib.gpa };
     defer track.deinit();
     try track.roundedRect(start, top, end, top + 4 * scale, @splat(2 * scale));

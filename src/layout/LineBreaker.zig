@@ -298,13 +298,18 @@ fn wordsOf(b: *LineBreaker, t: *Inline.Text, m: Layout.FontMetrics) Allocator.Er
         var above = m.above;
         var below = m.below;
         var lead: ?f32 = null;
-        while (glyphs.pos < pos and t.text[pos - 1] != '\n') {
-            const glyph = try glyphs.next() orelse break;
-            if (lead == null) lead = glyph.x - before;
-            if (glyph.face == m.text.face or !measures_faces) continue;
-            const other = Layout.faceMetrics(m.text, glyph.face, t.origin.style);
-            above = @max(above, other.above);
-            below = @max(below, other.below);
+        if (t.text[pos - 1] != '\n') {
+            lead = try glyphs.advancePlain(pos);
+            if (glyphs.pos < pos) {
+                while (glyphs.pos < pos) {
+                    const glyph = try glyphs.next() orelse break;
+                    if (lead == null) lead = glyph.x - before;
+                    if (glyph.face == m.text.face or !measures_faces) continue;
+                    const other = Layout.faceMetrics(m.text, glyph.face, t.origin.style);
+                    above = @max(above, other.above);
+                    below = @max(below, other.below);
+                }
+            }
         }
         try out.append(b.l.scratch, .{ .end = @intCast(pos), .can_break_after = can_break_after, .width = glyphs.x - before, .lead = lead orelse 0, .above = above, .below = below });
     }
@@ -667,14 +672,19 @@ fn breaksBetween(earlier: u8, before: u8, after: u8) bool {
 
 fn wordEnd(string: []const u8, start: usize, can_break_after: *bool) usize {
     var pos = start;
-    while (pos < string.len and string[pos] != ' ' and string[pos] != '\n') {
+    while (pos < string.len) {
+        const c = string[pos];
+        if (c == ' ' or c == '\n') break;
         const before = pos;
-        const cp = Library.decode(string, &pos);
-        const at_end = pos >= string.len or string[pos] == ' ' or string[pos] == '\n';
-        if (cp < 0x80 and !at_end and breaksBetween(if (before > start) string[before - 1] else 0, @intCast(cp), string[pos])) {
-            can_break_after.* = true;
-            return pos;
+        if (c < 0x80) {
+            pos += 1;
+            if (pos < string.len and string[pos] != ' ' and string[pos] != '\n' and breaksBetween(if (before > start) string[before - 1] else 0, c, string[pos])) {
+                can_break_after.* = true;
+                return pos;
+            }
+            continue;
         }
+        const cp = Library.decode(string, &pos);
         const ideograph = switch (cp) {
             0x2E80...0x2FFF, 0x3040...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF, 0x20000...0x3FFFF => true,
             else => false,

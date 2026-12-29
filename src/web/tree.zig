@@ -339,6 +339,7 @@ pub fn insert(vm: *Vm, parent: *Node, child: *Node, before: ?*Node) Error!void {
         const added = try b.scratch(vm).alloc(*Node, countChildren(child));
         var i: usize = 0;
         const previous = if (reference) |r| r.prev else parent.last_child;
+        const is_connected = parent.isConnected() and parent.document.has_view;
         while (child.first_child) |n| : (i += 1) {
             added[i] = n;
             n.remove();
@@ -348,7 +349,21 @@ pub fn insert(vm: *Vm, parent: *Node, child: *Node, before: ?*Node) Error!void {
         if (added.len > 0) {
             try record(parent, .{ .added = added, .previous = previous, .next = reference });
             try changed(page, parent);
-            for (added) |n| try connected(page, n);
+            if (!is_connected) {
+                for (added) |n| {
+                    n.dirty.style = true;
+                    n.dirty.subtree = true;
+                    try internals.refreshTree(page, n);
+                }
+            } else {
+                for (added) |n| {
+                    n.dirty.style = true;
+                    n.dirty.subtree = true;
+                    try internals.refreshLinked(page, n);
+                    try connectTree(page, n);
+                }
+                if (page.cascade.uses_validity) try page.cascade.stateChanged(parent, .validity);
+            }
         }
     } else {
         if (child.parent != null) try detach(child);
@@ -499,6 +514,42 @@ pub fn remove(node: *Node) Error!void {
 pub fn removeAll(parent: *Node) Error!void {
     if (parent.first_child == null) return;
     const page = enter(parent);
+    if (page.observers.items.len == 0 and page.ranges.items.len == 0 and parent.shadow == null) {
+        const doc = parent.document;
+        const was_connected = parent.isConnected() and doc.has_view;
+        if (doc.focused) |f| if (f != parent and parent.contains(f)) {
+            doc.focused = null;
+        };
+        if (doc.hovered) |f| if (f != parent and parent.contains(f)) {
+            doc.hovered = null;
+        };
+        if (doc.active) |f| if (f != parent and parent.contains(f)) {
+            doc.active = null;
+        };
+        const index_active = parent.scope == .document and doc.index.is_active;
+        var it = parent.first_child;
+        parent.first_child = null;
+        parent.last_child = null;
+        while (it) |c| {
+            const next = c.next;
+            if (index_active) doc.index.treeChangedConnected(doc, c, .remove);
+            c.parent = null;
+            c.prev = null;
+            c.next = null;
+            if (c.scope != .detached) c.setScope(.detached);
+            if (was_connected) {
+                try internals.refreshLinked(page, c);
+                try disconnectTree(page, c);
+            } else {
+                try internals.refreshTree(page, c);
+            }
+            it = next;
+        }
+        try changed(page, parent);
+        if (was_connected and page.cascade.uses_validity) try page.cascade.stateChanged(parent, .validity);
+        try leave(page);
+        return;
+    }
     while (parent.last_child) |c| try detach(c);
     try leave(page);
 }

@@ -1783,8 +1783,9 @@ fn parseFontWeight(value: []const u8, parent: u16) ?u16 {
 }
 
 pub fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error![]const parser.Declaration {
-    var out: std.ArrayList(parser.Declaration) = .empty;
     const e = node.element().?;
+    if (e.attributes.items.len == 0 and e.tag != .bdi) return &.{};
+    var out: std.ArrayList(parser.Declaration) = .empty;
     if (directions.of(node)) |is_rtl| try out.append(arena, .{ .property = .direction, .value = if (is_rtl) "rtl" else "ltr" });
     for (e.attributes.items) |a| {
         if (svgProperty(e, a.name)) |property| {
@@ -1829,6 +1830,7 @@ pub fn presentationalHints(arena: Allocator, node: *const Node) Allocator.Error!
         };
         if (value.len > 0) try out.append(arena, .{ .property = property, .value = value });
     }
+    for (out.items) |*d| d.has_var = std.mem.find(u8, d.value, "var(") != null;
     return out.items;
 }
 

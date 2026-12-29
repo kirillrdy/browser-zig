@@ -1,7 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Node = @import("../dom.zig").Node;
-const same = @import("../dom.zig").same;
+const dom = @import("../dom.zig");
+const Node = dom.Node;
+const same = dom.same;
 const scanTo = @import("parser.zig").scanTo;
 const trim = @import("parser.zig").trim;
 
@@ -46,6 +47,19 @@ pub const Specificity = packed struct(u32) {
 pub const Compound = struct {
     parts: []const Simple,
     combinator: Combinator = .descendant,
+    class_mask: u64 = 0,
+    tag: dom.Tag = .unknown,
+
+    pub fn init(parts: []const Simple, combinator: Combinator) Compound {
+        var mask: u64 = 0;
+        var tag: dom.Tag = .unknown;
+        for (parts) |p| switch (p) {
+            .class => |c| mask |= dom.Element.classMask(c),
+            .type => |t| tag = dom.Tag.fromName(t),
+            else => {},
+        };
+        return .{ .parts = parts, .combinator = combinator, .class_mask = mask, .tag = tag };
+    }
 };
 
 pub const Combinator = enum { descendant, child, adjacent, sibling };
@@ -125,10 +139,10 @@ fn nestedList(arena: Allocator, text: []const u8, nesting: *const Nesting) Parse
 fn joined(arena: Allocator, s: Selector, parent: *const Selector) Allocator.Error!Selector {
     const last = s.compounds.len - 1;
     const compounds = try std.mem.concat(arena, Compound, &.{ s.compounds, parent.compounds[1..] });
-    compounds[last] = .{
-        .parts = try std.mem.concat(arena, Simple, &.{ parent.compounds[0].parts, s.compounds[last].parts }),
-        .combinator = parent.compounds[0].combinator,
-    };
+    compounds[last] = Compound.init(
+        try std.mem.concat(arena, Simple, &.{ parent.compounds[0].parts, s.compounds[last].parts }),
+        parent.compounds[0].combinator,
+    );
     var out = s;
     out.compounds = compounds;
     out.weight +|= parent.weight;
@@ -248,7 +262,7 @@ const Parser = struct {
             if (p.pseudo_element != .none) return error.Invalid;
             const parts = try p.compound();
             p.is_first = false;
-            try compounds.append(p.arena, .{ .parts = parts, .combinator = combinator });
+            try compounds.append(p.arena, Compound.init(parts, combinator));
             const before = p.pos;
             p.skipWhitespace();
             if (p.pos >= p.text.len) break;
@@ -543,23 +557,63 @@ pub const Search = struct {
     at: ?*Node,
     context: Context,
     only: ?*const Simple,
+    single: ?*const Compound,
 
     pub fn init(list: []const Selector, top: *Node, context: Context) Search {
-        const is_simple = context.scope == null and list.len == 1 and list[0].compounds.len == 1 and list[0].compounds[0].parts.len == 1;
-        return .{ .list = list, .top = top, .at = top, .context = context, .only = if (is_simple) &list[0].compounds[0].parts[0] else null };
+        const is_single = context.scope == null and list.len == 1 and list[0].compounds.len == 1;
+        const is_simple = is_single and list[0].compounds[0].parts.len == 1;
+        return .{
+            .list = list,
+            .top = top,
+            .at = top,
+            .context = context,
+            .only = if (is_simple) &list[0].compounds[0].parts[0] else null,
+            .single = if (is_single and !is_simple) &list[0].compounds[0] else null,
+        };
     }
 
     pub fn next(s: *Search) ?*Node {
         if (s.only) |part| switch (part.*) {
-            .class => |class| while (s.step()) |n| {
-                const text = n.attr("class") orelse continue;
-                if (hasWord(text, class)) return n;
+            .class => |class| {
+                const mask = dom.Element.classMask(class);
+                while (s.step()) |n| {
+                    const e = &n.data.element;
+                    e.ensureClass();
+                    const text = e.class_value orelse continue;
+                    if ((e.class_bloom & mask) != mask) continue;
+                    if (hasWord(text, class)) return n;
+                }
+            },
+            .type => |name| {
+                const tag = dom.Tag.fromName(name);
+                if (tag != .unknown) {
+                    while (s.step()) |n| {
+                        const e = &n.data.element;
+                        if (e.namespace == .html) {
+                            if (e.tag == tag) return n;
+                        } else if (same(name, e.name) or std.ascii.eqlIgnoreCase(name, e.name)) return n;
+                    }
+                } else {
+                    while (s.step()) |n| if (matchSimple(part, n, s.context)) return n;
+                }
             },
             .attribute => |*a| while (s.step()) |n| {
                 const text = n.attr(a.name) orelse continue;
                 if (matchAttribute(a, text)) return n;
             },
             else => while (s.step()) |n| if (matchSimple(part, n, s.context)) return n,
+        } else if (s.single) |c0| {
+            const tag = c0.tag;
+            const mask = c0.class_mask;
+            while (s.step()) |n| {
+                const e = &n.data.element;
+                if (tag != .unknown and e.namespace == .html and e.tag != tag) continue;
+                if (mask != 0) {
+                    e.ensureClass();
+                    if ((e.class_bloom & mask) != mask) continue;
+                }
+                if (matchParts(c0, n, e, s.context)) return n;
+            }
         } else while (s.step()) |n| if (matchesAny(s.list, n, s.context)) return n;
         return null;
     }
@@ -582,7 +636,21 @@ pub fn matchesIn(selector: *const Selector, node: *const Node, context: Context)
     return matchFrom(selector.compounds, node, context);
 }
 
+/// Matches a selector whose `compounds[0]` was already verified (single-part id/class/type bucket hit).
+pub fn matchesRest(selector: *const Selector, node: *const Node, context: Context) bool {
+    if (context.scope) |s| if (node == s.host) return false;
+    const rest = selector.compounds[1..];
+    if (rest.len == 0) return true;
+    return matchCombinator(selector.compounds[0].combinator, rest, node, context);
+}
+
 pub fn mayMatch(compound: *const Compound, node: *const Node) bool {
+    const e = &@constCast(node).data.element;
+    if (compound.tag != .unknown and e.namespace == .html and e.tag != compound.tag) return false;
+    if (compound.class_mask != 0) {
+        e.ensureClass();
+        if ((e.class_bloom & compound.class_mask) != compound.class_mask) return false;
+    }
     for (compound.parts) |*part| switch (part.*) {
         .type, .id, .class => if (!matchSimple(part, node, .{})) return false,
         else => {},
@@ -599,12 +667,17 @@ fn isHostCompound(compound: *const Compound) bool {
     return false;
 }
 
-fn matchFrom(compounds: []const Compound, node: *const Node, context: Context) bool {
-    if (context.scope) |s| if (node == s.host and !isHostCompound(&compounds[0])) return false;
-    for (compounds[0].parts) |*part| if (!matchSimple(part, node, context)) return false;
-    const rest = compounds[1..];
-    if (rest.len == 0) return true;
-    switch (compounds[0].combinator) {
+inline fn matchParts(c0: *const Compound, node: *const Node, e: *const dom.Element, context: Context) bool {
+    const tag_ok = c0.tag != .unknown and e.namespace == .html;
+    for (c0.parts) |*part| {
+        if (tag_ok and part.* == .type) continue;
+        if (!matchSimple(part, node, context)) return false;
+    }
+    return true;
+}
+
+fn matchCombinator(combinator: Combinator, rest: []const Compound, node: *const Node, context: Context) bool {
+    switch (combinator) {
         .child => return matchFrom(rest, parentIn(node, context) orelse return false, context),
         .adjacent => return matchFrom(rest, node.prevElement() orelse return false, context),
         .descendant => {
@@ -618,6 +691,21 @@ fn matchFrom(compounds: []const Compound, node: *const Node, context: Context) b
             return false;
         },
     }
+}
+
+fn matchFrom(compounds: []const Compound, node: *const Node, context: Context) bool {
+    const c0 = &compounds[0];
+    if (context.scope) |s| if (node == s.host and !isHostCompound(c0)) return false;
+    const e = &@constCast(node).data.element;
+    if (c0.tag != .unknown and e.namespace == .html and e.tag != c0.tag) return false;
+    if (c0.class_mask != 0) {
+        e.ensureClass();
+        if ((e.class_bloom & c0.class_mask) != c0.class_mask) return false;
+    }
+    if (!matchParts(c0, node, e, context)) return false;
+    const rest = compounds[1..];
+    if (rest.len == 0) return true;
+    return matchCombinator(c0.combinator, rest, node, context);
 }
 
 fn parentElement(node: *const Node) ?*const Node {
@@ -678,7 +766,12 @@ fn matchSimple(simple: *const Simple, node: *const Node, context: Context) bool 
         .never => false,
         .type => |name| same(name, e.name) or (e.namespace != .html and std.ascii.eqlIgnoreCase(name, e.name)),
         .id => |id| same(node.attr("id") orelse return false, id),
-        .class => |class| hasWord(node.attr("class") orelse return false, class),
+        .class => |class| blk: {
+            const me = &@constCast(node).data.element;
+            me.ensureClass();
+            const text = me.class_value orelse break :blk false;
+            break :blk hasWord(text, class);
+        },
         .attribute => |*a| matchAttribute(a, node.attr(a.name) orelse return false),
         .root => parentElement(node) == null,
         .empty => node.first_child == null,
@@ -731,14 +824,16 @@ inline fn isSpace(c: u8) bool {
 }
 
 pub fn hasWord(text: []const u8, word: []const u8) bool {
-    if (text.len < word.len) return false;
-    if (text.len == word.len) return same(text, word);
+    const wlen = word.len;
+    if (wlen == 0 or text.len < wlen) return false;
+    if (text.len == wlen) return same(text, word);
+    const first = word[0];
     var at: usize = 0;
     while (at < text.len) {
+        while (at < text.len and isSpace(text[at])) at += 1;
         const start = at;
         while (at < text.len and !isSpace(text[at])) at += 1;
-        if (same(text[start..at], word)) return at > start;
-        at += 1;
+        if (at - start == wlen and text[start] == first and std.mem.eql(u8, text[start..at], word)) return true;
     }
     return false;
 }

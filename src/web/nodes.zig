@@ -457,9 +457,29 @@ fn querySelector(vm: *Vm, c: *const Call) Error!Value {
 fn querySelectorAll(vm: *Vm, c: *const Call) Error!Value {
     const n = try b.thisNode(vm, c);
     const list = try parseSelector(vm, try b.argString(vm, c, 0));
+    const context: selector.Context = .{ .anchor = n, .scope = if (n.isShadowRoot()) n else null };
+    if (list.len == 1 and n.data == .document) {
+        for (list[0].compounds[0].parts) |*part| {
+            const name, const value = switch (part.*) {
+                .class => |v| .{ "class", v },
+                .attribute => |a| if (a.op == .equals and !a.ignore_case) .{ a.name, a.value } else continue,
+                else => continue,
+            };
+            switch (n.document.index.find(n.document, name, value)) {
+                .unknown => continue,
+                .none => return collections.static(b.pageOfNode(n), &.{}),
+                .only => |only| {
+                    if (selector.matchesIn(&list[0], only, context)) {
+                        const single = [1]*Node{only};
+                        return collections.static(b.pageOfNode(n), &single);
+                    }
+                    return collections.static(b.pageOfNode(n), &.{});
+                },
+            }
+        }
+    }
     var out: std.ArrayList(*Node) = .empty;
     const a = b.scratch(vm);
-    const context: selector.Context = .{ .anchor = n, .scope = if (n.isShadowRoot()) n else null };
     var search: selector.Search = .init(list, n, context);
     while (search.next()) |x| try out.append(a, x);
     return collections.static(b.pageOfNode(n), out.items);

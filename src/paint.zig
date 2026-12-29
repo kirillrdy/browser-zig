@@ -25,6 +25,15 @@ const input = @import("web/input.zig");
 const svg = @import("image/svg.zig");
 const Color = css.Color;
 
+pub const FrameRecord = struct {
+    page: *Page,
+    clip: Canvas.Rect,
+    origin: [2]f32,
+    has_radius: bool,
+    after_overlap: bool = false,
+    under_color: Color = .white,
+};
+
 pub const Painter = struct {
     canvas: *Canvas,
     lib: *Library,
@@ -34,8 +43,14 @@ pub const Painter = struct {
     invert: bool = false,
     scroll: [2]f32 = .{ 0, 0 },
     video_area: ?*Canvas.Rect = null,
+    frame_record: ?*?FrameRecord = null,
     stage: ?*Animation.Stage = null,
     slice: ?Slice = null,
+
+    pub fn backdropColor(tree: layout.Tree) Color {
+        const root = tree.root orelse return .white;
+        return backdropOf(root).style.background;
+    }
 
     pub fn document(p: *Painter, tree: layout.Tree) Allocator.Error!void {
         p.canvas.tiles = .{ .top = Canvas.snap(p.y), .width = @intCast(p.canvas.width) };
@@ -217,6 +232,10 @@ pub const Painter = struct {
         if (b.style.invert) p.invert = !p.invert;
         const outer_clip = p.canvas.clip;
         defer p.canvas.clip = outer_clip;
+        if (p.frame_record) |slot| if (slot.*) |*rec| {
+            const box_rect = p.deviceRect(x, y, b.width, b.height);
+            if (!box_rect.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
+        };
         try p.decorations(b, x, y, how);
         if (!b.has_layers) return p.inside(b, x, y, how);
         var collector: Collector = .{ .p = p, .base = outer_clip, .slice = p.slice };
@@ -245,6 +264,10 @@ pub const Painter = struct {
         const s = b.style;
         const how: Situation = .{ .fixed = l.fixed };
         if (!isContext(b)) {
+            if (p.frame_record) |slot| if (slot.*) |*rec| {
+                const box_rect = p.deviceRect(l.x, l.y, b.width, b.height);
+                if (!box_rect.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
+            };
             const outer_invert = p.invert;
             defer p.invert = outer_invert;
             if (s.invert) p.invert = !p.invert;
@@ -266,6 +289,9 @@ pub const Painter = struct {
         const gpa = p.lib.gpa;
         const outer = p.canvas.*;
         if (turned) |t| {
+            if (p.frame_record) |slot| if (slot.*) |*rec| {
+                if (!l.clip.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
+            };
             const e = layout.extentOf(b);
             const margin = 2;
             const scale = p.scale;
@@ -290,16 +316,62 @@ pub const Painter = struct {
             };
             return;
         }
-        const area = outer.clip;
+        const area = blk: {
+            var bounds: [4]f32 = .{ x, y, x + b.width, y + b.height };
+            if (!layerBounds(b, x, y, &bounds)) break :blk outer.clip;
+            const r = p.deviceRect(bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]);
+            break :blk outer.clip.intersect(.{ .left = r.left - 2, .top = r.top - 2, .right = r.right + 2, .bottom = r.bottom + 2 });
+        };
+        if (area.isEmpty()) return;
+        if (p.frame_record) |slot| if (slot.*) |*rec| {
+            if (!area.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
+        };
         const width: u32 = @intCast(area.right - area.left);
         const height: u32 = @intCast(area.bottom - area.top);
-        const pixels = try gpa.alloc(u32, @as(usize, width) * height);
-        defer gpa.free(pixels);
+        const count = @as(usize, width) * height;
+        var stack_buf: [4096]u32 = undefined;
+        const pixels = if (count <= stack_buf.len) stack_buf[0..count] else try gpa.alloc(u32, count);
+        defer if (count > stack_buf.len) gpa.free(pixels);
         const has_video = try p.offscreen(pixels, width, height, .{ p.x - @as(f32, @floatFromInt(area.left)), p.y - @as(f32, @floatFromInt(area.top)) }, b, .{ x, y }, how);
         if (has_video) if (p.video_area) |total| {
             total.* = total.unite(area);
         };
         p.canvas.drawLayer(.{ .width = width, .height = height, .pixels = pixels }, .{ @floatFromInt(area.left), @floatFromInt(area.top), @floatFromInt(width), @floatFromInt(height) }, s.opacity);
+    }
+
+    fn layerBounds(b: *const Box, x: f32, y: f32, bounds: *[4]f32) bool {
+        if (b.style.transform.len > 0 or b.columns != null) return false;
+        var margin: f32 = b.style.outline.used() + @max(0, b.style.outline_offset);
+        for (b.style.shadows) |sh| if (!sh.inset) {
+            margin = @max(margin, @max(@abs(sh.x), @abs(sh.y)) + @max(0, sh.spread) + sh.blur * 1.5);
+        };
+        bounds[0] = @min(bounds[0], x - margin);
+        bounds[1] = @min(bounds[1], y - margin);
+        bounds[2] = @max(bounds[2], x + b.width + margin);
+        bounds[3] = @max(bounds[3], y + b.height + margin);
+        if (b.clip) return true;
+        const s = b.scrollOf();
+        const ox = x - s[0];
+        const oy = y - s[1];
+        for (b.fragments) |f| {
+            if (f.content == .box) {
+                const c = f.content.box;
+                if (c.home == null) {
+                    if (c.style.position == .fixed) return false;
+                    if (!layerBounds(c, ox + c.x, oy + c.y, bounds)) return false;
+                }
+            } else {
+                bounds[0] = @min(bounds[0], ox + f.x);
+                bounds[1] = @min(bounds[1], oy + f.top);
+                bounds[2] = @max(bounds[2], ox + f.x + f.width);
+                bounds[3] = @max(bounds[3], oy + f.top + f.height);
+            }
+        }
+        for (b.children) |c| if (c.home == null) {
+            if (c.style.position == .fixed) return false;
+            if (!layerBounds(c, ox + c.x, oy + c.y, bounds)) return false;
+        };
+        return true;
     }
 
     fn offscreen(p: *Painter, pixels: []u32, width: u32, height: u32, origin: [2]f32, b: *const Box, at: [2]f32, how: Situation) Allocator.Error!bool {
@@ -310,6 +382,7 @@ pub const Painter = struct {
         inner.canvas = &target;
         inner.x, inner.y = origin;
         inner.video_area = &video_area;
+        inner.frame_record = null;
         try inner.stack(b, at[0], at[1], how);
         return !video_area.isEmpty();
     }
@@ -546,6 +619,10 @@ pub const Painter = struct {
         const outer_invert = p.invert;
         defer p.invert = outer_invert;
         if (b.style.invert) p.invert = !p.invert;
+        if (p.frame_record) |slot| if (slot.*) |*rec| {
+            const box_rect = p.deviceRect(x, y, b.width, b.height);
+            if (!box_rect.intersect(rec.clip).isEmpty()) rec.after_overlap = true;
+        };
         try p.decorations(b, x, y, how);
         try p.inside(b, x, y, how);
     }
@@ -712,7 +789,16 @@ pub const Painter = struct {
             defer shape.deinit();
             try shape.roundedRect(area[0], area[1], area[2], area[3], radii);
             try shape.fill(p.canvas, .nonzero, ink, true);
-        } else p.canvas.roundShadow(area, @min(@max(radii[0], radii[1], radii[2], radii[3]), @min(area[2] - area[0], area[3] - area[1]) / 2), deviation, ink);
+        } else {
+            const max_r: i32 = @intFromFloat(@ceil(@max(inner[0], inner[1], inner[2], inner[3]) + inset));
+            const inner_hole: Canvas.Rect = .{
+                .left = hole.left + max_r,
+                .top = hole.top + max_r,
+                .right = hole.right - max_r,
+                .bottom = hole.bottom - max_r,
+            };
+            p.canvas.roundShadow(area, inner_hole, @min(@max(radii[0], radii[1], radii[2], radii[3]), @min(area[2] - area[0], area[3] - area[1]) / 2), deviation, ink);
+        }
         if (kept.pixels.len == 0) return;
         const mask = try outline.maskIn(.nonzero, kept.area);
         defer mask.deinit(gpa);
@@ -886,6 +972,14 @@ pub const Painter = struct {
             },
             .frame => |n| if (Page.childOf(n)) |page| {
                 const at = p.deviceRect(x, y, width, height);
+                if (p.frame_record) |slot| slot.* = .{
+                    .page = page,
+                    .clip = p.canvas.clip,
+                    .origin = .{ @floatFromInt(at.left), @floatFromInt(at.top) },
+                    .has_radius = s.anyRadius(),
+                    .after_overlap = false,
+                    .under_color = if (s.background.a == 255) s.background else .white,
+                };
                 var inner: Painter = .{ .canvas = p.canvas, .lib = p.lib, .scale = p.scale, .x = @as(f32, @floatFromInt(at.left)) - page.scroll[0] * p.scale, .y = @as(f32, @floatFromInt(at.top)) - page.scroll[1] * p.scale, .invert = p.invert, .scroll = page.scroll, .video_area = p.video_area, .stage = p.stage };
                 try inner.contents(page.tree);
                 try inner.selection(page);

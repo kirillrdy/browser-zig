@@ -15,14 +15,26 @@ lengths: u64 = 0,
 
 const wanted = 8;
 
+const FastStringContext = struct {
+    pub fn hash(_: FastStringContext, s: []const u8) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        for (s) |c| h = (h ^ c) *% 0x100000001b3;
+        return h ^ (h >> 32);
+    }
+    pub fn eql(_: FastStringContext, a: []const u8, b: []const u8) bool {
+        return a.len == b.len and (a.ptr == b.ptr or std.mem.eql(u8, a, b));
+    }
+};
+
 const Name = struct {
     text: []const u8 = "",
+    is_class: bool = false,
     asked: u32 = 0,
-    values: ?std.StringHashMapUnmanaged(Holder) = null,
+    values: ?std.HashMapUnmanaged([]const u8, Holder, FastStringContext, 80) = null,
 
     fn change(n: *Name, arena: Allocator, node: *Node, value: []const u8, change_by: Change) void {
         if (n.values == null) return;
-        if (!std.mem.eql(u8, n.text, "class")) return n.changeOne(arena, node, value, change_by);
+        if (!n.is_class) return n.changeOne(arena, node, value, change_by);
         var words = std.mem.tokenizeAny(u8, value, whitespace);
         while (words.next()) |w| n.changeOne(arena, node, w, change_by);
     }
@@ -72,7 +84,7 @@ pub fn find(x: *Index, doc: *dom.Document, name: []const u8, value: []const u8) 
         const n = for (&x.names) |*n| {
             if (n.text.len == 0) break n;
         } else return .unknown;
-        n.* = .{ .text = name };
+        n.* = .{ .text = name, .is_class = std.mem.eql(u8, name, "class") };
         break :blk n;
     };
     if (n.values == null) {
@@ -92,7 +104,12 @@ pub fn find(x: *Index, doc: *dom.Document, name: []const u8, value: []const u8) 
 
 /// Takes a tree that has just become part of the document, or is about to leave it.
 pub fn treeChanged(x: *Index, doc: *dom.Document, root: *Node, by: Change) void {
-    if (!x.is_active or root.topmost() != doc.root) return;
+    if (!x.is_active or root.scope != .document) return;
+    x.treeChangedConnected(doc, root, by);
+}
+
+pub fn treeChangedConnected(x: *Index, doc: *dom.Document, root: *Node, by: Change) void {
+    if (!x.is_active) return;
     var it: ?*Node = root;
     while (it) |node| : (it = node.following(root)) {
         const e = node.element() orelse continue;
@@ -107,7 +124,7 @@ pub fn attributeChanged(x: *Index, node: *Node, name: []const u8, old: ?[]const 
     const n = for (&x.names) |*n| {
         if (n.values != null and dom.same(n.text, name)) break n;
     } else return;
-    if (node.topmost() != node.document.root) return;
+    if (node.scope != .document) return;
     if (old) |v| n.change(node.document.arena, node, v, .remove);
     if (new) |v| n.change(node.document.arena, node, v, .add);
 }

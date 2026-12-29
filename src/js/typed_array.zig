@@ -94,6 +94,8 @@ pub const Buffer = struct {
 
 pub const View = struct {
     buffer: *Object,
+    buf: *Buffer,
+    data: [*]u8,
     offset: usize,
     fixed: ?usize,
     kind: Kind,
@@ -260,11 +262,13 @@ pub fn newArray(vm: *Vm, kind: Kind, length: usize) Error!*Object {
 
 pub fn newView(vm: *Vm, kind: Kind, buffer: *Object, offset: usize, length: ?usize, prototype: *Object) Error!*Object {
     const v = try vm.heap.create(View);
-    v.* = .{ .buffer = buffer, .offset = offset, .fixed = length, .kind = kind };
-    if (length) |n| {
+    const buf = buffer.cell(Buffer);
+    const data: [*]u8 = if (offset < buf.memory.len) buf.memory.ptr + offset else buf.memory.ptr;
+    v.* = .{ .buffer = buffer, .buf = buf, .data = data, .offset = offset, .fixed = length, .kind = kind };
+    if (length) |n| if (buf.max_length == null) {
         v.count = n;
         v.end = offset + n * kind.size();
-    }
+    };
     return try vm.newCellObject(prototype, .typed_array, v);
 }
 
@@ -710,7 +714,8 @@ fn dataViewConstructor(vm: *Vm, c: *const Call) Error!Value {
     if (b.detached) return vm.throwType("Cannot perform DataView on a detached ArrayBuffer", .{});
     if (offset + (wanted orelse 0) > b.length) return vm.throwRange("Invalid DataView length", .{});
     const v = try vm.heap.create(View);
-    v.* = .{ .buffer = o, .offset = offset, .fixed = wanted orelse if (b.max_length != null) null else b.length - offset, .kind = .uint8 };
+    const data: [*]u8 = if (offset < b.memory.len) b.memory.ptr + offset else b.memory.ptr;
+    v.* = .{ .buffer = o, .buf = b, .data = data, .offset = offset, .fixed = wanted orelse if (b.max_length != null) null else b.length - offset, .kind = .uint8 };
     return .object(try vm.newCellObject(p, .data_view, v));
 }
 

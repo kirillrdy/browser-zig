@@ -379,7 +379,7 @@ fn combineOne(s: *Combine, v: Value) Error!void {
     try s.results.push(&vm.heap, .undefined);
     s.remaining.length += 1;
     const shared = try vm.newObject();
-    shared.inline_slots = .{ s.capability.resolve, s.capability.reject, .int(@intCast(s.index)), .undefined };
+    shared.inline_slots[0..4].* = .{ s.capability.resolve, s.capability.reject, .int(@intCast(s.index)), .undefined };
     shared.shape = try packedShape(vm);
     s.index += 1;
     const captures: [3]Value = .{ .object(s.results), .object(s.remaining), .object(shared) };

@@ -72,18 +72,65 @@ fn entriesStatic(vm: *Vm, c: *const Call) Error!Value {
     return keyList(vm, c.arg(0), .entries);
 }
 
+fn protoHasCustomAccessor(vm: *const Vm, start: ?*Object) bool {
+    var it = start;
+    while (it) |p| : (it = p.shape.prototype) {
+        if (p.class == .proxy) return true;
+        for (p.shape.entries()) |e| {
+            if (e.flags.accessor and e.key != vm.name(.__proto__)) return true;
+        }
+    }
+    return false;
+}
+
 fn assign(vm: *Vm, c: *const Call) Error!Value {
     const o = try vm.toObject(c.arg(0));
     var keys: std.ArrayList(Value) = .empty;
     defer keys.deinit(vm.gpa);
-    try vm.guard(&keys);
-    defer vm.unguard();
+    var guarded = false;
+    defer if (guarded) vm.unguard();
     for (c.args[@min(1, c.args.len)..]) |source| {
         if (source.isNullish()) continue;
         const from = try vm.toObject(source);
+        const shape = from.shape;
+        if (from.class == .object and !shape.dictionary and from.element_count == 0) {
+            if (o.shape.count == 0 and o.class == .object and o.element_count == 0 and !protoHasCustomAccessor(vm, o.shape.prototype)) {
+                const has_proto_key = for (shape.entries()) |e| {
+                    if (e.key == vm.name(.__proto__)) break true;
+                } else false;
+                if (!has_proto_key and try from.copyInto(&vm.heap, o)) continue;
+            }
+            const safe_direct = o != from and o.class == .object and !protoHasCustomAccessor(vm, o.shape.prototype) and blk: {
+                for (o.shape.entries()) |oe| if (oe.flags.accessor) break :blk false;
+                for (shape.entries()) |fe| if (fe.flags.accessor or fe.key == vm.name(.__proto__)) break :blk false;
+                break :blk true;
+            };
+            if (safe_direct) {
+                var has_sym = false;
+                const entries = shape.entries();
+                for (entries) |e| {
+                    if (e.key.isSymbol()) {
+                        has_sym = true;
+                        continue;
+                    }
+                    if (!e.flags.enumerable) continue;
+                    try vm.setProperty(.object(o), e.key, from.slot(e.slot).*, true);
+                }
+                if (has_sym) {
+                    for (entries) |e| {
+                        if (!e.key.isSymbol() or !e.flags.enumerable) continue;
+                        try vm.setProperty(.object(o), e.key, from.slot(e.slot).*, true);
+                    }
+                }
+                continue;
+            }
+        }
+        if (!guarded) {
+            try vm.guard(&keys);
+            guarded = true;
+        }
         keys.clearRetainingCapacity();
         try vm.ownKeys(from, &keys);
-        const shape = from.shape;
         const is_plain = from.class == .object and !shape.dictionary;
         for (keys.items) |key| {
             if (is_plain and from.shape == shape and !key.isInt()) {

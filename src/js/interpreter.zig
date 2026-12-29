@@ -1542,7 +1542,7 @@ pub fn freeze(vm: *Vm, o: *Object) Error!void {
     }
 }
 
-fn createArguments(vm: *Vm, frame: *Vm.Frame) Error!*Object {
+pub fn createArguments(vm: *Vm, frame: *Vm.Frame) Error!*Object {
     const o = try vm.newObjectFrom(.object_prototype, .arguments);
     if (frame.arguments.len > 0) {
         try o.reserveElements(&vm.heap, frame.arguments.len);

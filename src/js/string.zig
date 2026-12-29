@@ -108,6 +108,8 @@ pub const String = struct {
         }
     }
 
+    pub const lazy_finalize = true;
+
     pub fn finalize(s: *String, gpa: Allocator) void {
         if (s.storage != .owned) return;
         if (s.wide) gpa.free(s.data.wide[0..s.len]) else gpa.free(s.data.narrow[0..s.len]);
@@ -132,6 +134,7 @@ pub const String = struct {
         h.external(bytes);
         const s = try h.create(String);
         s.* = .{ .len = @intCast(len), .wide = wide, .storage = .owned, .data = if (wide) .{ .wide = memory.ptr } else .{ .narrow = memory.ptr } };
+        h.registerFinalizer(s);
         return .{ s, memory };
     }
 
@@ -246,6 +249,7 @@ pub const String = struct {
             s.data = .{ .narrow = out.ptr };
         }
         s.storage = .owned;
+        h.registerFinalizer(s);
         h.external(s.byteLength());
     }
 
@@ -275,11 +279,20 @@ pub const String = struct {
     pub fn eql(a: *const String, b: *const String) bool {
         if (a == b) return true;
         if (a.len != b.len or (a.atom and b.atom)) return false;
+        if (a.hash != 0 and b.hash != 0 and a.hash != b.hash) return false;
         if (a.storage != .rope and b.storage != .rope) return a.flat().eql(b.flat());
         var x: Leaves = .init(a);
         var y: Leaves = .init(b);
-        for (0..a.len) |_| if (x.next() != y.next()) return false;
-        return true;
+        var xs = x.nextSlice() orelse return true;
+        var ys = y.nextSlice() orelse return true;
+        while (true) {
+            const n = @min(xs.len(), ys.len());
+            if (!xs.sub(0, n).eql(ys.sub(0, n))) return false;
+            xs = xs.sub(n, xs.len());
+            ys = ys.sub(n, ys.len());
+            if (xs.len() == 0) xs = x.nextSlice() orelse return true;
+            if (ys.len() == 0) ys = y.nextSlice() orelse return true;
+        }
     }
 
     pub fn toUtf8(s: *String, h: *Heap, gpa: Allocator) Allocator.Error![]u8 {
@@ -294,17 +307,50 @@ const Leaves = struct {
     stack: [64]*const String = undefined,
     depth: usize = 0,
     root: *const String,
-    base: usize = 0,
-    index: usize = 0,
+    pos: usize = 0,
+    overflowed: bool = false,
 
     fn init(s: *const String) Leaves {
-        return .{ .root = s };
+        var l: Leaves = .{ .root = s };
+        l.push(s);
+        return l;
     }
 
-    fn next(l: *Leaves) u16 {
-        defer l.index += 1;
+    fn push(l: *Leaves, s: *const String) void {
+        if (l.depth < l.stack.len) {
+            l.stack[l.depth] = s;
+            l.depth += 1;
+        } else {
+            l.overflowed = true;
+        }
+    }
+
+    fn nextSlice(l: *Leaves) ?String.Slice {
+        if (l.overflowed) return l.nextSliceFallback();
+        while (l.depth > 0) {
+            l.depth -= 1;
+            var s = l.stack[l.depth];
+            while (s.storage == .rope) {
+                if (l.depth >= l.stack.len) {
+                    l.overflowed = true;
+                    return l.nextSliceFallback();
+                }
+                l.stack[l.depth] = s.data.rope.right;
+                l.depth += 1;
+                s = s.data.rope.left;
+            }
+            if (s.len > 0) {
+                l.pos += s.len;
+                return s.flat();
+            }
+        }
+        return null;
+    }
+
+    fn nextSliceFallback(l: *Leaves) ?String.Slice {
+        if (l.pos >= l.root.len) return null;
         var s = l.root;
-        var i = l.index;
+        var i = l.pos;
         while (s.storage == .rope) {
             const left = s.data.rope.left;
             if (i < left.len) s = left else {
@@ -312,7 +358,10 @@ const Leaves = struct {
                 s = s.data.rope.right;
             }
         }
-        return s.flat().at(i);
+        const sl = s.flat();
+        const part = sl.sub(i, sl.len());
+        l.pos += part.len();
+        return part;
     }
 };
 

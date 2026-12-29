@@ -34,6 +34,13 @@ pub fn init(child_allocator: Allocator) Arena {
     return .{ .child_allocator = child_allocator };
 }
 
+pub fn initBuffer(child_allocator: Allocator, buffer: []align(@alignOf(Node)) u8) Arena {
+    return .{
+        .child_allocator = child_allocator,
+        .state = .{ .first = null, .position = @intFromPtr(buffer.ptr), .end = @intFromPtr(buffer.ptr) + buffer.len },
+    };
+}
+
 pub fn deinit(arena: Arena) void {
     var it = arena.state.first;
     while (it) |node| {
@@ -95,7 +102,7 @@ fn alloc(context: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8
     const arena: *Arena = @ptrCast(@alignCast(context));
     const s = &arena.state;
     var start = alignment.forward(s.position);
-    if (s.first == null or start > s.end or len > s.end - start) {
+    if (s.position == 0 or start > s.end or len > s.end - start) {
         const previous = if (s.first) |node| node.size else 0;
         arena.grow(@max(least_size, previous + previous / 2, len + alignment.toByteUnits())) orelse return null;
         start = alignment.forward(s.position);

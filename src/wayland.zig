@@ -30,6 +30,8 @@ pub const Buffer = struct {
     height: u32,
     busy: bool = false,
     content: u32 = 0,
+    top_content: u32 = 0,
+    chrome_content: u32 = 0,
 
     pub fn pixels(b: *Buffer) []u32 {
         return @ptrCast(b.memory);
