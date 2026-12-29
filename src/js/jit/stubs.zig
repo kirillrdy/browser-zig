@@ -1186,11 +1186,11 @@ const Generator = struct {
         try a.storeByteImmediate(at(.rax, @offsetOf(Object, "extensible")), 1);
         try a.storeByteImmediate(at(.rax, @offsetOf(Object, "length_writable")), 1);
         try a.store(.qword, at(.rax, g.cell), .r8);
-        if (comptime @sizeOf(Object.Data) > 16) {
-            var sample: Object.Data = .{ .cell = @ptrFromInt(8) };
-            for (std.mem.asBytes(&sample)[16..], 0..) |b, idx| {
-                if (b != 0) try a.storeByteImmediate(at(.rax, @offsetOf(Object, "data") + 16 + idx), b);
-            }
+        const tag_at = @sizeOf(@FieldType(Object.Data, "host"));
+        if (comptime @sizeOf(Object.Data) > tag_at) {
+            // Builds with safety checks keep which field is in use after the fields. The bytes after that are undefined.
+            const sample: Object.Data = .{ .cell = @ptrFromInt(8) };
+            try a.storeByteImmediate(at(.rax, @offsetOf(Object, "data") + tag_at), std.mem.asBytes(&sample)[tag_at]);
         }
         try a.loadExtended(.zero_word, .rcx, at(.rdi, @offsetOf(Code, "length")));
         try a.alu(.qword, .or_, .rcx, int_bits);
