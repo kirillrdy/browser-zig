@@ -415,28 +415,22 @@ fn drawBitmapPart(c: *Canvas, bitmap: Bitmap, area: [4]f32, r: Rect, origin: [2]
             const lower = bitmap.pixels[v.second * bitmap.width ..][0..bitmap.width];
             const wy_s = v.sixteenths();
             const wy: @Vector(4, u16) = @splat(wy_s);
-            const all: @Vector(4, u16) = @splat(16);
-            const wy_inv = all - wy;
+            const wy_inv: @Vector(4, u16) = @splat(16 - wy_s);
             const dst_row = c.pixels[py * c.width + @as(usize, @intCast(left)) ..][0..across.len];
-            if (!invert and wy_s == 0) {
-                for (dst_row, across) |*p, u| {
-                    const wx: @Vector(4, u16) = @splat(u.weight);
-                    const sum = (channels(upper[u.first]) * (all - wx) + channels(upper[u.second]) * wx) >> @splat(4);
-                    const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
-                    lay(p, pixel, false);
-                }
-            } else {
-                for (dst_row, across) |*p, u| {
-                    const wx: @Vector(4, u16) = @splat(u.weight);
-                    const top = channels(upper[u.first]) * (all - wx) + channels(upper[u.second]) * wx;
-                    const bottom = channels(lower[u.first]) * (all - wx) + channels(lower[u.second]) * wx;
-                    const sum = (top * wy_inv + bottom * wy) >> @splat(8);
-                    const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
-                    lay(p, pixel, invert);
-                }
+            for (dst_row, across) |*p, u| {
+                const sum = if (wy_s == 0)
+                    mixRow(upper, u.first, u.second, u.weight) >> @splat(4)
+                else
+                    (mixRow(upper, u.first, u.second, u.weight) * wy_inv + mixRow(lower, u.first, u.second, u.weight) * wy) >> @splat(8);
+                lay(p, @bitCast(@as(@Vector(4, u8), @intCast(sum))), invert);
             }
         }
     }
+}
+
+inline fn mixRow(row: []const u32, first: u32, second: u32, weight: u16) @Vector(4, u16) {
+    const wx: @Vector(4, u16) = @splat(weight);
+    return channels(row[first]) * (@as(@Vector(4, u16), @splat(16)) - wx) + channels(row[second]) * wx;
 }
 
 inline fn lay(p: *u32, pixel: u32, invert: bool) void {
@@ -630,7 +624,6 @@ pub fn roundShadow(c: *Canvas, area: [4]f32, hole: Rect, radius: f32, deviation:
         const down255 = down * 255;
         const mid_l: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(@ceil(left_mid - 0.5))) - r.left, 0, r.right - r.left));
         const mid_r: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(@floor(right_mid - 0.5))) - r.left + 1, 0, r.right - r.left));
-        const wide_enough = (area[2] - area[0]) >= 2.0 * near + 6.0 * deviation;
         for ([2][2]usize{ .{ 0, cut[0] }, .{ cut[1], row.len } }) |seg| {
             const s0 = seg[0];
             const s1 = seg[1];
@@ -638,17 +631,11 @@ pub fn roundShadow(c: *Canvas, area: [4]f32, hole: Rect, radius: f32, deviation:
             // Middle band: [max(s0, mid_l), min(s1, mid_r))
             if (down255 >= 0.5) straight.blend(row, @max(s0, mid_l), @min(s1, mid_r), down255);
             // Corners: [s0, min(s1, mid_l)) and [max(s0, mid_l, mid_r), s1)
-            inline for (.{ true, false }) |is_left| {
-                const from = if (is_left) s0 else @max(s0, mid_l, mid_r);
-                const to = if (is_left) @min(s1, mid_l) else s1;
-                if (from < to) for (from..to) |col| {
+            for ([2][2]usize{ .{ s0, @min(s1, mid_l) }, .{ @max(s0, mid_l, mid_r), s1 } }) |corner| {
+                if (corner[0] < corner[1]) for (corner[0]..corner[1]) |col| {
                     const x = middleOf(r.left, col);
                     var sum: f32 = 0;
-                    if (wide_enough) {
-                        for (0..active) |k| sum += row_w[k] * if (is_left) normal((x - row_l[k]) * inv_dev) else 1.0 - normal((x - row_r[k]) * inv_dev);
-                    } else {
-                        for (0..active) |k| sum += row_w[k] * coveredInv(x, row_l[k], row_r[k], inv_dev);
-                    }
+                    for (0..active) |k| sum += row_w[k] * coveredInv(x, row_l[k], row_r[k], inv_dev);
                     const amount = sum * 255;
                     if (amount >= 0.5) blendShadow(&row[col], source, amount);
                 };

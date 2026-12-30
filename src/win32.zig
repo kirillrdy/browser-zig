@@ -229,14 +229,6 @@ pub const Window = struct {
         };
     }
 
-    fn drawNow(w: *Window) void {
-        const redraw = w.redraw orelse return;
-        if (w.failure != null) return;
-        redraw.call(redraw.context) catch |err| {
-            w.failure = err;
-        };
-    }
-
     /// Looks at the size of the window and the density of its screen.
     fn measure(w: *Window) void {
         var client: Rect = undefined;
@@ -251,7 +243,7 @@ pub const Window = struct {
         w.emit(.resize);
         // The new size should show together with the new frame of the window.
         w.is_frame_pending = false;
-        w.drawNow();
+        platform.Redraw.run(w.redraw, &w.failure);
     }
 
     fn pointerMoved(w: *Window, position: isize) void {
@@ -328,7 +320,7 @@ fn windowProcedure(handle: Handle, message: u32, wide: usize, long: isize) callc
         WM.exit_size_move => _ = KillTimer(handle, 1),
         WM.timer => {
             if (WaitForSingleObject(w.timer, 0) == 0) w.frameDue();
-            w.drawNow();
+            platform.Redraw.run(w.redraw, &w.failure);
         },
         WM.set_cursor => {
             const client_area = 1;

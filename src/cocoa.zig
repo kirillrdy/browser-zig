@@ -249,15 +249,18 @@ pub const Window = struct {
     }
 
     pub fn copy(_: *Window, text: []const u8) !void {
-        writeClipboard(text);
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+        if (send(?Id, class("NSPasteboard"), "generalPasteboard", .{})) |board| writeText(board, text);
     }
 
     /// The text stays valid until the next call.
     pub fn paste(w: *Window) ![]const u8 {
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
         w.clipboard.clearRetainingCapacity();
-        const text = try readClipboard(w.gpa) orelse return "";
-        defer w.gpa.free(text);
-        try w.clipboard.appendSlice(w.gpa, text);
+        const board = send(?Id, class("NSPasteboard"), "generalPasteboard", .{}) orelse return "";
+        try readText(w.gpa, board, &w.clipboard);
         return w.clipboard.items;
     }
 
@@ -408,14 +411,6 @@ pub const Window = struct {
         };
     }
 
-    fn drawNow(w: *Window) void {
-        const redraw = w.redraw orelse return;
-        if (w.failure != null) return;
-        redraw.call(redraw.context) catch |err| {
-            w.failure = err;
-        };
-    }
-
     /// Looks at the size of the window and the density of its screen.
     fn measure(w: *Window) void {
         const size = send(Rect, w.view, "bounds", .{}).size;
@@ -429,7 +424,7 @@ pub const Window = struct {
         w.emit(.resize);
         // The new size should show together with the new frame of the window.
         w.is_frame_pending = false;
-        w.drawNow();
+        platform.Redraw.run(w.redraw, &w.failure);
     }
 
     fn pointerMoved(w: *Window, event: Id) void {
@@ -449,22 +444,10 @@ pub const Window = struct {
 
 const text_type = "public.utf8-plain-text";
 
-fn readClipboard(gpa: Allocator) Allocator.Error!?[]u8 {
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
-    return readText(gpa, send(?Id, class("NSPasteboard"), "generalPasteboard", .{}) orelse return null);
-}
-
-fn writeClipboard(text: []const u8) void {
-    const pool = objc_autoreleasePoolPush();
-    defer objc_autoreleasePoolPop(pool);
-    writeText(send(?Id, class("NSPasteboard"), "generalPasteboard", .{}) orelse return, text);
-}
-
-fn readText(gpa: Allocator, board: Id) Allocator.Error!?[]u8 {
-    const text = send(?Id, board, "stringForType:", .{string(text_type)}) orelse return null;
-    const bytes = send(?[*:0]const u8, text, "UTF8String", .{}) orelse return null;
-    return try gpa.dupe(u8, std.mem.span(bytes));
+fn readText(gpa: Allocator, board: Id, out: *std.ArrayList(u8)) Allocator.Error!void {
+    const text = send(?Id, board, "stringForType:", .{string(text_type)}) orelse return;
+    const bytes = send(?[*:0]const u8, text, "UTF8String", .{}) orelse return;
+    try out.appendSlice(gpa, std.mem.span(bytes));
 }
 
 fn writeText(board: Id, text: []const u8) void {
@@ -480,11 +463,14 @@ test "a clipboard keeps text" {
     // Not the one of the user
     const board = send(?Id, class("NSPasteboard"), "pasteboardWithUniqueName", .{}) orelse return error.SkipZigTest;
     defer send(void, board, "releaseGlobally", .{});
-    try std.testing.expectEqual(null, try readText(std.testing.allocator, board));
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    try readText(std.testing.allocator, board, &text);
+    try std.testing.expectEqualStrings("", text.items);
     writeText(board, "p\u{e4}ss w\u{f6}rd\n\u{1F600}");
-    const text = (try readText(std.testing.allocator, board)) orelse return error.SkipZigTest;
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("p\u{e4}ss w\u{f6}rd\n\u{1F600}", text);
+    try readText(std.testing.allocator, board, &text);
+    if (text.items.len == 0) return error.SkipZigTest;
+    try std.testing.expectEqualStrings("p\u{e4}ss w\u{f6}rd\n\u{1F600}", text.items);
 }
 
 const Flag = struct {
@@ -505,7 +491,7 @@ fn woken(_: Id, _: c_ulong, _: ?*anyopaque) callconv(.c) void {
 fn trackingTick(_: Id, _: ?*anyopaque) callconv(.c) void {
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
-    if (the_window) |w| w.drawNow();
+    if (the_window) |w| platform.Redraw.run(w.redraw, &w.failure);
 }
 
 fn addMenu(app: Id) void {

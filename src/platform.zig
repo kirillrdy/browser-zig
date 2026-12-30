@@ -48,6 +48,14 @@ pub const pixels_per_click = 90;
 pub const Redraw = struct {
     context: *anyopaque,
     call: *const fn (*anyopaque) anyerror!void,
+
+    pub fn run(redraw: ?Redraw, failure: *?anyerror) void {
+        const r = redraw orelse return;
+        if (failure.* != null) return;
+        r.call(r.context) catch |err| {
+            failure.* = err;
+        };
+    }
 };
 
 /// Only the user may read these. On Windows, the folder of the user already sees to that.

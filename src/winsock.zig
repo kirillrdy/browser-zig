@@ -59,27 +59,37 @@ fn wait(io: Io, socket: Handle, condition: Condition) (Io.Cancelable || error{Fa
     }
 }
 
-/// What the last call says went wrong. The operations report different subsets of these.
-const Failure = enum { again, reset, timeout, refused, host_unreachable, network_unreachable, network_down, resources, too_many, unconnected, in_use, unavailable, denied, family, other };
+const wsa_would_block = 10035;
 
-fn failureOf(code: c_int) Failure {
+/// Turns a Winsock error code into the matching error of `E`, or `fallback`.
+fn errorOf(comptime E: type, code: c_int, fallback: E) E {
     return switch (code) {
-        10035 => .again,
-        10052, 10053, 10054 => .reset,
-        10060 => .timeout,
-        10061 => .refused,
-        10064, 10065 => .host_unreachable,
-        10051 => .network_unreachable,
-        10050 => .network_down,
-        10055 => .resources,
-        10024 => .too_many,
-        10057, 10058 => .unconnected,
-        10048 => .in_use,
-        10049 => .unavailable,
-        10013 => .denied,
-        10047 => .family,
-        else => .other,
+        10052, 10053, 10054 => pick(E, &.{ "ConnectionResetByPeer", "ConnectionAborted" }, fallback),
+        10060 => pick(E, &.{ "Timeout", "ConnectionTimedOut" }, fallback),
+        10061 => pick(E, &.{"ConnectionRefused"}, fallback),
+        10064, 10065 => pick(E, &.{"HostUnreachable"}, fallback),
+        10051 => pick(E, &.{"NetworkUnreachable"}, fallback),
+        10050 => pick(E, &.{"NetworkDown"}, fallback),
+        8, 10055 => pick(E, &.{"SystemResources"}, fallback),
+        10024 => pick(E, &.{"ProcessFdQuotaExceeded"}, fallback),
+        10057, 10058 => pick(E, &.{"SocketUnconnected"}, fallback),
+        10048 => pick(E, &.{"AddressInUse"}, fallback),
+        10049 => pick(E, &.{"AddressUnavailable"}, fallback),
+        10013 => pick(E, &.{"AccessDenied"}, fallback),
+        10047 => pick(E, &.{"AddressFamilyUnsupported"}, fallback),
+        11001, 11004 => pick(E, &.{"UnknownHostName"}, fallback),
+        11002, 11003 => pick(E, &.{"NameServerFailure"}, fallback),
+        else => fallback,
     };
+}
+
+fn pick(comptime E: type, comptime names: []const []const u8, fallback: E) E {
+    inline for (names) |name| {
+        inline for (@typeInfo(E).error_set.error_names.?) |e| {
+            if (comptime std.mem.eql(u8, e, name)) return @field(E, name);
+        }
+    }
+    return fallback;
 }
 
 fn start() error{NetworkDown}!void {
@@ -88,17 +98,13 @@ fn start() error{NetworkDown}!void {
     if (WSAStartup(0x0202, &details) != 0) return error.NetworkDown;
 }
 
-fn open(family: c_int) error{ NetworkDown, SystemResources, ProcessFdQuotaExceeded, AddressFamilyUnsupported, Unexpected }!Handle {
+const OpenError = error{ NetworkDown, SystemResources, ProcessFdQuotaExceeded, AddressFamilyUnsupported, Unexpected };
+
+fn open(family: c_int) OpenError!Handle {
     try start();
     const overlapped_not_inherited = 0x81;
     const socket = WSASocketW(family, ws2_32.SOCK.STREAM, ws2_32.IPPROTO.TCP, null, 0, overlapped_not_inherited);
-    if (socket == windows.INVALID_HANDLE_VALUE) return switch (failureOf(WSAGetLastError())) {
-        .network_down => error.NetworkDown,
-        .resources => error.SystemResources,
-        .too_many => error.ProcessFdQuotaExceeded,
-        .family => error.AddressFamilyUnsupported,
-        else => error.Unexpected,
-    };
+    if (socket == windows.INVALID_HANDLE_VALUE) return errorOf(OpenError, WSAGetLastError(), error.Unexpected);
     prepare(socket);
     return socket;
 }
@@ -130,14 +136,9 @@ fn listen(_: ?*anyopaque, address: *const net.IpAddress, options: net.IpAddress.
     const socket = try open(native.any.family);
     errdefer _ = closesocket(socket);
     if (options.reuse_address) _ = setsockopt(socket, ws2_32.SOL.SOCKET, ws2_32.SO.REUSEADDR, &@as(c_int, 1), @sizeOf(c_int));
-    if (bind(socket, &native.any, native_size) != 0 or listenOn(socket, options.kernel_backlog) != 0) return switch (failureOf(WSAGetLastError())) {
-        .in_use => error.AddressInUse,
-        .unavailable => error.AddressUnavailable,
-        .denied => error.AccessDenied,
-        .network_down => error.NetworkDown,
-        .resources => error.SystemResources,
-        else => error.Unexpected,
-    };
+    if (bind(socket, &native.any, native_size) != 0 or listenOn(socket, options.kernel_backlog) != 0) {
+        return errorOf(net.IpAddress.ListenError, WSAGetLastError(), error.Unexpected);
+    }
     return .{ .handle = socket, .address = try localAddress(socket) };
 }
 
@@ -151,14 +152,11 @@ fn accept(userdata: ?*anyopaque, server: Handle, _: net.Server.AcceptOptions) ne
         var address: Address = undefined;
         var size: ws2_32.socklen_t = @sizeOf(Address);
         const socket = acceptFrom(server, &address.any, &size);
-        if (socket == windows.INVALID_HANDLE_VALUE) switch (failureOf(WSAGetLastError())) {
-            .again => continue,
-            .reset => return error.ConnectionAborted,
-            .network_down => return error.NetworkDown,
-            .resources => return error.SystemResources,
-            .too_many => return error.ProcessFdQuotaExceeded,
-            else => return error.SocketNotListening,
-        };
+        if (socket == windows.INVALID_HANDLE_VALUE) {
+            const code = WSAGetLastError();
+            if (code == wsa_would_block) continue;
+            return errorOf(net.Server.AcceptError, code, error.SocketNotListening);
+        }
         prepare(socket);
         return .{ .handle = socket, .address = fromNative(&address) };
     }
@@ -173,7 +171,7 @@ fn connect(userdata: ?*anyopaque, address: *const net.IpAddress, options: net.Ip
     errdefer _ = closesocket(socket);
     var code: c_int = 0;
     if (connectTo(socket, &native.any, native_size) != 0) code = WSAGetLastError();
-    if (failureOf(code) == .again) {
+    if (code == wsa_would_block) {
         code = 0;
         wait(baseOf(userdata), socket, .connected) catch |err| switch (err) {
             error.Canceled => |e| return e,
@@ -183,18 +181,7 @@ fn connect(userdata: ?*anyopaque, address: *const net.IpAddress, options: net.Ip
             },
         };
     }
-    if (code != 0) return switch (failureOf(code)) {
-        .refused => error.ConnectionRefused,
-        .reset => error.ConnectionResetByPeer,
-        .timeout => error.Timeout,
-        .host_unreachable => error.HostUnreachable,
-        .network_unreachable => error.NetworkUnreachable,
-        .unavailable => error.AddressUnavailable,
-        .denied => error.AccessDenied,
-        .network_down => error.NetworkDown,
-        .resources => error.SystemResources,
-        else => error.Unexpected,
-    };
+    if (code != 0) return errorOf(net.IpAddress.ConnectError, code, error.Unexpected);
     return .{ .handle = socket, .address = try localAddress(socket) };
 }
 
@@ -208,12 +195,7 @@ fn shutdown(_: ?*anyopaque, socket: Handle, how: net.ShutdownHow) net.ShutdownEr
         .send => 1,
         .both => 2,
     }) == 0) return;
-    return switch (failureOf(WSAGetLastError())) {
-        .reset => error.ConnectionResetByPeer,
-        .unconnected => error.SocketUnconnected,
-        .network_down => error.NetworkDown,
-        else => error.Unexpected,
-    };
+    return errorOf(net.ShutdownError, WSAGetLastError(), error.Unexpected);
 }
 
 fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
@@ -249,30 +231,34 @@ const Parts = struct {
     }
 };
 
-fn read(io: Io, socket: Handle, data: [][]u8) (Io.Operation.NetRead.Error || Io.Cancelable)!usize {
-    var parts: Parts = .{};
-    for (data) |d| parts.add(d);
+fn transfer(comptime E: type, io: Io, socket: Handle, parts: *const Parts, condition: Condition) (E || Io.Cancelable)!usize {
     if (parts.count == 0) return 0;
     while (true) {
         try io.checkCancel();
         var n: u32 = 0;
         var flags: u32 = 0;
-        if (WSARecv(socket, &parts.all, parts.count, &n, &flags, null, null) == 0) return n;
-        switch (failureOf(WSAGetLastError())) {
-            .again => {},
-            .reset => return error.ConnectionResetByPeer,
-            .timeout => return error.ConnectionTimedOut,
+        const rc = if (condition == .readable)
+            WSARecv(socket, &parts.all, parts.count, &n, &flags, null, null)
+        else
+            WSASend(socket, &parts.all, parts.count, &n, 0, null, null);
+        if (rc == 0) return n;
+        const code = WSAGetLastError();
+        if (code != wsa_would_block) {
             // Like other systems do after a shutdown
-            .unconnected => return 0,
-            .network_down => return error.NetworkDown,
-            .resources => return error.SystemResources,
-            else => return error.Unexpected,
+            if (condition == .readable and (code == 10057 or code == 10058)) return 0;
+            return errorOf(E, code, error.Unexpected);
         }
-        wait(io, socket, .readable) catch |err| switch (err) {
+        wait(io, socket, condition) catch |err| switch (err) {
             error.Canceled => |e| return e,
             error.Failed => return error.Unexpected,
         };
     }
+}
+
+fn read(io: Io, socket: Handle, data: [][]u8) (Io.Operation.NetRead.Error || Io.Cancelable)!usize {
+    var parts: Parts = .{};
+    for (data) |d| parts.add(d);
+    return transfer(Io.Operation.NetRead.Error, io, socket, &parts, .readable);
 }
 
 fn write(io: Io, o: Io.Operation.NetWrite) (Io.Operation.NetWrite.Error || Io.Cancelable)!usize {
@@ -280,26 +266,7 @@ fn write(io: Io, o: Io.Operation.NetWrite) (Io.Operation.NetWrite.Error || Io.Ca
     parts.add(o.header);
     for (o.data[0 .. o.data.len - 1]) |d| parts.add(d);
     for (0..@min(o.splat, parts.all.len)) |_| parts.add(o.data[o.data.len - 1]);
-    if (parts.count == 0) return 0;
-    while (true) {
-        try io.checkCancel();
-        var n: u32 = 0;
-        if (WSASend(o.socket_handle, &parts.all, parts.count, &n, 0, null, null) == 0) return n;
-        switch (failureOf(WSAGetLastError())) {
-            .again => {},
-            .reset => return error.ConnectionResetByPeer,
-            .unconnected => return error.SocketUnconnected,
-            .host_unreachable => return error.HostUnreachable,
-            .network_unreachable => return error.NetworkUnreachable,
-            .network_down => return error.NetworkDown,
-            .resources => return error.SystemResources,
-            else => return error.Unexpected,
-        }
-        wait(io, o.socket_handle, .writable) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            error.Failed => return error.Unexpected,
-        };
-    }
+    return transfer(Io.Operation.NetWrite.Error, io, o.socket_handle, &parts, .writable);
 }
 
 fn lookup(userdata: ?*anyopaque, host: net.HostName, resolved: *Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
@@ -338,14 +305,7 @@ fn lookup(userdata: ?*anyopaque, host: net.HostName, resolved: *Io.Queue(net.Hos
         };
         code = GetAddrInfoExOverlappedResult(&overlapped);
     }
-    switch (code) {
-        0 => {},
-        11001, 11004 => return error.UnknownHostName,
-        11002, 11003 => return error.NameServerFailure,
-        10050 => return error.NetworkDown,
-        8, 10055 => return error.SystemResources,
-        else => return error.Unexpected,
-    }
+    if (code != 0) return errorOf(net.HostName.LookupError, code, error.Unexpected);
 
     var count: usize = 0;
     var next = list;
@@ -354,20 +314,21 @@ fn lookup(userdata: ?*anyopaque, host: net.HostName, resolved: *Io.Queue(net.Hos
         if (native.any.family != ws2_32.AF.INET and native.any.family != ws2_32.AF.INET6) continue;
         var address = fromNative(native);
         address.setPort(options.port);
-        resolved.putOne(io, .{ .address = address }) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            error.Closed => unreachable,
-        };
+        try putResult(io, resolved, .{ .address = address });
         count += 1;
     }
     if (count == 0) return error.NoAddressReturned;
     if (options.canonical_name_buffer) |buffer| {
         @memcpy(buffer[0..host.bytes.len], host.bytes);
-        resolved.putOne(io, .{ .canonical_name = .{ .bytes = buffer[0..host.bytes.len] } }) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            error.Closed => unreachable,
-        };
+        try putResult(io, resolved, .{ .canonical_name = .{ .bytes = buffer[0..host.bytes.len] } });
     }
+}
+
+fn putResult(io: Io, resolved: *Io.Queue(net.HostName.LookupResult), item: net.HostName.LookupResult) Io.Cancelable!void {
+    resolved.putOne(io, item) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Closed => unreachable,
+    };
 }
 
 /// Closing the file unlocks it.

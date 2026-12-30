@@ -344,17 +344,10 @@ const Generator = struct {
         try g.expectStack(.r11, slow);
 
         try g.pushFrame(.rax);
-        try a.load(.qword, .rax, at(.r10, @offsetOf(Site, "code")));
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "code")), .rax);
-        try a.load(.qword, .rax, at(.r10, @offsetOf(Site, "closure")));
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "closure")), .rax);
+        try g.storeSiteFrame(Site, .rax);
         try a.load(.qword, .rax, .{ .base = registers, .index = .rsi, .disp = 8 });
         try a.store(.qword, at(.r14, @offsetOf(Frame, "this")), .rax);
-        try a.lea(.rsi, .{ .base = registers, .index = .rsi, .disp = 16 });
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "arguments")), .rsi);
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "arguments") + 8), .rdi);
-        try a.storeWord(at(.r14, @offsetOf(Frame, "destination")), .r8);
-        try g.initFrameDefaults();
+        try g.storeArgs(16, .rdi);
         try g.takeRegisters(.r11);
         try g.enterSite(Site);
 
@@ -376,10 +369,7 @@ const Generator = struct {
         try a.store(.qword, at(.r10, @offsetOf(Site, "register_count")), .r14);
         try a.load(.qword, .r14, at(.r9, @offsetOf(Closure, "realm")));
         try a.store(.qword, at(.r10, @offsetOf(Site, "realm")), .r14);
-        try a.load(.qword, .r14, at(.r9, @offsetOf(Closure, "external")));
-        try a.lea(.r11, at(.r9, @sizeOf(Closure)));
-        try a.testRegister(.qword, .r14, .r14);
-        try a.moveIf(.equal, .r14, .r11);
+        try g.upvalueTable(.r9, .r14, .r11);
         try a.store(.qword, at(.r10, @offsetOf(Site, "upvalue_table")), .r14);
         try g.restoreIntBits();
         try a.jump(known);
@@ -437,12 +427,8 @@ const Generator = struct {
         try a.store(.qword, at(.r14, @offsetOf(Frame, "closure")), .r9);
         try a.load(.qword, .r11, .{ .base = registers, .index = .rsi, .disp = 16 });
         try a.store(.qword, at(.r14, @offsetOf(Frame, "this")), .r11);
-        try a.lea(.rsi, .{ .base = registers, .index = .rsi, .disp = 24 });
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "arguments")), .rsi);
         try a.aluImmediate(.qword, .sub, .rdi, 1);
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "arguments") + 8), .rdi);
-        try a.storeWord(at(.r14, @offsetOf(Frame, "destination")), .r8);
-        try g.initFrameDefaults();
+        try g.storeArgs(24, .rdi);
         try g.takeRegisters(.r10);
         try g.useClosure();
         try g.restoreIntBits();
@@ -524,8 +510,6 @@ const Generator = struct {
         try a.store(.qword, at(.r14, @offsetOf(Frame, "code")), .rdi);
         try a.store(.qword, at(.r14, @offsetOf(Frame, "closure")), .r9);
         try a.store(.qword, at(.r14, @offsetOf(Frame, "this")), .rsi);
-        try a.storeWord(at(.r14, @offsetOf(Frame, "destination")), .r8);
-        try g.initFrameDefaults();
         try a.load(.qword, .rcx, at(machine, vm.stack_top));
         try a.store(.qword, at(.r14, @offsetOf(Frame, "previous_top")), .rcx);
         try a.load(.qword, .rdx, at(machine, vm.stack_pointer));
@@ -589,16 +573,9 @@ const Generator = struct {
 
         try g.pushFrame(.rax);
         try a.alu(.qword, .or_, .rax, object_bits);
-        try a.load(.qword, .r11, at(.r10, @offsetOf(ConstructSite, "code")));
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "code")), .r11);
-        try a.load(.qword, .r11, at(.r10, @offsetOf(ConstructSite, "closure")));
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "closure")), .r11);
+        try g.storeSiteFrame(ConstructSite, .r11);
         try a.store(.qword, at(.r14, @offsetOf(Frame, "this")), .r9);
-        try a.lea(.rsi, .{ .base = registers, .index = .rsi, .disp = 16 });
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "arguments")), .rsi);
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "arguments") + 8), .rdi);
-        try a.storeWord(at(.r14, @offsetOf(Frame, "destination")), .r8);
-        try g.initFrameDefaults();
+        try g.storeArgs(16, .rdi);
         try a.storeByteImmediate(at(.r14, @offsetOf(Frame, "is_construct")), 1);
         try a.store(.qword, at(.r14, @offsetOf(Frame, "new_target")), .rax);
         try a.fromXmm(.r11, .xmm2);
@@ -630,8 +607,6 @@ const Generator = struct {
     fn findProperty(g: *Generator, fills: bool, failed_label: Assembler.Label) !void {
         const a = &g.a;
         const slow = try a.label();
-        const near = try a.label();
-        const found = try a.label();
         const accessor = try a.label();
         const acc_has_getter = try a.label();
         const Cache = bytecode.Cache;
@@ -641,15 +616,8 @@ const Generator = struct {
         try a.testRegister(.dword, .rdx, .rdx);
         try a.jumpIf(.sign, accessor);
         comptime std.debug.assert(@backingInt(Lookup.Place{ .slot = 0, .writable = false, .accessor = true }) == 1 << 31);
-        try g.findHolder(slow);
-        try a.aluImmediate(.dword, .cmp, .rdx, Object.inline_count);
-        try a.jumpIf(.below, near);
-        try a.load(.qword, .r8, at(.rax, @offsetOf(Object, "slots")));
-        try a.lea(.r8, .{ .base = .r8, .index = .rdx, .scale = 3, .disp = -Object.inline_count * 8 });
-        try a.jump(found);
-        a.bind(near);
-        try a.lea(.r8, .{ .base = .rax, .index = .rdx, .scale = 3, .disp = @offsetOf(Object, "inline_slots") });
-        a.bind(found);
+        try g.findHolder(.rsi, .rdx, .rax, .rax, .rdi, .rax, slow);
+        try g.slotAddress(.r8, .rax, .rdx);
         try a.load(.qword, .rax, at(.r8, 0));
         try a.alu(.qword, .cmp, .rax, empty);
         try a.jumpIf(.equal, slow);
@@ -664,11 +632,7 @@ const Generator = struct {
             try a.store(.dword, at(.rcx, @offsetOf(Cache, "epoch")), .rsi);
             try a.testRegister(.qword, .rdi, .rdi);
             try a.jumpIf(.not_equal, inherited);
-            try a.memoryImmediate(.qword, .cmp, at(.rcx, @offsetOf(Cache, "quick_shape")), 0);
-            try a.jumpIf(.not_equal, other);
-            try a.aluMemory(.dword, .cmp, .rdx, at(.rcx, @offsetOf(Cache, "quick_slot")));
-            try a.jumpIf(.not_equal, other);
-            try a.store(.qword, at(.rcx, @offsetOf(Cache, "quick_shape")), .r11);
+            try g.fillQuickOwn(.r11, .rdx, other);
             a.bind(other);
             try a.ret();
             a.bind(inherited);
@@ -685,7 +649,7 @@ const Generator = struct {
 
         a.bind(accessor);
         try a.move(.qword, .r11, .rax);
-        try g.findHolder(slow);
+        try g.findHolder(.rsi, .rdx, .rax, .rax, .rdi, .rax, slow);
         try g.loadSlot(.r8, .r8, .rax, .rdx);
         try g.stripTag(.r8);
         try a.load(.qword, .rcx, at(.r8, @offsetOf(object.Accessor, "getter")));
@@ -735,12 +699,8 @@ const Generator = struct {
     /// Stores rax in the property with the key in rdi of the object at rsi. `caches` says that rcx has the cache of the instruction.
     fn storeFound(g: *Generator, caches: bool, slow: Assembler.Label, helper_label: Assembler.Label, failed_label: Assembler.Label) !void {
         const a = &g.a;
-        const near = try a.label();
-        const stored = try a.label();
         const other = try a.label();
         const setter = try a.label();
-        const set_own = try a.label();
-        const set_near = try a.label();
         const Cache = bytecode.Cache;
         try g.lookUp(.r10, .rsi, slow);
         try a.load(.dword, .r8, at(.r10, @offsetOf(Lookup, "place")));
@@ -754,40 +714,20 @@ const Generator = struct {
         try a.aluImmediate(.dword, .cmp, .r11, 1);
         try a.jumpIf(.not_equal, slow);
         try a.aluImmediate(.dword, .and_, .r8, std.math.maxInt(u30));
-        try a.aluImmediate(.dword, .cmp, .r8, Object.inline_count);
-        try a.jumpIf(.below, near);
-        try a.load(.qword, .r11, at(.rsi, @offsetOf(Object, "slots")));
-        try a.store(.qword, .{ .base = .r11, .index = .r8, .scale = 3, .disp = -Object.inline_count * 8 }, .rax);
-        if (caches) try a.jump(stored) else try a.ret();
-        a.bind(near);
-        try a.store(.qword, .{ .base = .rsi, .index = .r8, .scale = 3, .disp = @offsetOf(Object, "inline_slots") }, .rax);
-        a.bind(stored);
+        try g.slotAddress(.r11, .rsi, .r8);
+        try a.store(.qword, at(.r11, 0), .rax);
         if (caches) {
             try a.store(.qword, at(.rcx, @offsetOf(Cache, "shape")), .rdx);
             try a.storeImmediate(.qword, at(.rcx, @offsetOf(Cache, "holder")), 0);
             try a.storeImmediate(.qword, at(.rcx, @offsetOf(Cache, "next_shape")), 0);
             try a.store(.dword, at(.rcx, @offsetOf(Cache, "slot")), .r8);
-            try a.memoryImmediate(.qword, .cmp, at(.rcx, @offsetOf(Cache, "quick_shape")), 0);
-            try a.jumpIf(.not_equal, other);
-            try a.aluMemory(.dword, .cmp, .r8, at(.rcx, @offsetOf(Cache, "quick_slot")));
-            try a.jumpIf(.not_equal, other);
-            try a.store(.qword, at(.rcx, @offsetOf(Cache, "quick_shape")), .rdx);
+            try g.fillQuickOwn(.rdx, .r8, other);
             a.bind(other);
         }
         try a.ret();
 
         a.bind(setter);
-        try a.aluImmediate(.dword, .and_, .r8, std.math.maxInt(u30));
-        try a.load(.qword, .rdi, at(.r10, @offsetOf(Lookup, "holder")));
-        try a.testRegister(.qword, .rdi, .rdi);
-        try a.jumpIf(.equal, set_own);
-        try a.load(.dword, .r11, at(.r10, @offsetOf(Lookup, "epoch")));
-        try a.aluMemory(.dword, .cmp, .r11, at(machine, vm.prototype_epoch));
-        try a.jumpIf(.not_equal, slow);
-        try a.jump(set_near);
-        a.bind(set_own);
-        try a.move(.qword, .rdi, .rsi);
-        a.bind(set_near);
+        try g.findHolder(.r10, .r8, .rsi, .rdi, .rdi, .r11, slow);
         try g.loadSlot(.r11, .r11, .rdi, .r8);
         try g.stripTag(.r11);
         try a.load(.qword, .rcx, at(.r11, @offsetOf(object.Accessor, "setter")));
@@ -912,33 +852,54 @@ const Generator = struct {
         try a.jumpIf(.not_equal, missing);
     }
 
-    /// Expects an object in rax and its lookup in rsi and rdx. Has the object with the property in rax, and in rdi unless it is the same.
-    fn findHolder(g: *Generator, outdated: Assembler.Label) !void {
+    /// Masks `place` to a slot index, checks `prototype_epoch` if inherited, puts the raw holder (0 if own)
+    /// in `holder`, and puts the object that owns the slot in `target`.
+    fn findHolder(g: *Generator, entry: Assembler.Reg, place: Assembler.Reg, receiver: Assembler.Reg, target: Assembler.Reg, holder: Assembler.Reg, scratch: Assembler.Reg, outdated: Assembler.Label) !void {
         const a = &g.a;
         const own = try a.label();
-        try a.aluImmediate(.dword, .and_, .rdx, std.math.maxInt(u30));
-        try a.load(.qword, .rdi, at(.rsi, @offsetOf(Lookup, "holder")));
-        try a.testRegister(.qword, .rdi, .rdi);
+        try a.aluImmediate(.dword, .and_, place, std.math.maxInt(u30));
+        try a.load(.qword, holder, at(entry, @offsetOf(Lookup, "holder")));
+        try a.testRegister(.qword, holder, holder);
         try a.jumpIf(.equal, own);
-        try a.load(.dword, .rax, at(.rsi, @offsetOf(Lookup, "epoch")));
-        try a.aluMemory(.dword, .cmp, .rax, at(machine, vm.prototype_epoch));
+        try a.load(.dword, scratch, at(entry, @offsetOf(Lookup, "epoch")));
+        try a.aluMemory(.dword, .cmp, scratch, at(machine, vm.prototype_epoch));
         try a.jumpIf(.not_equal, outdated);
-        try a.move(.qword, .rax, .rdi);
+        if (target != holder) try a.move(.qword, target, holder);
+        const done = if (target != receiver) try a.label() else null;
+        if (done) |d| try a.jump(d);
         a.bind(own);
+        if (target != receiver) try a.move(.qword, target, receiver);
+        if (done) |d| a.bind(d);
     }
 
-    fn loadSlot(g: *Generator, to: Assembler.Reg, scratch: Assembler.Reg, o: Assembler.Reg, index: Assembler.Reg) !void {
+    fn fillQuickOwn(g: *Generator, shape: Assembler.Reg, slot: Assembler.Reg, skip: Assembler.Label) !void {
+        const a = &g.a;
+        const Cache = bytecode.Cache;
+        try a.memoryImmediate(.qword, .cmp, at(.rcx, @offsetOf(Cache, "quick_shape")), 0);
+        try a.jumpIf(.not_equal, skip);
+        try a.aluMemory(.dword, .cmp, slot, at(.rcx, @offsetOf(Cache, "quick_slot")));
+        try a.jumpIf(.not_equal, skip);
+        try a.store(.qword, at(.rcx, @offsetOf(Cache, "quick_shape")), shape);
+    }
+
+    /// Puts the address of slot `index` of object `o` into `dest`.
+    fn slotAddress(g: *Generator, dest: Assembler.Reg, o: Assembler.Reg, index: Assembler.Reg) !void {
         const a = &g.a;
         const near = try a.label();
         const done = try a.label();
         try a.aluImmediate(.dword, .cmp, index, Object.inline_count);
         try a.jumpIf(.below, near);
-        try a.load(.qword, scratch, at(o, @offsetOf(Object, "slots")));
-        try a.load(.qword, to, .{ .base = scratch, .index = index, .scale = 3, .disp = -Object.inline_count * 8 });
+        try a.load(.qword, dest, at(o, @offsetOf(Object, "slots")));
+        try a.lea(dest, .{ .base = dest, .index = index, .scale = 3, .disp = -Object.inline_count * 8 });
         try a.jump(done);
         a.bind(near);
-        try a.load(.qword, to, .{ .base = o, .index = index, .scale = 3, .disp = @offsetOf(Object, "inline_slots") });
+        try a.lea(dest, .{ .base = o, .index = index, .scale = 3, .disp = @offsetOf(Object, "inline_slots") });
         a.bind(done);
+    }
+
+    fn loadSlot(g: *Generator, to: Assembler.Reg, scratch: Assembler.Reg, o: Assembler.Reg, index: Assembler.Reg) !void {
+        try g.slotAddress(scratch, o, index);
+        try g.a.load(.qword, to, at(scratch, 0));
     }
 
     /// Goes to `full` when garbage should be collected first.
@@ -959,7 +920,8 @@ const Generator = struct {
         try a.jumpIf(.above_equal, full);
     }
 
-    /// Leaves the current frame at the instruction after rdx, returning to rcx, and has the next one in r14.
+    /// Leaves the current frame at the instruction after rdx, returning to rcx, and prepares the next one in r14
+    /// with destination r8 and default fields.
     fn pushFrame(g: *Generator, callee: Assembler.Reg) !void {
         const a = &g.a;
         try a.load(.qword, .r14, at(.rsp, 0));
@@ -969,6 +931,40 @@ const Generator = struct {
         try a.aluImmediate(.qword, .add, .r14, @sizeOf(Frame));
         try a.store(.qword, at(.rsp, 0), .r14);
         try a.store(.qword, at(.r14, @offsetOf(Frame, "callee")), callee);
+        try a.storeWord(at(.r14, @offsetOf(Frame, "destination")), .r8);
+        try g.initFrameDefaults();
+    }
+
+    fn storeSiteFrame(g: *Generator, comptime T: type, scratch: Assembler.Reg) !void {
+        const a = &g.a;
+        try a.load(.qword, scratch, at(.r10, @offsetOf(T, "code")));
+        try a.store(.qword, at(.r14, @offsetOf(Frame, "code")), scratch);
+        try a.load(.qword, scratch, at(.r10, @offsetOf(T, "closure")));
+        try a.store(.qword, at(.r14, @offsetOf(Frame, "closure")), scratch);
+    }
+
+    fn storeArgs(g: *Generator, disp: i32, count: Assembler.Reg) !void {
+        const a = &g.a;
+        try a.lea(.rsi, .{ .base = registers, .index = .rsi, .disp = disp });
+        try a.store(.qword, at(.r14, @offsetOf(Frame, "arguments")), .rsi);
+        try a.store(.qword, at(.r14, @offsetOf(Frame, "arguments") + 8), count);
+    }
+
+    fn upvalueTable(g: *Generator, closure_reg: Assembler.Reg, dest: Assembler.Reg, scratch: Assembler.Reg) !void {
+        const a = &g.a;
+        try a.load(.qword, dest, at(closure_reg, @offsetOf(Closure, "external")));
+        try a.lea(scratch, at(closure_reg, @sizeOf(Closure)));
+        try a.testRegister(.qword, dest, dest);
+        try a.moveIf(.equal, dest, scratch);
+    }
+
+    fn switchRealm(g: *Generator, from: Assembler.Reg, comptime T: type) !void {
+        const a = &g.a;
+        try a.load(.qword, .rcx, at(machine, vm.realm));
+        try a.store(.qword, at(.r14, @offsetOf(Frame, "previous_realm")), .rcx);
+        try a.load(.qword, .rcx, at(from, @offsetOf(T, "realm")));
+        try a.store(.qword, at(machine, vm.realm), .rcx);
+        try a.memoryImmediate(.dword, .add, at(machine, vm.depth), 1);
     }
 
     /// Gives the frame in r14 the part of the stack up to `top`.
@@ -985,13 +981,9 @@ const Generator = struct {
     /// Enters the frame in r14 for the function that the site at r10 knows.
     fn enterSite(g: *Generator, comptime T: type) !void {
         const a = &g.a;
-        try a.load(.qword, .rcx, at(machine, vm.realm));
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "previous_realm")), .rcx);
-        try a.load(.qword, .rcx, at(.r10, @offsetOf(T, "realm")));
-        try a.store(.qword, at(machine, vm.realm), .rcx);
+        try g.switchRealm(.r10, T);
         try a.load(.qword, .rcx, at(.r10, @offsetOf(T, "upvalue_table")));
         try a.store(.qword, at(.r14, @offsetOf(Frame, "upvalue_table")), .rcx);
-        try a.memoryImmediate(.dword, .add, at(machine, vm.depth), 1);
         try g.restoreIntBits();
         try a.load(.qword, .r11, at(.r10, @offsetOf(T, "entry")));
         try a.jumpRegister(.r11);
@@ -999,17 +991,9 @@ const Generator = struct {
 
     /// Gives the frame in r14 the realm and upvalues of the closure in r9.
     fn useClosure(g: *Generator) !void {
-        const a = &g.a;
-        try a.load(.qword, .rcx, at(machine, vm.realm));
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "previous_realm")), .rcx);
-        try a.load(.qword, .rcx, at(.r9, @offsetOf(Closure, "realm")));
-        try a.store(.qword, at(machine, vm.realm), .rcx);
-        try a.load(.qword, .rcx, at(.r9, @offsetOf(Closure, "external")));
-        try a.lea(.rdx, at(.r9, @sizeOf(Closure)));
-        try a.testRegister(.qword, .rcx, .rcx);
-        try a.moveIf(.equal, .rcx, .rdx);
-        try a.store(.qword, at(.r14, @offsetOf(Frame, "upvalue_table")), .rcx);
-        try a.memoryImmediate(.dword, .add, at(machine, vm.depth), 1);
+        try g.switchRealm(.r9, Closure);
+        try g.upvalueTable(.r9, .rcx, .rdx);
+        try g.a.store(.qword, at(.r14, @offsetOf(Frame, "upvalue_table")), .rcx);
     }
 
     /// Puts the result of a native function where the call wants it.
