@@ -995,7 +995,7 @@ fn wouldContext(t: Table, glyphs: []const u32) bool {
 fn wouldChain(t: Table, glyphs: []const u32, no_context: bool) bool {
     if (t.u16At(0) == 3) {
         const c: Chain = .{ .t = t.from(2), .skipped = 1 };
-        if (c.inputCount() == 0 or coverage(child(t, c.inputStart() + 2), glyphs[0]) == null) return false;
+        if (c.inputCount() == 0 or coverage(child(t, c.inputStart() + 4), glyphs[0]) == null) return false;
         return wouldChainRule(c, .{ .covered = t }, glyphs, no_context);
     }
     const by_class = t.u16At(0) == 2;
@@ -1013,4 +1013,12 @@ fn wouldChain(t: Table, glyphs: []const u32, no_context: bool) bool {
 fn wouldChainRule(c: Chain, matcher: Matcher, glyphs: []const u32, no_context: bool) bool {
     if (no_context and (c.t.u16At(0) != 0 or c.t.u16At(c.aheadStart()) != 0)) return false;
     return c.inputCount() == glyphs.len and wouldMatch(c.t.from(c.inputStart() + 2 + c.skipped * 2), matcher, glyphs);
+}
+
+test "whether a chain with coverage tables would apply" {
+    const words = [_]u16{ 3, 0, 1, 12, 0, 0, 1, 1, 5 };
+    var bytes: [words.len * 2]u8 = undefined;
+    for (words, 0..) |w, i| std.mem.writeInt(u16, bytes[i * 2 ..][0..2], w, .big);
+    try std.testing.expect(wouldChain(.{ .bytes = &bytes }, &.{5}, true));
+    try std.testing.expect(!wouldChain(.{ .bytes = &bytes }, &.{6}, true));
 }
