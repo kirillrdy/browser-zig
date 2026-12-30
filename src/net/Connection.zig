@@ -68,8 +68,7 @@ pub fn over(p: *Pool, stream: Io.net.Stream) Allocator.Error!*Connection {
     const c = try p.gpa.create(Connection);
     errdefer p.gpa.destroy(c);
     const buffer = try p.gpa.alloc(u8, socket_read_size + tls_read_size + write_size + socket_write_size);
-    // On Windows, winsock.zig already does this.
-    if (!platform.is_windows) std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+    platform.sendAtOnce(stream.socket.handle);
     c.* = .{
         .gpa = p.gpa,
         .io = p.io,

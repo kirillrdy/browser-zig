@@ -1,5 +1,5 @@
 //! Sockets, names of hosts and locks of files on Windows. The standard library talks to the drivers behind
-//! these directly, in ways that Wine does not understand.
+//! these directly, in ways that Wine does not understand. It also panics when asked to change permissions.
 
 const std = @import("std");
 const windows = std.os.windows;
@@ -7,6 +7,7 @@ const ws2_32 = windows.ws2_32;
 const Io = std.Io;
 const net = Io.net;
 const Handle = windows.HANDLE;
+const Wake = @import("win32.zig").Wake;
 
 pub fn wrap(io: Io) Io {
     std.debug.assert(io.vtable == base);
@@ -20,6 +21,7 @@ const vtable: Io.VTable = blk: {
     var v = base.*;
     v.operate = operate;
     v.dirCreateFile = createFile;
+    v.dirSetPermissions = setPermissions;
     v.netListenIp = listen;
     v.netAccept = accept;
     v.netConnectIp = connect;
@@ -80,10 +82,14 @@ fn failureOf(code: c_int) Failure {
     };
 }
 
-fn open(family: c_int) error{ NetworkDown, SystemResources, ProcessFdQuotaExceeded, AddressFamilyUnsupported, Unexpected }!Handle {
+fn start() error{NetworkDown}!void {
     // It counts how often it is called, and does nothing after the first time.
     var details: [512]u8 align(8) = undefined;
     if (WSAStartup(0x0202, &details) != 0) return error.NetworkDown;
+}
+
+fn open(family: c_int) error{ NetworkDown, SystemResources, ProcessFdQuotaExceeded, AddressFamilyUnsupported, Unexpected }!Handle {
+    try start();
     const overlapped_not_inherited = 0x81;
     const socket = WSASocketW(family, ws2_32.SOCK.STREAM, ws2_32.IPPROTO.TCP, null, 0, overlapped_not_inherited);
     if (socket == windows.INVALID_HANDLE_VALUE) return switch (failureOf(WSAGetLastError())) {
@@ -100,49 +106,31 @@ fn open(family: c_int) error{ NetworkDown, SystemResources, ProcessFdQuotaExceed
 fn prepare(socket: Handle) void {
     const nonblocking: c_int = @bitCast(@as(u32, 0x8004667E));
     _ = ioctlsocket(socket, nonblocking, &@as(u32, 1));
-    const no_delay = 1;
-    _ = setsockopt(socket, ws2_32.IPPROTO.TCP, no_delay, &@as(c_int, 1), @sizeOf(c_int));
 }
 
-const Address = extern union {
-    any: ws2_32.sockaddr,
-    in: ws2_32.sockaddr.in,
-    in6: ws2_32.sockaddr.in6,
+pub fn sendAtOnce(socket: Handle) void {
+    _ = setsockopt(socket, ws2_32.IPPROTO.TCP, ws2_32.TCP.NODELAY, &@as(c_int, 1), @sizeOf(c_int));
+}
 
-    fn from(address: *const net.IpAddress) Address {
-        return switch (address.*) {
-            .ip4 => |a| .{ .in = .{ .port = std.mem.nativeToBig(u16, a.port), .addr = @bitCast(a.bytes) } },
-            .ip6 => |a| .{ .in6 = .{ .port = std.mem.nativeToBig(u16, a.port), .flowinfo = a.flow, .addr = a.bytes, .scope_id = a.interface.index } },
-        };
-    }
-
-    fn size(a: *const Address) c_int {
-        return if (a.any.family == ws2_32.AF.INET6) @sizeOf(ws2_32.sockaddr.in6) else @sizeOf(ws2_32.sockaddr.in);
-    }
-
-    fn to(a: *const Address) ?net.IpAddress {
-        return switch (a.any.family) {
-            ws2_32.AF.INET => .{ .ip4 = .{ .bytes = @bitCast(a.in.addr), .port = std.mem.bigToNative(u16, a.in.port) } },
-            ws2_32.AF.INET6 => .{ .ip6 = .{ .bytes = a.in6.addr, .port = std.mem.bigToNative(u16, a.in6.port), .flow = a.in6.flowinfo, .interface = .{ .index = a.in6.scope_id } } },
-            else => null,
-        };
-    }
-};
+const Address = Io.Threaded.PosixAddress;
+const toNative = Io.Threaded.addressToPosix;
+const fromNative = Io.Threaded.addressFromPosix;
 
 fn localAddress(socket: Handle) error{Unexpected}!net.IpAddress {
     var address: Address = undefined;
-    var size: c_int = @sizeOf(Address);
+    var size: ws2_32.socklen_t = @sizeOf(Address);
     if (getsockname(socket, &address.any, &size) != 0) return error.Unexpected;
-    return address.to() orelse error.Unexpected;
+    return fromNative(&address);
 }
 
 fn listen(_: ?*anyopaque, address: *const net.IpAddress, options: net.IpAddress.ListenOptions) net.IpAddress.ListenError!net.Socket {
     if (options.mode != .stream) return error.SocketModeUnsupported;
-    const native: Address = .from(address);
+    var native: Address = undefined;
+    const native_size = toNative(address, &native);
     const socket = try open(native.any.family);
     errdefer _ = closesocket(socket);
     if (options.reuse_address) _ = setsockopt(socket, ws2_32.SOL.SOCKET, ws2_32.SO.REUSEADDR, &@as(c_int, 1), @sizeOf(c_int));
-    if (bind(socket, &native.any, native.size()) != 0 or listenOn(socket, options.kernel_backlog) != 0) return switch (failureOf(WSAGetLastError())) {
+    if (bind(socket, &native.any, native_size) != 0 or listenOn(socket, options.kernel_backlog) != 0) return switch (failureOf(WSAGetLastError())) {
         .in_use => error.AddressInUse,
         .unavailable => error.AddressUnavailable,
         .denied => error.AccessDenied,
@@ -161,7 +149,7 @@ fn accept(userdata: ?*anyopaque, server: Handle, _: net.Server.AcceptOptions) ne
             error.Failed => return error.SocketNotListening,
         };
         var address: Address = undefined;
-        var size: c_int = @sizeOf(Address);
+        var size: ws2_32.socklen_t = @sizeOf(Address);
         const socket = acceptFrom(server, &address.any, &size);
         if (socket == windows.INVALID_HANDLE_VALUE) switch (failureOf(WSAGetLastError())) {
             .again => continue,
@@ -171,20 +159,20 @@ fn accept(userdata: ?*anyopaque, server: Handle, _: net.Server.AcceptOptions) ne
             .too_many => return error.ProcessFdQuotaExceeded,
             else => return error.SocketNotListening,
         };
-        errdefer _ = closesocket(socket);
         prepare(socket);
-        return .{ .handle = socket, .address = address.to() orelse return error.Unexpected };
+        return .{ .handle = socket, .address = fromNative(&address) };
     }
 }
 
 fn connect(userdata: ?*anyopaque, address: *const net.IpAddress, options: net.IpAddress.ConnectOptions) net.IpAddress.ConnectError!net.Socket {
     if (options.mode != .stream) return error.SocketModeUnsupported;
     if (options.timeout != .none) return error.OptionUnsupported;
-    const native: Address = .from(address);
+    var native: Address = undefined;
+    const native_size = toNative(address, &native);
     const socket = try open(native.any.family);
     errdefer _ = closesocket(socket);
     var code: c_int = 0;
-    if (connectTo(socket, &native.any, native.size()) != 0) code = WSAGetLastError();
+    if (connectTo(socket, &native.any, native_size) != 0) code = WSAGetLastError();
     if (failureOf(code) == .again) {
         code = 0;
         wait(baseOf(userdata), socket, .connected) catch |err| switch (err) {
@@ -250,7 +238,7 @@ const Parts = struct {
     count: u32 = 0,
 
     fn add(p: *Parts, bytes: []const u8) void {
-        if (bytes.len == 0 or p.count == p.all.len) return;
+        if (bytes.len == 0 or p.isFull()) return;
         p.all[p.count] = .{ .len = @intCast(@min(bytes.len, std.math.maxInt(i32))), .start = bytes.ptr };
         p.count += 1;
     }
@@ -263,7 +251,7 @@ const Parts = struct {
 
 fn read(io: Io, socket: Handle, data: [][]u8) (Io.Operation.NetRead.Error || Io.Cancelable)!usize {
     var parts: Parts = .{};
-    for (data) |d| if (!parts.isFull()) parts.add(d);
+    for (data) |d| parts.add(d);
     if (parts.count == 0) return 0;
     while (true) {
         try io.checkCancel();
@@ -290,8 +278,8 @@ fn read(io: Io, socket: Handle, data: [][]u8) (Io.Operation.NetRead.Error || Io.
 fn write(io: Io, o: Io.Operation.NetWrite) (Io.Operation.NetWrite.Error || Io.Cancelable)!usize {
     var parts: Parts = .{};
     parts.add(o.header);
-    for (o.data[0 .. o.data.len - 1]) |d| if (!parts.isFull()) parts.add(d);
-    for (0..@min(o.splat, parts.all.len)) |_| if (!parts.isFull()) parts.add(o.data[o.data.len - 1]);
+    for (o.data[0 .. o.data.len - 1]) |d| parts.add(d);
+    for (0..@min(o.splat, parts.all.len)) |_| parts.add(o.data[o.data.len - 1]);
     if (parts.count == 0) return 0;
     while (true) {
         try io.checkCancel();
@@ -317,8 +305,7 @@ fn write(io: Io, o: Io.Operation.NetWrite) (Io.Operation.NetWrite.Error || Io.Ca
 fn lookup(userdata: ?*anyopaque, host: net.HostName, resolved: *Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
     const io = baseOf(userdata);
     defer resolved.close(io);
-    var details: [512]u8 align(8) = undefined;
-    if (WSAStartup(0x0202, &details) != 0) return error.NetworkDown;
+    try start();
 
     const bare = std.mem.trimEnd(u8, host.bytes, ".");
     // These always mean this computer, but servers for names may not know it.
@@ -333,9 +320,9 @@ fn lookup(userdata: ?*anyopaque, host: net.HostName, resolved: *Io.Queue(net.Hos
         } else 0,
         .kind = ws2_32.SOCK.STREAM,
     };
-    const event = CreateEventW(null, 1, 0, null) orelse return error.SystemResources;
-    defer windows.CloseHandle(event);
-    var overlapped: Overlapped = .{ .event = event };
+    const done: Wake = try .init();
+    defer done.deinit();
+    var overlapped: Overlapped = .{ .event = done.event };
     var request: ?Handle = null;
     var list: ?*AddressInfo = null;
     defer if (list) |l| FreeAddrInfoExW(l);
@@ -343,10 +330,10 @@ fn lookup(userdata: ?*anyopaque, host: net.HostName, resolved: *Io.Queue(net.Hos
     var code = GetAddrInfoExW(wide[0..len :0], null, in_dns, null, &hints, &list, null, &overlapped, null, &request);
     const pending = 997;
     if (code == pending) {
-        while (WaitForSingleObject(event, patience_ms) != 0) io.checkCancel() catch |err| {
+        while (!done.wait(patience_ms)) io.checkCancel() catch |err| {
             _ = GetAddrInfoExCancel(&request);
             // Until then it writes to our variables.
-            _ = WaitForSingleObject(event, std.math.maxInt(u32));
+            _ = done.wait(null);
             return err;
         };
         code = GetAddrInfoExOverlappedResult(&overlapped);
@@ -364,7 +351,8 @@ fn lookup(userdata: ?*anyopaque, host: net.HostName, resolved: *Io.Queue(net.Hos
     var next = list;
     while (next) |info| : (next = info.next) {
         const native: *align(4) const Address = @ptrCast(@alignCast(info.address orelse continue));
-        var address = Address.to(native) orelse continue;
+        if (native.any.family != ws2_32.AF.INET and native.any.family != ws2_32.AF.INET6) continue;
+        var address = fromNative(native);
         address.setPort(options.port);
         resolved.putOne(io, .{ .address = address }) catch |err| switch (err) {
             error.Canceled => |e| return e,
@@ -396,14 +384,16 @@ fn createFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.
     while (true) {
         var overlapped: Overlapped = .{};
         if (LockFileEx(file.handle, flags, 0, std.math.maxInt(u32), std.math.maxInt(u32), &overlapped) != 0) return file;
-        const violation = 33;
-        const pending = 997;
-        switch (GetLastError()) {
-            violation, pending => if (options.lock_nonblocking) return error.WouldBlock,
+        switch (windows.GetLastError()) {
+            .LOCK_VIOLATION, .IO_PENDING => if (options.lock_nonblocking) return error.WouldBlock,
             else => return error.Unexpected,
         }
         try io.sleep(.fromMilliseconds(10), .awake);
     }
+}
+
+fn setPermissions(_: ?*anyopaque, _: Io.Dir, _: Io.Dir.Permissions) Io.Dir.SetPermissionsError!void {
+    return error.PermissionDenied;
 }
 
 const SocketSet = extern struct { count: u32, sockets: [1]Handle };
@@ -423,8 +413,8 @@ const AddressInfo = extern struct {
 };
 
 const listenOn = @extern(*const fn (Handle, c_int) callconv(.winapi) c_int, .{ .name = "listen", .library_name = "ws2_32" });
-const acceptFrom = @extern(*const fn (Handle, *ws2_32.sockaddr, *c_int) callconv(.winapi) Handle, .{ .name = "accept", .library_name = "ws2_32" });
-const connectTo = @extern(*const fn (Handle, *const ws2_32.sockaddr, c_int) callconv(.winapi) c_int, .{ .name = "connect", .library_name = "ws2_32" });
+const acceptFrom = @extern(*const fn (Handle, *ws2_32.sockaddr, *ws2_32.socklen_t) callconv(.winapi) Handle, .{ .name = "accept", .library_name = "ws2_32" });
+const connectTo = @extern(*const fn (Handle, *const ws2_32.sockaddr, ws2_32.socklen_t) callconv(.winapi) c_int, .{ .name = "connect", .library_name = "ws2_32" });
 const shutdownPart = @extern(*const fn (Handle, c_int) callconv(.winapi) c_int, .{ .name = "shutdown", .library_name = "ws2_32" });
 extern "ws2_32" fn WSAStartup(version: u16, details: *align(8) [512]u8) callconv(.winapi) c_int;
 extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
@@ -432,8 +422,8 @@ extern "ws2_32" fn WSASocketW(family: c_int, kind: c_int, protocol: c_int, info:
 extern "ws2_32" fn WSARecv(socket: Handle, parts: [*]const Bytes, count: u32, received: *u32, flags: *u32, overlapped: ?*Overlapped, routine: ?*anyopaque) callconv(.winapi) c_int;
 extern "ws2_32" fn WSASend(socket: Handle, parts: [*]const Bytes, count: u32, sent: *u32, flags: u32, overlapped: ?*Overlapped, routine: ?*anyopaque) callconv(.winapi) c_int;
 extern "ws2_32" fn closesocket(socket: Handle) callconv(.winapi) c_int;
-extern "ws2_32" fn bind(socket: Handle, address: *const ws2_32.sockaddr, size: c_int) callconv(.winapi) c_int;
-extern "ws2_32" fn getsockname(socket: Handle, address: *ws2_32.sockaddr, size: *c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn bind(socket: Handle, address: *const ws2_32.sockaddr, size: ws2_32.socklen_t) callconv(.winapi) c_int;
+extern "ws2_32" fn getsockname(socket: Handle, address: *ws2_32.sockaddr, size: *ws2_32.socklen_t) callconv(.winapi) c_int;
 extern "ws2_32" fn getsockopt(socket: Handle, level: c_int, option: c_int, value: *c_int, size: *c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn setsockopt(socket: Handle, level: c_int, option: c_int, value: *const c_int, size: c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn ioctlsocket(socket: Handle, command: c_int, value: *const u32) callconv(.winapi) c_int;
@@ -442,7 +432,4 @@ extern "ws2_32" fn GetAddrInfoExW(name: [*:0]const u16, service: ?[*:0]const u16
 extern "ws2_32" fn GetAddrInfoExOverlappedResult(overlapped: *Overlapped) callconv(.winapi) c_int;
 extern "ws2_32" fn GetAddrInfoExCancel(request: *?Handle) callconv(.winapi) c_int;
 extern "ws2_32" fn FreeAddrInfoExW(list: *AddressInfo) callconv(.winapi) void;
-extern "kernel32" fn CreateEventW(attributes: ?*anyopaque, manual_reset: c_int, initial_state: c_int, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
-extern "kernel32" fn WaitForSingleObject(handle: Handle, milliseconds: u32) callconv(.winapi) u32;
-extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 extern "kernel32" fn LockFileEx(file: Handle, flags: u32, reserved: u32, size_low: u32, size_high: u32, overlapped: *Overlapped) callconv(.winapi) c_int;

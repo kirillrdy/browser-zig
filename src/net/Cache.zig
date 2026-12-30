@@ -33,7 +33,7 @@ pub fn open(gpa: Allocator, io: Io, path: []const u8) !*Cache {
     defer parent.close(io);
     var dir = try parent.createDirPathOpen(io, "http", .{ .permissions = private_dir, .open_options = .{ .iterate = true } });
     errdefer dir.close(io);
-    platform.makePrivate(io, dir);
+    dir.setPermissions(io, private_dir) catch {};
     const c = try gpa.create(Cache);
     c.* = .{ .gpa = gpa, .io = io, .dir = dir };
     c.startSweep();

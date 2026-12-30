@@ -649,8 +649,7 @@ pub const Window = struct {
     }
 
     fn scrollFrame(w: *Window) !void {
-        const pixels_per_click = 90;
-        const distance = if (w.axis_wheel != 0) w.axis_wheel * pixels_per_click else w.axis * 1.5;
+        const distance = if (w.axis_wheel != 0) w.axis_wheel * platform.pixels_per_click else w.axis * 1.5;
         w.axis = 0;
         w.axis_wheel = 0;
         if (distance != 0) try w.emit(.{ .scroll = distance });

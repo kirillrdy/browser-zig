@@ -214,7 +214,7 @@ pub const Window = struct {
         if (signal == 1) w.frameDue();
         var message: Message = undefined;
         while (PeekMessageW(&message, null, 0, 0, remove) != 0) _ = DispatchMessageW(&message);
-        wake.clear();
+        if (signal == 0) wake.clear();
         if (w.failure) |err| return err;
     }
 
@@ -309,7 +309,6 @@ pub const Window = struct {
 fn windowProcedure(handle: Handle, message: u32, wide: usize, long: isize) callconv(.winapi) isize {
     // Other windows of this thread, and this one while it opens and closes
     const w = the_window orelse return DefWindowProcW(handle, message, wide, long);
-    const x_button: u32 = if (wide >> 16 & 0xFFFF == 2) keys.button_forward else keys.button_back;
     switch (message) {
         WM.close => w.emit(.close),
         WM.size => w.measure(),
@@ -349,14 +348,14 @@ fn windowProcedure(handle: Handle, message: u32, wide: usize, long: isize) callc
         WM.middle_down => w.button(keys.button_middle, true, long),
         WM.middle_up => w.button(keys.button_middle, false, long),
         WM.x_down, WM.x_up => {
+            const x_button: u32 = if (wide >> 16 & 0xFFFF == 2) keys.button_forward else keys.button_back;
             w.button(x_button, message == WM.x_down, long);
             return 1;
         },
         WM.capture_changed => w.buttons = 0,
         WM.mouse_wheel => {
-            const pixels_per_click = 90;
             const clicks = @as(f32, @floatFromInt(signedWord(@bitCast(wide), 16))) / 120;
-            w.emit(.{ .scroll = -clicks * pixels_per_click });
+            w.emit(.{ .scroll = -clicks * platform.pixels_per_click });
         },
         WM.key_down, WM.key_up, WM.system_key_down, WM.system_key_up => {
             w.key(wide, long);
@@ -431,10 +430,9 @@ fn fromClipboard(gpa: Allocator, wide: []const u16, out: *std.ArrayList(u8)) All
         else => return,
     };
     defer gpa.free(text);
-    for (text, 0..) |c, i| {
-        if (c == '\r' and i + 1 < text.len and text[i + 1] == '\n') continue;
-        try out.append(gpa, c);
-    }
+    try out.ensureUnusedCapacity(gpa, text.len);
+    const removed = std.mem.replace(u8, text, "\r\n", "\n", out.unusedCapacitySlice());
+    out.items.len += text.len - removed;
 }
 
 test toClipboard {

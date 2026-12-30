@@ -40,6 +40,9 @@ pub const Modifiers = struct {
 
 pub const Cursor = enum(u32) { default = 1, pointer = 4, text = 9 };
 
+/// How far a click of the mouse wheel scrolls
+pub const pixels_per_click = 90;
+
 /// Handles the events so far and draws. macOS keeps control while the user resizes the window, so that
 /// waiting for events has to call this meanwhile.
 pub const Redraw = struct {
@@ -51,17 +54,18 @@ pub const Redraw = struct {
 pub const private_file: std.Io.File.Permissions = if (is_windows) .default_file else .fromMode(0o600);
 pub const private_dir: std.Io.Dir.Permissions = if (is_windows) .default_dir else .fromMode(0o700);
 
-/// Makes a folder that may be from before private. Zig cannot change permissions on Windows yet.
-pub fn makePrivate(io: std.Io, dir: std.Io.Dir) void {
-    if (!is_windows) dir.setPermissions(io, private_dir) catch {};
-}
-
 /// Where the stack of this thread ends, if that is known. Nothing beyond it can be read.
 pub fn stackTop() usize {
     return if (is_windows) @intFromPtr(std.os.windows.teb().NtTib.StackBase) else std.math.maxInt(usize);
 }
 
-/// What the browser should use instead of `io` for files and the network.
+/// Sends even small pieces of data without waiting for more.
+pub fn sendAtOnce(socket: std.Io.net.Socket.Handle) void {
+    if (is_windows) return winsock.sendAtOnce(socket);
+    posix.setsockopt(socket, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+}
+
+/// What the browser should use instead of `io` for files and the network, and tests instead of `std.testing.io`.
 pub fn ioOver(io: std.Io) std.Io {
     return if (is_windows) winsock.wrap(io) else io;
 }
