@@ -1009,9 +1009,8 @@ fn getIndex(t: *Translator, i: Instruction) Error!void {
 fn setIndex(t: *Translator, i: Instruction) Error!void {
     const a = &t.a;
     const typed: Cold = .{ .entry = try a.label(), .done = try a.label(), .index = t.index, .work = .typed_set };
-    const find_key: Cold = .{ .entry = try a.label(), .done = try a.label(), .index = t.index, .work = .find_store_index };
     const slow = try t.slowly(.setIndex);
-    try t.postpone(find_key);
+    const find_key = try t.asideTo(slow.done, .find_store_index);
     try t.loadPair(i.a, i.b);
     try t.toPointer(.rax, t.know(i.a), slow.entry);
     try t.checkInt(.rcx, t.know(i.b), find_key.entry);
@@ -1055,7 +1054,6 @@ fn setIndex(t: *Translator, i: Instruction) Error!void {
     try a.aluImmediate(.dword, .add, .rcx, 1);
     try a.store(.dword, at(.rax, @offsetOf(Object, "element_count")), .rcx);
     try a.store(.dword, at(.rax, @offsetOf(Object, "length")), .rcx);
-    a.bind(find_key.done);
     a.bind(slow.done);
     a.bind(typed.done);
     try t.postpone(typed);

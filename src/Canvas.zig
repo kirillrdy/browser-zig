@@ -154,15 +154,7 @@ pub fn fill(c: *Canvas, rect: Rect, color: Color) void {
     const right: usize = @intCast(r.right);
     const source = pack(color);
     if (color.a == 255) {
-        const v8: @Vector(8, u32) = @splat(source);
-        for (@intCast(r.top)..@intCast(r.bottom)) |y| {
-            const row = c.pixels[y * c.width ..][left..right];
-            var i: usize = 0;
-            while (i + 8 <= row.len) : (i += 8) {
-                @as(*align(1) @Vector(8, u32), @ptrCast(&row[i])).* = v8;
-            }
-            for (row[i..]) |*p| p.* = source;
-        }
+        for (@intCast(r.top)..@intCast(r.bottom)) |y| @memset(c.pixels[y * c.width ..][left..right], source);
         return;
     }
     const factor: u32 = 256 - (source >> 24);
@@ -390,26 +382,18 @@ fn drawBitmapPart(c: *Canvas, bitmap: Bitmap, area: [4]f32, r: Rect, origin: [2]
                 const dst = c.pixels[py * c.width + @as(usize, @intCast(r.left)) ..][0..len];
                 if (!invert) {
                     var i: usize = 0;
-                    const alpha_mask: @Vector(4, u32) = @splat(0xFF000000);
+                    const alpha_mask: Four = @splat(0xFF000000);
                     while (i + 4 <= len) : (i += 4) {
-                        const sv = @as(*align(1) const @Vector(4, u32), @ptrCast(&src[i])).*;
+                        const sv: Four = src[i..][0..4].*;
                         if (@reduce(.And, sv & alpha_mask) == 0xFF000000) {
-                            @as(*align(1) @Vector(4, u32), @ptrCast(&dst[i])).* = sv;
+                            dst[i..][0..4].* = sv;
                             continue;
                         }
                         if (@reduce(.Or, sv) == 0) continue;
-                        for (dst[i..][0..4], src[i..][0..4]) |*p, pixel| {
-                            if (pixel >> 24 == 255) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, false);
-                        }
+                        for (dst[i..][0..4], src[i..][0..4]) |*p, pixel| lay(p, pixel, false);
                     }
-                    for (dst[i..], src[i..]) |*p, pixel| {
-                        if (pixel >> 24 == 255) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, false);
-                    }
-                } else {
-                    for (dst, src) |*p, pixel| if (pixel != 0) {
-                        p.* = over(p.*, pixel, true);
-                    };
-                }
+                    for (dst[i..], src[i..]) |*p, pixel| lay(p, pixel, false);
+                } else for (dst, src) |*p, pixel| lay(p, pixel, true);
             }
             return;
         }
@@ -439,7 +423,7 @@ fn drawBitmapPart(c: *Canvas, bitmap: Bitmap, area: [4]f32, r: Rect, origin: [2]
                     const wx: @Vector(4, u16) = @splat(u.weight);
                     const sum = (channels(upper[u.first]) * (all - wx) + channels(upper[u.second]) * wx) >> @splat(4);
                     const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
-                    if (pixel >> 24 == 255) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, false);
+                    lay(p, pixel, false);
                 }
             } else {
                 for (dst_row, across) |*p, u| {
@@ -448,11 +432,15 @@ fn drawBitmapPart(c: *Canvas, bitmap: Bitmap, area: [4]f32, r: Rect, origin: [2]
                     const bottom = channels(lower[u.first]) * (all - wx) + channels(lower[u.second]) * wx;
                     const sum = (top * wy_inv + bottom * wy) >> @splat(8);
                     const pixel: u32 = @bitCast(@as(@Vector(4, u8), @intCast(sum)));
-                    if (!invert and pixel >> 24 == 255) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, invert);
+                    lay(p, pixel, invert);
                 }
             }
         }
     }
+}
+
+inline fn lay(p: *u32, pixel: u32, invert: bool) void {
+    if (!invert and pixel >> 24 == 255) p.* = pixel else if (pixel != 0) p.* = over(p.*, pixel, invert);
 }
 
 fn channels(pixel: u32) @Vector(4, u16) {

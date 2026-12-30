@@ -52,18 +52,17 @@ pub const PropertyTable = struct {
         return @intCast((x >> 32) & mask);
     }
 
+    inline fn putBucket(buckets: []u32, key: Value, index: usize) void {
+        const mask = buckets.len - 1;
+        var h = bucketHash(key, mask);
+        while (buckets[h] != 0) h = (h + 1) & mask;
+        buckets[h] = @intCast(index + 1);
+    }
+
     fn growBuckets(t: *PropertyTable, gpa: Allocator, min_cap: usize) Allocator.Error!void {
-        var cap: usize = 16;
-        while (cap < min_cap) cap <<= 1;
-        const new_buckets = try gpa.alloc(u32, cap);
+        const new_buckets = try gpa.alloc(u32, @max(16, std.math.ceilPowerOfTwoAssert(usize, min_cap)));
         @memset(new_buckets, 0);
-        const mask = cap - 1;
-        for (t.entries.items, 0..) |e, i| {
-            if (e.key == .empty) continue;
-            var h = bucketHash(e.key, mask);
-            while (new_buckets[h] != 0) h = (h + 1) & mask;
-            new_buckets[h] = @intCast(i + 1);
-        }
+        for (t.entries.items, 0..) |e, i| if (e.key != .empty) putBucket(new_buckets, e.key, i);
         if (t.buckets.len > 0) gpa.free(t.buckets);
         t.buckets = new_buckets;
     }
@@ -76,12 +75,7 @@ pub const PropertyTable = struct {
         if (n + 1 > linear_limit) {
             if (t.buckets.len == 0 or (n + 1) * 2 > t.buckets.len) {
                 try t.growBuckets(h.gpa, (n + 1) * 2);
-            } else {
-                const mask = t.buckets.len - 1;
-                var idx = bucketHash(entry.key, mask);
-                while (t.buckets[idx] != 0) idx = (idx + 1) & mask;
-                t.buckets[idx] = n + 1;
-            }
+            } else putBucket(t.buckets, entry.key, n);
         }
         h.external(@sizeOf(Entry));
     }

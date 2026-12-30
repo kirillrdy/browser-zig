@@ -126,24 +126,23 @@ pub inline fn createWithTail(h: *Heap, T: type, tail: usize) Allocator.Error!*T 
     comptime std.debug.assert(@alignOf(T) <= 8);
     const size = std.mem.alignForward(usize, @sizeOf(Header) + @sizeOf(T) + tail, cell_unit);
     const class = size / cell_unit;
-    const auto_fin = comptime needsAutoFinalize(T);
     if (h.free_lists[class]) |free| {
         h.free_lists[class] = free.next;
-        h.allocated += size;
-        const header = headerOf(free);
-        header.* = .{ .kind = comptime kindOf(T), .marked = false, .needs_finalize = auto_fin };
-        return @ptrCast(@alignCast(free));
+        return h.place(T, headerOf(free), size);
     }
     const ptr = h.open_ptr[class];
     if (ptr < h.open_end[class]) {
         h.open_ptr[class] = ptr + size;
         h.open[class].?.count += 1;
-        h.allocated += size;
-        const header: *Header = @ptrFromInt(ptr);
-        header.* = .{ .kind = comptime kindOf(T), .marked = false, .needs_finalize = auto_fin };
-        return @ptrFromInt(ptr + @sizeOf(Header));
+        return h.place(T, @ptrFromInt(ptr), size);
     }
     return h.allocFromNewBlock(T, size, class);
+}
+
+inline fn place(h: *Heap, T: type, header: *Header, size: usize) *T {
+    h.allocated += size;
+    header.* = .{ .kind = comptime kindOf(T), .marked = false, .needs_finalize = comptime needsAutoFinalize(T) };
+    return @ptrFromInt(@intFromPtr(header) + @sizeOf(Header));
 }
 
 fn allocFromNewBlock(h: *Heap, T: type, size: usize, class: usize) Allocator.Error!*T {
@@ -153,10 +152,7 @@ fn allocFromNewBlock(h: *Heap, T: type, size: usize, class: usize) Allocator.Err
     block.count = 1;
     h.open_ptr[class] = base + size;
     h.open_end[class] = base + @as(usize, block.capacity) * size;
-    h.allocated += size;
-    const header: *Header = @ptrFromInt(base);
-    header.* = .{ .kind = comptime kindOf(T), .marked = false, .needs_finalize = comptime needsAutoFinalize(T) };
-    return @ptrFromInt(base + @sizeOf(Header));
+    return h.place(T, @ptrFromInt(base), size);
 }
 
 fn addBlock(h: *Heap, class: usize) Allocator.Error!*Block {

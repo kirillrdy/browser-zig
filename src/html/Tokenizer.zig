@@ -48,7 +48,7 @@ pub fn next(t: *Tokenizer) Allocator.Error!Token {
 
     const start = t.pos;
     var end = start + 1;
-    while (findLt(t.input, end)) |i| {
+    while (std.mem.findScalarPos(u8, t.input, end, '<')) |i| {
         if (i + 1 < t.input.len) switch (t.input[i + 1]) {
             'a'...'z', 'A'...'Z', '/', '!', '?' => {
                 end = i;
@@ -60,20 +60,6 @@ pub fn next(t: *Tokenizer) Allocator.Error!Token {
     } else end = t.input.len;
     t.pos = end;
     return .{ .text = try t.decode(t.input[start..end], false) };
-}
-
-fn findLt(text: []const u8, from: usize) ?usize {
-    var i = from;
-    const lt: @Vector(16, u8) = @splat('<');
-    while (i + 16 <= text.len) : (i += 16) {
-        const v: @Vector(16, u8) = text[i..][0..16].*;
-        const mask: u16 = @bitCast(v == lt);
-        if (mask != 0) return i + @ctz(mask);
-    }
-    while (i < text.len) : (i += 1) {
-        if (text[i] == '<') return i;
-    }
-    return null;
 }
 
 fn findRawEnd(t: *Tokenizer, name: []const u8) usize {

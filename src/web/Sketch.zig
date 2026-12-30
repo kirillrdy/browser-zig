@@ -61,7 +61,7 @@ const Text = struct { style: Library.TextStyle, transform: Path.Transform, at: P
 
 const Command = struct {
     clip: Canvas.Rect,
-    work: union(enum) { shape: Shape, text: Text, clear },
+    work: union(enum) { shape: Shape, rect: struct { area: Canvas.Rect, color: Color }, text: Text, clear },
 };
 
 /// Everything its commands need is in `arena`, which belongs to one thread at a time.
@@ -153,6 +153,9 @@ fn add(s: *Sketch, b: *Batch, command: Command, points: usize) void {
 
 pub fn addShape(s: *Sketch, target: *Canvas, lib: *Library, path: *const Path, rule: Path.FillRule, stroke: ?Stroke, ink: Ink) Allocator.Error!void {
     const b = try s.open(target, lib);
+    if (stroke == null and ink == .color) if (wholePixels(path)) |area| {
+        return s.add(b, .{ .clip = target.clip, .work = .{ .rect = .{ .area = area, .color = ink.color } } }, 0);
+    };
     const a = b.arena.allocator();
     var kept = ink;
     if (kept == .gradient) kept.gradient.gradient.stops = try ink.gradient.gradient.stops.clone(a);
@@ -164,6 +167,14 @@ pub fn addShape(s: *Sketch, target: *Canvas, lib: *Library, path: *const Path, r
         s.area += target.pixels.len / 4;
     } else if (!box.isEmpty()) s.area += @as(usize, @intCast(box.right - box.left)) * @as(usize, @intCast(box.bottom - box.top));
     s.add(b, .{ .clip = target.clip, .work = .{ .shape = .{ .path = own, .rule = rule, .stroke = stroke, .ink = kept } } }, path.points.items.len);
+}
+
+/// The area of a rectangle without partly covered pixels, which needs no mask.
+fn wholePixels(path: *const Path) ?Canvas.Rect {
+    if (!std.meta.eql(path.transform, .{})) return null;
+    const edges = path.asRect() orelse return null;
+    for (edges) |v| if (@abs(v) >= Rasterizer.limit or v != @floor(v)) return null;
+    return .{ .left = @intFromFloat(edges[0]), .top = @intFromFloat(edges[1]), .right = @intFromFloat(edges[2]), .bottom = @intFromFloat(edges[3]) };
 }
 
 pub fn addText(s: *Sketch, target: *Canvas, lib: *Library, style: Library.TextStyle, transform: Path.Transform, at: Path.Point, text: []const u8, ink: Color) Allocator.Error!void {
@@ -195,6 +206,7 @@ pub fn settle(s: *Sketch, target: *Canvas, lib: *Library) Allocator.Error!void {
                     .gradient => |*g| Path.shadeMask(target, mask, &g.gradient, g.alpha),
                 }
             },
+            .rect => |r| target.fill(r.area, r.color),
             .text => |*t| try canvas.drawTextTransformed(target, lib, t.style, t.transform, t.at[0], t.at[1], t.text, t.ink),
             .clear => for (@intCast(c.clip.top)..@intCast(c.clip.bottom)) |y| {
                 @memset(target.pixels[y * target.width ..][@intCast(c.clip.left)..@intCast(c.clip.right)], 0);
@@ -227,6 +239,18 @@ test "a sketch draws what drawing at once does" {
             defer outline.deinit();
             try outline.fill(&at_once, .nonzero, ink, true);
         } else try path.fill(&at_once, .nonzero, ink, true);
+        if (i % 7 == 0) {
+            var box: Path = .{ .gpa = gpa };
+            defer box.deinit();
+            const inset: f32 = if (i % 2 == 0) 0 else 0.5;
+            const corners = [_]Path.Point{ .{ k - 9 + inset, 4 }, .{ k + 20, 4 }, .{ k + 20, 70 }, .{ k - 9 + inset, 70 } };
+            try box.moveTo(corners[0]);
+            for (corners[1..]) |p| try box.lineTo(p);
+            try box.close();
+            const tint: Color = .{ .r = 20, .g = @intCast(i), .b = 90, .a = if (i % 3 == 0) 255 else 77 };
+            try s.addShape(&target, undefined, &box, .nonzero, null, .{ .color = tint });
+            try box.fill(&at_once, .nonzero, tint, true);
+        }
         if (i == 70) {
             const area: Canvas.Rect = .{ .left = 5, .top = 5, .right = 30, .bottom = 20 };
             try s.addClear(&target, undefined, area);

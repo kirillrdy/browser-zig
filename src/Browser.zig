@@ -263,7 +263,7 @@ fn draw(b: *Browser) !void {
         const status_shown = b.hovered_link.items.len > 0 or (if (b.current()) |t| t.core.next != null else false);
         const has_overlay = b.menu_shown != null or b.engine.liveNotice() != null or (if (b.current()) |t| t.input.menu != null or t.clearing != .no else false);
         const is_frame_only = !b.needs_paint and page_dirty and !has_overlay and !status_shown and !thumb_changed and
-            (if (b.page()) |p| p.frame_only and p.dirty_frame != null else false);
+            (if (b.page()) |p| p.dirty_frame != null else false);
         if (b.needs_paint or thumb_changed or status_shown or has_overlay) {
             b.chrome_content +%= 1;
             b.last_thumb = thumb_now;
@@ -287,7 +287,6 @@ fn draw(b: *Browser) !void {
         if (b.page()) |p| {
             p.has_new_frame = false;
             p.needs_paint = false;
-            p.frame_only = false;
             p.dirty_frame = null;
         }
         if (!area.isEmpty()) {
@@ -820,29 +819,6 @@ fn paint(b: *Browser, buffer: *platform.Buffer, everything: Canvas.Rect, iframe_
         if (shown.loader.canRender()) try shown.ensureLayout();
         shown.needs_paint = false;
         const factor = ui.scale * t.zoom;
-        if (iframe_only) {
-            if (b.frame_record) |rec| if (!rec.has_radius and !rec.after_overlap and rec.page.loader.canRender() and rec.page.tree.root != null) {
-                const child = rec.page;
-                try child.ensureLayout();
-                canvas.clip = rec.clip.intersect(canvas.clip);
-                canvas.tiles = .{ .top = Canvas.snap(rec.origin[1] - child.scroll[1] * factor), .width = @intCast(canvas.width) };
-                defer canvas.tiles = null;
-                if (Painter.backdropColor(child.tree).a != 255) canvas.fill(canvas.clip, rec.under_color);
-                var inner: Painter = .{
-                    .canvas = &canvas,
-                    .lib = b.lib,
-                    .scale = factor,
-                    .x = rec.origin[0] - child.scroll[0] * factor,
-                    .y = rec.origin[1] - child.scroll[1] * factor,
-                    .scroll = child.scroll,
-                    .video_area = &b.video_area,
-                    .stage = b.engine.stage.begin(b.engine.now()),
-                };
-                try inner.contents(child.tree);
-                try inner.selection(child);
-                return;
-            };
-        }
         var painter: Painter = .{
             .canvas = &canvas,
             .lib = b.lib,
@@ -854,6 +830,17 @@ fn paint(b: *Browser, buffer: *platform.Buffer, everything: Canvas.Rect, iframe_
             .frame_record = if (iframe_only) null else &b.frame_record,
             .stage = b.engine.stage.begin(b.engine.now()),
         };
+        if (iframe_only) {
+            if (b.frame_record) |rec| if (rec.is_clear and rec.page.loader.canRender() and rec.page.tree.root != null) {
+                const child = rec.page;
+                try child.ensureLayout();
+                canvas.clip = rec.clip.intersect(canvas.clip);
+                canvas.tiles = .{ .top = Canvas.snap(rec.origin[1] - child.scroll[1] * factor), .width = @intCast(canvas.width) };
+                defer canvas.tiles = null;
+                if (Painter.backdropColor(child.tree).a != 255) canvas.fill(canvas.clip, rec.under_color);
+                return painter.framePage(child, rec.origin);
+            };
+        }
         try painter.document(shown.tree);
         if (!iframe_only) try painter.selection(shown);
     } else canvas.fill(canvas.clip, .white);

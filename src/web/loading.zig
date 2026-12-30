@@ -504,8 +504,8 @@ fn parseModule(e: *Entry, from: union(enum) { text: []const u8, compiled: *js.Mo
     const m = try js.Module.create(vm, compiled);
     e.module = m;
     m.host = e;
-    e.dependencies = try a.alloc(*Entry, m.requests.len);
-    for (m.requests, 0..) |specifier, i| {
+    e.dependencies = try a.alloc(*Entry, compiled.requests.len);
+    for (compiled.requests, 0..) |specifier, i| {
         const target = try page.loader.import_map.resolve(a, url, specifier) orelse {
             e.dependencies = &.{};
             e.state = .failed;

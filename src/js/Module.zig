@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Arena = @import("../Arena.zig");
 const Heap = @import("Heap.zig");
 const Vm = @import("Vm.zig");
 const Error = Vm.Error;
@@ -15,16 +16,11 @@ const promises = @import("promise.zig");
 
 const Module = @This();
 
-arena: *std.heap.ArenaAllocator,
+arena: Arena,
 url: []const u8,
 realm: *Realm,
 compiled: *Compiled,
-program: *const ast.Program,
-code: *bytecode.Code,
-requests: []const []const u8,
 dependencies: []?*Module = &.{},
-names: []const []const u8,
-checked: []const bool,
 cells: []*Upvalue = &.{},
 callee: ?*Object = null,
 generator: ?*generators.Generator = null,
@@ -40,10 +36,12 @@ host: ?*anyopaque = null,
 
 /// What the text of a module turns into, which every page that loads the same text can share.
 pub const Compiled = struct {
-    arena: *std.heap.ArenaAllocator,
+    arena: Arena,
     source: *bytecode.Source,
-    program: ?*const ast.Program = null,
     code: ?*bytecode.Code = null,
+    requests: []const []const u8 = &.{},
+    imports: []const ast.Import = &.{},
+    exports: []const ast.Export = &.{},
     names: []const []const u8 = &.{},
     checked: []const bool = &.{},
 
@@ -53,9 +51,8 @@ pub const Compiled = struct {
         h.countExternal(c.arena.queryCapacity());
     }
 
-    pub fn finalize(c: *Compiled, gpa: Allocator) void {
+    pub fn finalize(c: *Compiled, _: Allocator) void {
         c.arena.deinit();
-        gpa.destroy(c.arena);
     }
 };
 
@@ -75,68 +72,67 @@ pub fn trace(m: *Module, h: *Heap) void {
 pub fn finalize(m: *Module, gpa: Allocator) void {
     m.parents.deinit(gpa);
     m.arena.deinit();
-    gpa.destroy(m.arena);
 }
 
 pub fn compile(vm: *Vm, text: []const u8, url: []const u8) Error!*Compiled {
     const source = try vm.newSource(text, url);
-    const arena = try newArena(vm.gpa);
-    const compiled = vm.heap.create(Compiled) catch |err| {
-        vm.gpa.destroy(arena);
-        return err;
-    };
-    compiled.* = .{ .arena = arena, .source = source };
-    const a = arena.allocator();
-    var parser: @import("Parser.zig") = .init(a, source.text);
+    var arena: Arena = .init(vm.gpa);
+    defer arena.deinit();
+    var parser: @import("Parser.zig") = .init(arena.allocator(), source.text);
     const program = parser.parseProgram(.{ .module = true }) catch |err| return vm.syntaxError(err, parser.message, source, parser.position);
-    var compiler: @import("Compiler.zig") = .{ .arena = a, .heap = &vm.heap, .atoms = &vm.atoms, .source = source };
+    var compiler: @import("Compiler.zig") = .{ .arena = arena.allocator(), .heap = &vm.heap, .atoms = &vm.atoms, .source = source };
     const result = compiler.compileModule(program) catch |err| return vm.syntaxError(err, compiler.message, source, compiler.position);
-    compiled.program = program;
-    compiled.code = result.code;
-    compiled.names = result.names;
-    compiled.checked = result.checked;
+    const compiled = try vm.heap.create(Compiled);
+    compiled.* = .{ .arena = .init(vm.gpa), .source = source, .code = result.code };
+    // The syntax tree is far larger than what linking needs of it.
+    const a = compiled.arena.allocator();
+    compiled.requests = try copyStrings(a, program.requests);
+    const imports = try a.alloc(ast.Import, program.imports.len);
+    for (imports, program.imports) |*to, i| to.* = .{ .module = i.module, .name = try copyName(a, i.name), .local = try a.dupe(u8, i.local) };
+    compiled.imports = imports;
+    const exports = try a.alloc(ast.Export, program.exports.len);
+    for (exports, program.exports) |*to, e| to.* = switch (e) {
+        .local => |l| .{ .local = .{ .name = try a.dupe(u8, l.name), .local = try a.dupe(u8, l.local) } },
+        .from => |f| .{ .from = .{ .module = f.module, .name = try copyName(a, f.name), .as = try a.dupe(u8, f.as) } },
+        .all => |module| .{ .all = module },
+    };
+    compiled.exports = exports;
+    compiled.names = try copyStrings(a, result.names);
+    compiled.checked = try a.dupe(bool, result.checked);
     return compiled;
 }
 
+fn copyStrings(a: Allocator, strings: []const []const u8) Allocator.Error![]const []const u8 {
+    const copies = try a.alloc([]const u8, strings.len);
+    for (copies, strings) |*to, s| to.* = try a.dupe(u8, s);
+    return copies;
+}
+
+fn copyName(a: Allocator, name: ast.Name) Allocator.Error!ast.Name {
+    return switch (name) {
+        .named => |n| .{ .named = try a.dupe(u8, n) },
+        .namespace => .namespace,
+    };
+}
+
 pub fn create(vm: *Vm, compiled: *Compiled) Error!*Module {
-    const program = compiled.program.?;
-    const arena = try newArena(vm.gpa);
-    const m = vm.heap.create(Module) catch |err| {
-        vm.gpa.destroy(arena);
-        return err;
-    };
-    m.* = .{
-        .arena = arena,
-        .url = compiled.source.url,
-        .realm = vm.realm,
-        .compiled = compiled,
-        .program = program,
-        .code = compiled.code.?,
-        .requests = program.requests,
-        .names = compiled.names,
-        .checked = compiled.checked,
-    };
-    const dependencies = try arena.allocator().alloc(?*Module, program.requests.len);
+    const m = try vm.heap.create(Module);
+    m.* = .{ .arena = .init(vm.gpa), .url = compiled.source.url, .realm = vm.realm, .compiled = compiled };
+    const dependencies = try m.arena.allocator().alloc(?*Module, compiled.requests.len);
     @memset(dependencies, null);
     m.dependencies = dependencies;
     return m;
 }
 
-fn newArena(gpa: Allocator) Allocator.Error!*std.heap.ArenaAllocator {
-    const arena = try gpa.create(std.heap.ArenaAllocator);
-    arena.* = .init(gpa);
-    return arena;
-}
-
 const Resolution = union(enum) { cell: *Upvalue, namespace: *Module, ambiguous, missing };
 
 fn indexOf(m: *const Module, name: []const u8) ?usize {
-    for (m.names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+    for (m.compiled.names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
     return null;
 }
 
 fn importOf(m: *Module, local: []const u8) ?ast.Import {
-    for (m.program.imports) |i| if (std.mem.eql(u8, i.local, local)) return i;
+    for (m.compiled.imports) |i| if (std.mem.eql(u8, i.local, local)) return i;
     return null;
 }
 
@@ -155,7 +151,7 @@ fn resolveExport(m: *Module, name: []const u8, chain: ?*const Link) Resolution {
     var at = chain;
     while (at) |l| : (at = l.previous) if (l.module == m and std.mem.eql(u8, l.name, name)) return .missing;
     const link_here: Link = .{ .module = m, .name = name, .previous = chain };
-    for (m.program.exports) |e| switch (e) {
+    for (m.compiled.exports) |e| switch (e) {
         .local => |l| if (std.mem.eql(u8, l.name, name)) {
             if (m.importOf(l.local)) |i| return m.resolveFrom(i.module, i.name, &link_here);
             return if (m.indexOf(l.local)) |i| .{ .cell = m.cells[i] } else .missing;
@@ -165,7 +161,7 @@ fn resolveExport(m: *Module, name: []const u8, chain: ?*const Link) Resolution {
     };
     if (std.mem.eql(u8, name, "default")) return .missing;
     var found: Resolution = .missing;
-    for (m.program.exports) |e| if (e == .all) {
+    for (m.compiled.exports) |e| if (e == .all) {
         const r = m.dependencies[e.all].?.resolveExport(name, &link_here);
         if (r == .missing) continue;
         if (r == .ambiguous) return r;
@@ -177,7 +173,7 @@ fn resolveExport(m: *Module, name: []const u8, chain: ?*const Link) Resolution {
 
 fn collectNames(m: *Module, out: *std.StringArrayHashMapUnmanaged(void), a: Allocator, visited: *std.AutoArrayHashMapUnmanaged(*Module, void), is_root: bool) Error!void {
     if ((try visited.getOrPut(a, m)).found_existing) return;
-    for (m.program.exports) |e| switch (e) {
+    for (m.compiled.exports) |e| switch (e) {
         .local => |l| if (is_root or !std.mem.eql(u8, l.name, "default")) try out.put(a, l.name, {}),
         .from => |f| if (is_root or !std.mem.eql(u8, f.as, "default")) try out.put(a, f.as, {}),
         .all => |d| try m.dependencies[d].?.collectNames(out, a, visited, false),
@@ -243,10 +239,10 @@ fn createCells(m: *Module, vm: *Vm) Error!void {
     if (m.status != .unlinked) return;
     m.status = .linking;
     const a = m.arena.allocator();
-    const cells = try a.alloc(*Upvalue, m.names.len);
+    const cells = try a.alloc(*Upvalue, m.compiled.names.len);
     for (cells, 0..) |*c, i| {
         const u = try vm.heap.create(Upvalue);
-        u.* = .{ .location = undefined, .closed = if (m.checked[i]) .empty else .undefined };
+        u.* = .{ .location = undefined, .closed = if (m.compiled.checked[i]) .empty else .undefined };
         u.location = &u.closed;
         c.* = u;
         m.cells = cells[0 .. i + 1];
@@ -258,12 +254,12 @@ fn bindImports(m: *Module, vm: *Vm) Error!void {
     if (m.status != .linking) return;
     m.status = .linked;
     for (m.dependencies) |d| try d.?.bindImports(vm);
-    for (m.program.imports) |i| {
+    for (m.compiled.imports) |i| {
         const index = m.indexOf(i.local).?;
         switch (m.resolveFrom(i.module, i.name, null)) {
             .cell => |c| m.cells[index] = c,
             .namespace => |x| m.cells[index].closed = .object(try x.getNamespace(vm)),
-            else => return vm.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ m.requests[i.module], i.name.named }),
+            else => return vm.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ m.compiled.requests[i.module], i.name.named }),
         }
     }
     const saved = vm.realm;
@@ -272,7 +268,7 @@ fn bindImports(m: *Module, vm: *Vm) Error!void {
     const size = m.cells.len * @sizeOf(*Upvalue);
     const large = size > Heap.max_cell - @sizeOf(bytecode.Closure);
     const c = try vm.heap.createWithTail(bytecode.Closure, if (large) 0 else size);
-    c.* = .{ .code = m.code, .realm = m.realm, .module = m, .external = if (large) m.cells.ptr else null, .upvalue_count = @intCast(m.cells.len) };
+    c.* = .{ .code = m.compiled.code.?, .realm = m.realm, .module = m, .external = if (large) m.cells.ptr else null, .upvalue_count = @intCast(m.cells.len) };
     if (!large) @memcpy(c.upvalues(), m.cells);
     m.callee = try vm.functionObject(c);
     m.generator = try generators.create(vm, m.callee.?, .undefined, &.{});

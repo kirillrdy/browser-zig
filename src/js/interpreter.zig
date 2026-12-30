@@ -15,7 +15,6 @@ const number = @import("number.zig");
 const generator = @import("generator.zig");
 const jit = @import("jit.zig");
 const function = @import("function.zig");
-const object_builtins = @import("builtins/object.zig");
 const promise = @import("promise.zig");
 const typed_array = @import("typed_array.zig");
 
@@ -1086,13 +1085,13 @@ pub inline fn beginCall(vm: *Vm, frame: *Vm.Frame, i: Instruction) Error!bool {
     if (callee.isObject()) {
         var o = callee.asObject();
         if (o.class == .native_function and Vm.isCallable(this)) {
-            const native = o.cell(function.Native).function;
-            if (native == &object_builtins.call and args.len > 0) {
+            const dispatch = o.cell(function.Native).dispatch;
+            if (dispatch == .call_fn and args.len > 0) {
                 callee = this;
                 o = callee.asObject();
                 this = args[0];
                 args = args[1..];
-            } else if (native == &object_builtins.apply and args.len > 0 and args.len <= 2) {
+            } else if (dispatch == .apply_fn and args.len > 0 and args.len <= 2) {
                 if (try applyFrame(vm, this.asObject(), args[0], if (args.len > 1) args[1] else .undefined)) {
                     vm.frames[vm.depth - 1].destination = i.a;
                     return true;

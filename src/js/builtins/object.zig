@@ -94,17 +94,13 @@ fn assign(vm: *Vm, c: *const Call) Error!Value {
         const from = try vm.toObject(source);
         const shape = from.shape;
         if (from.class == .object and !shape.dictionary and from.element_count == 0) {
-            if (o.shape.count == 0 and o.class == .object and o.element_count == 0 and !protoHasCustomAccessor(vm, o.shape.prototype)) {
-                const has_proto_key = for (shape.entries()) |e| {
-                    if (e.key == vm.name(.__proto__)) break true;
-                } else false;
-                if (!has_proto_key and try from.copyInto(&vm.heap, o)) continue;
-            }
-            const safe_direct = o != from and o.class == .object and !protoHasCustomAccessor(vm, o.shape.prototype) and blk: {
-                for (o.shape.entries()) |oe| if (oe.flags.accessor) break :blk false;
-                for (shape.entries()) |fe| if (fe.flags.accessor or fe.key == vm.name(.__proto__)) break :blk false;
-                break :blk true;
-            };
+            const is_ordinary = o.class == .object and shape.find(vm.name(.__proto__)) == null and !protoHasCustomAccessor(vm, o.shape.prototype);
+            if (is_ordinary and o.shape.count == 0 and o.element_count == 0 and try from.copyInto(&vm.heap, o)) continue;
+            // Nothing may run that could change the source meanwhile.
+            const safe_direct = is_ordinary and o != from and for (shape.entries()) |e| {
+                if (e.flags.accessor) break false;
+                if (o.shape.find(e.key)) |own| if (own.flags.accessor) break false;
+            } else true;
             if (safe_direct) {
                 var has_sym = false;
                 const entries = shape.entries();

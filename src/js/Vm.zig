@@ -783,8 +783,7 @@ pub fn knownMember(vm: *Vm, o: *Object, s: *String) ?Value {
     }
     const key: Value = .string(s);
     const seen = vm.lookup(o.shape, key);
-    if (seen.shape != o.shape or seen.key != key or seen.place.accessor) return null;
-    if (seen.holder != null and seen.epoch != vm.heap.prototype_epoch) return null;
+    if (!vm.isCurrent(seen, o.shape, key) or seen.place.accessor) return null;
     const v = (seen.holder orelse o).slot(seen.place.slot).*;
     return if (v == .empty) null else v;
 }
@@ -804,7 +803,7 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
         .typed_array, .module_namespace, .host, .proxy => {},
         else => {
             const seen = vm.lookup(start.shape, key);
-            if (seen.shape == start.shape and seen.key == key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
+            if (vm.isCurrent(seen, start.shape, key)) {
                 const v = (seen.holder orelse start).slot(seen.place.slot).*;
                 if (seen.place.accessor) return try vm.call(.object(v.asCell(Accessor).getter orelse return .undefined), receiver, &.{});
                 if (v != .empty) return v;
@@ -847,7 +846,7 @@ pub fn getFrom(vm: *Vm, start: *Object, key: Value, receiver: Value) Error!Value
                 .key = key,
                 .holder = if (o == start) null else o,
                 .epoch = vm.heap.prototype_epoch,
-                .place = .{ .slot = @intCast(e.slot), .writable = e.flags.writable, .accessor = e.flags.accessor },
+                .place = .of(e),
             };
             if (e.flags.accessor) {
                 const getter = slot.asCell(Accessor).getter orelse return .undefined;
@@ -879,8 +878,7 @@ pub fn knownGetter(vm: *Vm, o: *Object, key: Value) ?*Object {
         else => return null,
     }
     const seen = vm.lookup(o.shape, key);
-    if (seen.shape != o.shape or seen.key != key or !seen.place.accessor) return null;
-    if (seen.holder != null and seen.epoch != vm.heap.prototype_epoch) return null;
+    if (!vm.isCurrent(seen, o.shape, key) or !seen.place.accessor) return null;
     return (seen.holder orelse o).slot(seen.place.slot).asCell(Accessor).getter;
 }
 
@@ -891,7 +889,7 @@ pub fn getCached(vm: *Vm, base: Value, cache: *Cache) Error!Value {
             if (!cache.key.isInt()) {
                 const sp = vm.realm.get(.string_prototype);
                 const seen = vm.lookup(sp.shape, cache.key);
-                if (seen.shape == sp.shape and seen.key == cache.key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
+                if (vm.isCurrent(seen, sp.shape, cache.key)) {
                     const holder = seen.holder orelse sp;
                     const v = holder.slot(seen.place.slot).*;
                     if (!seen.place.accessor and v != .empty) {
@@ -911,7 +909,7 @@ pub fn getCached(vm: *Vm, base: Value, cache: *Cache) Error!Value {
     }
     if (cache.key.isInt()) return try vm.getFrom(o, cache.key, base);
     const seen = vm.lookup(o.shape, cache.key);
-    if (seen.shape == o.shape and seen.key == cache.key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
+    if (vm.isCurrent(seen, o.shape, cache.key)) {
         const v = (seen.holder orelse o).slot(seen.place.slot).*;
         if (seen.place.accessor) {
             const getter = v.asCell(Accessor).getter orelse return .undefined;
@@ -936,7 +934,7 @@ pub fn getCached(vm: *Vm, base: Value, cache: *Cache) Error!Value {
             .key = cache.key,
             .holder = if (holder == o) null else holder,
             .epoch = vm.heap.prototype_epoch,
-            .place = .{ .slot = @intCast(e.slot), .writable = e.flags.writable, .accessor = e.flags.accessor },
+            .place = .of(e),
         };
         if (e.flags.accessor) {
             const getter = slot.asCell(Accessor).getter orelse return .undefined;
@@ -975,7 +973,15 @@ pub const Lookup = struct {
     place: Place = .{ .slot = 0 },
     epoch: u32 = 0,
 
-    pub const Place = packed struct(u32) { slot: u30, writable: bool = false, accessor: bool = false };
+    pub const Place = packed struct(u32) {
+        slot: u30,
+        writable: bool = false,
+        accessor: bool = false,
+
+        inline fn of(e: anytype) Place {
+            return .{ .slot = @intCast(e.slot), .writable = e.flags.writable, .accessor = e.flags.accessor };
+        }
+    };
     pub const factor = 0x9E37_79B9_7F4A_7C15;
     pub const shift = 50;
 };
@@ -983,6 +989,11 @@ pub const Lookup = struct {
 fn lookup(vm: *Vm, shape: *const object.Shape, key: Value) *Lookup {
     const mixed = ((@intFromPtr(shape) >> 4) ^ (@backingInt(key) >> 3)) *% Lookup.factor;
     return &vm.lookups[mixed >> Lookup.shift];
+}
+
+/// Whether `seen` still tells what a search for `key` from an object of `shape` finds.
+inline fn isCurrent(vm: *const Vm, seen: *const Lookup, shape: *const object.Shape, key: Value) bool {
+    return seen.shape == shape and seen.key == key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch);
 }
 
 pub fn setCached(vm: *Vm, base: Value, cache: *Cache, value: Value, strict: bool) Error!void {
@@ -1062,7 +1073,7 @@ pub fn setOn(vm: *Vm, start: *Object, key: Value, value: Value, receiver: Value)
     if (!key.isInt()) switch (start.class) {
         .object, .function, .platform => {
             const seen = vm.lookup(start.shape, key);
-            if (seen.shape == start.shape and seen.key == key and (seen.holder == null or seen.epoch == vm.heap.prototype_epoch)) {
+            if (vm.isCurrent(seen, start.shape, key)) {
                 if (seen.place.accessor) {
                     const setter = (seen.holder orelse start).slot(seen.place.slot).asCell(Accessor).setter orelse return false;
                     _ = try vm.call(.object(setter), receiver, &.{value});
@@ -1334,7 +1345,7 @@ pub fn hasOwn(vm: *Vm, o: *Object, key: Value) Error!bool {
                 if (seen.epoch == vm.heap.prototype_epoch) return false;
             }
             const e = o.shape.find(key) orelse return false;
-            seen.* = .{ .shape = o.shape, .key = key, .place = .{ .slot = @intCast(e.slot), .writable = e.flags.writable, .accessor = e.flags.accessor } };
+            seen.* = .{ .shape = o.shape, .key = key, .place = .of(e) };
             return true;
         },
         else => {},

@@ -239,7 +239,6 @@ const Generator = struct {
     /// A helper that can enter a function has it return to where the helper itself would have.
     fn helper(g: *Generator, address: usize, failed: Assembler.Label, can_enter: bool) !void {
         const a = &g.a;
-        const bad = try a.label();
         try a.aluImmediate(.qword, .sub, .rsp, 8);
         try a.move(.qword, .rdi, machine);
         try a.load(.qword, .rsi, at(.rsp, 16));
@@ -247,6 +246,13 @@ const Generator = struct {
         try a.store(.dword, at(.rsi, @offsetOf(Frame, "pc")), .rcx);
         if (can_enter) try a.load(.qword, .rcx, at(.rsp, 8));
         try callZig(a, address);
+        try g.finishHelper(failed, can_enter);
+    }
+
+    /// Returns what a helper gave, enters the function that it pushed, or fails.
+    fn finishHelper(g: *Generator, failed: Assembler.Label, can_enter: bool) !void {
+        const a = &g.a;
+        const bad = try a.label();
         try a.aluImmediate(.qword, .cmp, .rax, -1);
         try a.jumpIf(.equal, bad);
         const entered = try a.label();
@@ -628,7 +634,6 @@ const Generator = struct {
         const found = try a.label();
         const accessor = try a.label();
         const acc_has_getter = try a.label();
-        const acc_failed = try a.label();
         const Cache = bytecode.Cache;
         try g.expectOrdinary(.rax, .rdx, slow);
         try g.lookUp(.rsi, .rax, slow);
@@ -689,7 +694,6 @@ const Generator = struct {
         try a.lea(.rax, special(.undefined));
         try a.ret();
         const acc_js_getter = try a.label();
-        const acc_entered = try a.label();
         a.bind(acc_has_getter);
         try g.expectClass(.rcx, .native_function, acc_js_getter);
         try a.aluImmediate(.qword, .sub, .rsp, 8);
@@ -699,10 +703,7 @@ const Generator = struct {
         try a.move(.qword, .r8, .r11);
         try a.alu(.qword, .or_, .r8, object_bits);
         try callZig(a, @intFromPtr(&support.callNativeGetter));
-        try a.aluImmediate(.qword, .cmp, .rax, -1);
-        try a.jumpIf(.equal, acc_failed);
-        try a.aluImmediate(.qword, .add, .rsp, 8);
-        try a.ret();
+        try g.finishHelper(failed_label, false);
 
         a.bind(acc_js_getter);
         try g.expectClass(.rcx, .function, slow);
@@ -715,18 +716,7 @@ const Generator = struct {
         try a.move(.qword, .r9, .r11);
         try a.alu(.qword, .or_, .r9, object_bits);
         try callZig(a, @intFromPtr(&support.callJsGetter));
-        try a.aluImmediate(.qword, .cmp, .rax, -1);
-        try a.jumpIf(.equal, acc_failed);
-        try a.aluImmediate(.qword, .cmp, .rax, -2);
-        try a.jumpIf(.equal, acc_entered);
-        try a.aluImmediate(.qword, .add, .rsp, 8);
-        try a.ret();
-        a.bind(acc_entered);
-        try g.enterTarget();
-
-        a.bind(acc_failed);
-        try a.aluImmediate(.qword, .add, .rsp, 16);
-        try a.jump(failed_label);
+        try g.finishHelper(failed_label, true);
 
         a.bind(slow);
         try a.move(.qword, .rdx, .r9);
@@ -751,7 +741,6 @@ const Generator = struct {
         const setter = try a.label();
         const set_own = try a.label();
         const set_near = try a.label();
-        const set_failed = try a.label();
         const Cache = bytecode.Cache;
         try g.lookUp(.r10, .rsi, slow);
         try a.load(.dword, .r8, at(.r10, @offsetOf(Lookup, "place")));
@@ -813,13 +802,7 @@ const Generator = struct {
         try a.load(.qword, .rsi, at(.rsp, 16));
         try a.move(.qword, .rdi, machine);
         try callZig(a, @intFromPtr(&support.callNativeSetter));
-        try a.aluImmediate(.qword, .cmp, .rax, -1);
-        try a.jumpIf(.equal, set_failed);
-        try a.aluImmediate(.qword, .add, .rsp, 8);
-        try a.ret();
-        a.bind(set_failed);
-        try a.aluImmediate(.qword, .add, .rsp, 16);
-        try a.jump(failed_label);
+        try g.finishHelper(failed_label, false);
 
         a.bind(slow);
         try g.useHelper(helper_label);

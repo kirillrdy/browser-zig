@@ -18,8 +18,7 @@ const wanted = 8;
 /// Hashes short strings faster than the standard library does.
 pub const FastStringContext = struct {
     pub fn hash(_: FastStringContext, s: []const u8) u64 {
-        var h: u64 = 0xcbf29ce484222325;
-        for (s) |c| h = (h ^ c) *% 0x100000001b3;
+        const h = std.hash.Fnv1a_64.hash(s);
         return h ^ (h >> 32);
     }
     pub fn eql(_: FastStringContext, a: []const u8, b: []const u8) bool {
@@ -36,7 +35,7 @@ const Name = struct {
     fn change(n: *Name, arena: Allocator, node: *Node, value: []const u8, change_by: Change) void {
         if (n.values == null) return;
         if (!n.is_class) return n.changeOne(arena, node, value, change_by);
-        var words = std.mem.tokenizeAny(u8, value, whitespace);
+        var words = dom.splitWords(value);
         while (words.next()) |w| n.changeOne(arena, node, w, change_by);
     }
 
@@ -74,8 +73,6 @@ fn bitFor(name: []const u8) u64 {
 }
 
 pub const Answer = union(enum) { unknown, none, only: *Node };
-
-const whitespace = " \t\r\n\x0c";
 
 pub fn find(x: *Index, doc: *dom.Document, name: []const u8, value: []const u8) Answer {
     if (value.len == 0) return .unknown;

@@ -512,27 +512,16 @@ pub fn removeAll(parent: *Node) Error!void {
     const page, const depth = enter(parent);
     errdefer page.engine.tree_depth = depth;
     if (page.observers.items.len == 0 and page.ranges.items.len == 0 and parent.shadow == null) {
-        const doc = parent.document;
-        const was_connected = parent.isConnected() and doc.has_view;
+        const was_connected = parent.isConnected() and parent.document.has_view;
         forgetWithin(parent, parent);
-        const index_active = parent.scope == .document and doc.index.is_active;
-        var it = parent.first_child;
-        parent.first_child = null;
-        parent.last_child = null;
-        while (it) |c| {
-            const next = c.next;
-            if (index_active) doc.index.treeChangedConnected(doc, c, .remove);
-            c.parent = null;
-            c.prev = null;
-            c.next = null;
-            if (c.scope != .detached) c.setScope(.detached);
+        while (parent.first_child) |c| {
+            c.remove();
             if (was_connected) {
                 try internals.refreshLinked(page, c);
                 try disconnectTree(page, c);
             } else {
                 try internals.refreshTree(page, c);
             }
-            it = next;
         }
         try changed(page, parent);
         if (was_connected and page.cascade.uses_validity) try page.cascade.stateChanged(parent, .validity);

@@ -26,7 +26,7 @@ pub const Mask = struct {
 
 pub const Bounds = @import("Canvas.zig").Rect;
 
-const limit = 16000;
+pub const limit = 16000;
 
 pub fn render(gpa: Allocator, path: *const Path, rule: Path.FillRule, clip: Bounds) Allocator.Error!Mask {
     if (path.points.items.len < 2) return .{};

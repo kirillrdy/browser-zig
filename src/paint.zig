@@ -31,8 +31,8 @@ pub const FrameRecord = struct {
     page: *Page,
     clip: Canvas.Rect,
     origin: [2]f32,
-    has_radius: bool,
-    after_overlap: bool = false,
+    /// Whether nothing else shapes or covers the frame.
+    is_clear: bool,
     under_color: Color = .white,
 };
 
@@ -606,10 +606,17 @@ pub const Painter = struct {
         try p.inside(b, x, y, how);
     }
 
+    /// Draws the page of a frame whose corner is at `origin` on the canvas.
+    pub fn framePage(p: *Painter, page: *Page, origin: [2]f32) Allocator.Error!void {
+        var inner: Painter = .{ .canvas = p.canvas, .lib = p.lib, .scale = p.scale, .x = origin[0] - page.scroll[0] * p.scale, .y = origin[1] - page.scroll[1] * p.scale, .invert = p.invert, .scroll = page.scroll, .video_area = p.video_area, .stage = p.stage };
+        try inner.contents(page.tree);
+        try inner.selection(page);
+    }
+
     fn noteOverlap(p: *Painter, area: Canvas.Rect) void {
         const slot = p.frame_record orelse return;
         if (slot.*) |*rec| if (!area.intersect(rec.clip).isEmpty()) {
-            rec.after_overlap = true;
+            rec.is_clear = false;
         };
     }
 
@@ -954,13 +961,10 @@ pub const Painter = struct {
                     .page = page,
                     .clip = p.canvas.clip,
                     .origin = .{ @floatFromInt(at.left), @floatFromInt(at.top) },
-                    .has_radius = s.anyRadius(),
-                    .after_overlap = false,
+                    .is_clear = !s.anyRadius(),
                     .under_color = if (s.background.a == 255) s.background else .white,
                 };
-                var inner: Painter = .{ .canvas = p.canvas, .lib = p.lib, .scale = p.scale, .x = @as(f32, @floatFromInt(at.left)) - page.scroll[0] * p.scale, .y = @as(f32, @floatFromInt(at.top)) - page.scroll[1] * p.scale, .invert = p.invert, .scroll = page.scroll, .video_area = p.video_area, .stage = p.stage };
-                try inner.contents(page.tree);
-                try inner.selection(page);
+                try p.framePage(page, .{ @floatFromInt(at.left), @floatFromInt(at.top) });
             },
             .gauge => |n| {
                 const share: f32 = @floatCast(elements.gaugeShare(n));

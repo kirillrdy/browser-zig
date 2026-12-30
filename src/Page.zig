@@ -116,7 +116,6 @@ needs_rules: bool = true,
 needs_style: bool = true,
 needs_layout: bool = true,
 needs_paint: bool = true,
-frame_only: bool = false,
 dirty_frame: ?*Page = null,
 has_new_frame: bool = false,
 rebuild: bool = true,
@@ -461,7 +460,6 @@ pub fn sheetsChangedAt(page: *Page, node: *Node) void {
 
 fn markPaint(page: *Page) void {
     page.needs_paint = true;
-    page.frame_only = false;
     page.dirty_frame = null;
 }
 
@@ -635,9 +633,7 @@ pub fn updateRendering(page: *Page) Error!void {
     if (top != page and page.needs_paint) {
         if (!top.needs_paint and page.parent == top) {
             top.dirty_frame = page;
-            top.frame_only = true;
-        } else if (top.frame_only and (page.parent != top or top.dirty_frame != page)) {
-            top.frame_only = false;
+        } else if (page.parent != top or top.dirty_frame != page) {
             top.dirty_frame = null;
         }
         top.needs_paint = true;

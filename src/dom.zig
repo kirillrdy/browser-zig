@@ -219,8 +219,7 @@ pub const Element = struct {
     class_ready: bool = false,
 
     pub inline fn classMask(word: []const u8) u64 {
-        var h: u64 = 0xcbf29ce484222325;
-        for (word) |c| h = (h ^ c) *% 0x100000001b3;
+        var h = std.hash.Fnv1a_64.hash(word);
         h ^= h >> 29;
         return (@as(u64, 1) << @truncate(h)) | (@as(u64, 1) << @truncate(h >> 6));
     }

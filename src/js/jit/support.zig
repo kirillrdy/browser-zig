@@ -7,7 +7,6 @@ const interpreter = @import("../interpreter.zig");
 const jit = @import("../jit.zig");
 const function = @import("../function.zig");
 const generator = @import("../generator.zig");
-const object_builtins = @import("../builtins/object.zig");
 
 pub const failed: u64 = std.math.maxInt(u64);
 /// A frame has been pushed, and its code is at `Vm.jit.target`.
@@ -206,8 +205,7 @@ pub fn call(vm: *Vm, frame: *Vm.Frame, index: u32, back: usize) callconv(.c) u64
     const i = frame.code.instructions[index];
     const callee = frame.registers[i.b];
     if (callee.hasClass(.native_function)) {
-        const n = callee.asObject().cell(function.Native);
-        if (n.function != &object_builtins.call and n.function != &object_builtins.apply) {
+        if (callee.asObject().cell(function.Native).dispatch == .direct) {
             const v = native(vm, callee.asObject(), frame.registers[i.b + 1], frame.registers[i.b + 2 ..][0..i.c]) catch |err| return fail(vm, err);
             frame.return_address = back;
             frame.registers[i.a] = v;

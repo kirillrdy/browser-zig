@@ -122,8 +122,6 @@ pub const RuleSet = struct {
     parents: std.ArrayList(PositionRule) = .empty,
     states: std.ArrayList(StateRule) = .empty,
     states_above: std.ArrayList(StateRule) = .empty,
-    has_sibling_rules: bool = false,
-    has_has: bool = false,
 };
 
 const StateRule = struct {
@@ -303,7 +301,6 @@ fn recordFeatures(a: Allocator, rules: *RuleSet, s: *const selector.Selector) Al
         if (i > 0) switch (s.compounds[i - 1].combinator) {
             .child, .descendant => effect = .{ .descendants = true, .siblings = effect.siblings },
             .adjacent, .sibling => {
-                rules.has_sibling_rules = true;
                 try rules.positions.append(a, .{ .compound = &s.compounds[i - 1], .effect = effect });
                 effect = .{ .siblings = true, .descendants = effect.descendants };
             },
@@ -320,16 +317,12 @@ fn recordPart(a: Allocator, rules: *RuleSet, part: *const selector.Simple, compo
         .not, .is => |list| try recordList(a, rules, list, compound, effect),
         .host => |maybe| if (maybe) |list| try recordList(a, rules, list, compound, .{ .self = true, .descendants = true }),
         .has => |list| {
-            rules.has_has = true;
             const all: Invalidation = .{ .self = true, .descendants = true, .siblings = true };
             try rules.positions.append(a, .{ .compound = null, .effect = all });
             try rules.parents.append(a, .{ .compound = null, .effect = .{ .self = true } });
             for (list) |*s| for (s.compounds) |*inner| for (inner.parts) |*p| try recordPart(a, rules, p, null, all);
         },
-        .nth => |nth| {
-            if (nth.a != 0 or nth.b != 1 or nth.of_type) rules.has_sibling_rules = true;
-            try rules.positions.append(a, .{ .compound = compound, .effect = effect });
-        },
+        .nth => try rules.positions.append(a, .{ .compound = compound, .effect = effect }),
         .empty => try rules.parents.append(a, .{ .compound = compound, .effect = effect }),
         .state, .custom_state, .checked, .disabled, .enabled => try rules.states.append(a, .{
             .compound = compound,
@@ -358,7 +351,6 @@ fn recordList(a: Allocator, rules: *RuleSet, list: []const selector.Selector, co
         const reach: Invalidation = if (alone) effect else .{ .self = true, .descendants = true, .siblings = true };
         for (s.compounds[0 .. s.compounds.len - 1]) |*inner| switch (inner.combinator) {
             .adjacent, .sibling => {
-                rules.has_sibling_rules = true;
                 try rules.positions.append(a, .{ .compound = null, .effect = reach });
             },
             .child, .descendant => {},
@@ -518,7 +510,7 @@ pub fn restyle(c: *Cascade, root: *Node) Allocator.Error!void {
     c.changed = false;
     var child = root.first_child;
     while (child) |n| : (child = n.next) if (n.data == .element) {
-        try c.element(n, try c.rootParent(), if (root.dirty.subtree) .all else .none, true, @splat(0), null);
+        try c.element(n, try c.rootParent(), if (root.dirty.subtree) .all else .none, true, @splat(0));
     };
     c.filter = everything;
     root.dirty.child = false;
@@ -617,52 +609,16 @@ fn samePseudo(a: ?*const Style, b: ?*const Style) bool {
 
 const Force = enum { none, inherited, all };
 
-fn canShareSibling(c: *const Cascade, node: *const Node, prev: *const Node) bool {
-    if (c.provider != null or c.has_auto_direction) return false;
-    if (c.document_rules.has_sibling_rules or c.user_agent.has_sibling_rules) return false;
-    if (c.document_rules.has_has or c.user_agent.has_has) return false;
-    if (node.shadow != null or prev.shadow != null) return false;
-    if (node.state != null or prev.state != null) return false;
-    if ((node.first_child == null) != (prev.first_child == null)) return false;
-    if (node.prevElement() == null or node.nextElement() == null) return false;
-    if (prev.prevElement() == null or prev.nextElement() == null) return false;
-    const e1 = node.element().?;
-    const e2 = prev.element().?;
-    if (e1.tag != e2.tag or e1.namespace != e2.namespace) return false;
-    if (e1.tag == .unknown and !std.mem.eql(u8, e1.name, e2.name)) return false;
-    const a1 = e1.attributes.items;
-    const a2 = e2.attributes.items;
-    if (a1.len != a2.len or a1.len > 2) return false;
-    for (a1, a2) |x, y| {
-        if (!std.mem.eql(u8, x.name, y.name)) return false;
-        if (x.name.len == 2 and x.name[0] == 'i' and x.name[1] == 'd') return false;
-        if (!std.mem.eql(u8, x.value, y.value)) return false;
-    }
-    const doc = node.document;
-    inline for (.{ doc.hovered, doc.active, doc.focused, doc.target }) |special| {
-        if (special) |s| if (s == node or s == prev or node.contains(s) or prev.contains(s)) return false;
-    }
-    return true;
-}
-
-fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root: bool, filter: Filter, sibling: ?*const Node) Allocator.Error!void {
+fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root: bool, filter: Filter) Allocator.Error!void {
     const old = c.previousStyle(node);
     var computed = old;
     var all = force == .all or node.dirty.subtree or old == null;
     var descend = false;
     if (all or force == .inherited or node.dirty.style) {
         const previous_root = c.root_font_size;
-        const new = if (sibling != null and c.canShareSibling(node, sibling.?)) blk: {
-            const shared = c.previousStyle(sibling.?).?;
-            node.computed = shared;
-            node.style_generation = c.generation;
-            break :blk shared;
-        } else blk: {
-            c.filter = filter;
-            const res = try c.computeAll(node, parent, is_root);
-            c.filter = everything;
-            break :blk res;
-        };
+        c.filter = filter;
+        const new = try c.computeAll(node, parent, is_root);
+        c.filter = everything;
         if (is_root and previous_root != c.root_font_size) all = true;
         const has_same_style = if (old) |o| sameStyle(o.style, new.style) else false;
         if (has_same_style and samePseudo(old.?.before, new.before) and samePseudo(old.?.after, new.after) and samePseudo(old.?.placeholder, new.placeholder)) {
@@ -698,11 +654,7 @@ fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root
         var it = node.flatChildren();
         const inner = filter | filterOf(node);
         const child_force: Force = if (all) .all else if (descend) .inherited else .none;
-        var previous: ?*const Node = null;
-        while (it.next()) |n| if (n.data == .element) {
-            try c.element(n, style, child_force, false, inner, previous);
-            previous = n;
-        };
+        while (it.next()) |n| if (n.data == .element) try c.element(n, style, child_force, false, inner);
     }
     node.dirty.child = false;
     node.dirty.subtree = false;

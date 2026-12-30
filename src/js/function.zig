@@ -27,7 +27,7 @@ pub const Call = struct {
 pub const NativeFn = *const fn (*Vm, *const Call) Vm.Error!Value;
 
 pub const Native = struct {
-    pub const Dispatch = enum(u8) { slow = 0, direct = 1, call_fn = 2, apply_fn = 3 };
+    pub const Dispatch = enum(u8) { direct, call_fn, apply_fn };
 
     function: NativeFn,
     realm: *Realm,

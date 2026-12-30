@@ -306,18 +306,9 @@ const Leaves = struct {
     overflowed: bool = false,
 
     fn init(s: *const String) Leaves {
-        var l: Leaves = .{ .root = s };
-        l.push(s);
+        var l: Leaves = .{ .root = s, .depth = 1 };
+        l.stack[0] = s;
         return l;
-    }
-
-    fn push(l: *Leaves, s: *const String) void {
-        if (l.depth < l.stack.len) {
-            l.stack[l.depth] = s;
-            l.depth += 1;
-        } else {
-            l.overflowed = true;
-        }
     }
 
     fn nextSlice(l: *Leaves) ?String.Slice {
