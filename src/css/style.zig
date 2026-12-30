@@ -11,6 +11,7 @@ const directions = @import("directions.zig");
 const font_features = @import("font_features.zig");
 const media = @import("media.zig");
 const multicol = @import("multicol.zig");
+const transitions = @import("transitions.zig");
 const Image = @import("../Image.zig");
 
 pub const Color = color_mod.Color;
@@ -240,6 +241,10 @@ pub const Property = enum {
     column_break_inside,
     orphans,
     widows,
+    transition,
+    transition_property,
+    transition_duration,
+    transition_delay,
 
     const aliases: std.StaticStringMap(Property) = .initComptime(.{
         .{ "inline_size", .width },                         .{ "block_size", .height },
@@ -522,6 +527,9 @@ pub const Style = struct {
     selectable: bool = true,
     was_inline: bool = false,
     line_clamp: u16 = 0,
+    transition_names: []const transitions.Name = &.{},
+    transition_durations: []const f32 = &.{},
+    transition_delays: []const f32 = &.{},
     custom: ?*const CustomProperties = null,
     fonts: ?*@import("../font/WebFonts.zig") = null,
 
@@ -1156,6 +1164,7 @@ pub const Applier = struct {
             .column_rule_style => s.column_rule.style = parseBorderStyle(value) orelse return,
             .column_rule_color => s.column_rule.color = parseColorOrCurrent(value) orelse return,
             .columns, .column_count, .column_width, .column_fill, .column_span, .break_before, .break_after, .break_inside, .orphans, .widows => multicol.apply(s, property, value, a.units),
+            .transition, .transition_property, .transition_duration, .transition_delay => try transitions.apply(a.arena, s, property, value),
             else => unreachable,
         }
     }
@@ -1254,6 +1263,14 @@ pub fn copy(dst: *Style, src: *const Style, property: Property) void {
         .font_kerning => dst.variant.kerning = src.variant.kerning,
         .font_feature_settings => dst.feature_settings = src.feature_settings,
         .text_rendering => dst.variant.fast = src.variant.fast,
+        .transition => {
+            dst.transition_names = src.transition_names;
+            dst.transition_durations = src.transition_durations;
+            dst.transition_delays = src.transition_delays;
+        },
+        .transition_property => dst.transition_names = src.transition_names,
+        .transition_duration => dst.transition_durations = src.transition_durations,
+        .transition_delay => dst.transition_delays = src.transition_delays,
         else => multicol.copy(dst, src, property),
     }
 }

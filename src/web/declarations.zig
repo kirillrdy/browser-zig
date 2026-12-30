@@ -341,7 +341,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
     const s = if (before) all.before orelse return "" else if (after) all.after orelse return "" else all.style;
     if (std.mem.startsWith(u8, name, "--")) return css.CustomProperties.get(s.custom, name) orelse "";
     const logical = css.Property.fromName(name) orelse {
-        const defaults = [_][2][]const u8{ .{ "transition-duration", "0s" }, .{ "transition-delay", "0s" }, .{ "transition-property", "all" }, .{ "animation-name", "none" }, .{ "animation-duration", "0s" }, .{ "animation-delay", "0s" }, .{ "will-change", "auto" }, .{ "contain", "none" }, .{ "perspective", "none" }, .{ "clip-path", "none" }, .{ "word-spacing", "0px" }, .{ "tab-size", "8" }, .{ "writing-mode", "horizontal-tb" }, .{ "zoom", "1" }, .{ "container-type", "normal" }, .{ "backdrop-filter", "none" } };
+        const defaults = [_][2][]const u8{ .{ "animation-name", "none" }, .{ "animation-duration", "0s" }, .{ "animation-delay", "0s" }, .{ "will-change", "auto" }, .{ "contain", "none" }, .{ "perspective", "none" }, .{ "clip-path", "none" }, .{ "word-spacing", "0px" }, .{ "tab-size", "8" }, .{ "writing-mode", "horizontal-tb" }, .{ "zoom", "1" }, .{ "container-type", "normal" }, .{ "backdrop-filter", "none" } };
         for (defaults) |d| if (std.mem.eql(u8, d[0], name)) return d[1];
         return "";
     };
@@ -466,6 +466,7 @@ fn computedValue(vm: *Vm, node: *Node, before: bool, after: bool, name: []const 
         .font_feature_settings => if (s.feature_settings.len == 0) "normal" else s.feature_settings,
         .text_rendering => if (s.variant.fast) "optimizespeed" else "auto",
         .user_select => if (s.selectable) "auto" else "none",
+        .transition_property, .transition_duration, .transition_delay => @import("../css/transitions.zig").text(a, s, property),
         .text_anchor => @tagName(s.text_anchor),
         .fill, .stroke => switch (if (property == .fill) s.fill else s.stroke) {
             .none => "none",

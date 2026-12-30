@@ -13,6 +13,7 @@ const CustomProperties = css.CustomProperties;
 
 const Cascade = @This();
 const directions = @import("directions.zig");
+const transitions = @import("transitions.zig");
 
 pub const Sheets = struct {
     user_agent: *const parser.Stylesheet,
@@ -147,6 +148,8 @@ const Applied = struct {
 
 const Memo = struct { parent: *const Style, pseudo: selector.PseudoElement, own: ?[]const u8, matched: []const Matched, style: *const Style };
 
+pub const Change = struct { node: *Node, old: *const Style, new: *const Style };
+
 arena: Allocator,
 rules_arena: Allocator,
 viewport: Viewport = .{ .width = 0, .height = 0 },
@@ -162,6 +165,10 @@ applied: std.ArrayList(Applied) = .empty,
 memo: std.AutoHashMapUnmanaged(u64, Memo) = .empty,
 generation: u32 = 1,
 changed: bool = false,
+/// The changes that may start or cancel transitions.
+changes: std.ArrayList(Change) = .empty,
+follows_changes: bool = false,
+is_revealing: bool = false,
 uses_validity: bool = false,
 has_containers: bool = false,
 computed_count: usize = 0,
@@ -664,6 +671,9 @@ fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root
             computed = new;
             descend = !has_same_style;
             c.changed = true;
+            if (old) |o| if (descend and !c.is_revealing and o.style.display != .none and (c.follows_changes or transitions.hasAny(new.style))) {
+                try c.changes.append(c.arena, .{ .node = node, .old = o.style, .new = new.style });
+            };
             markLayout(node);
             if (old) |o| if (o.style.display != new.style.display or o.style.position != new.style.position or o.style.float != new.style.float) {
                 if (node.flatParent()) |p| markLayout(p);
@@ -679,6 +689,12 @@ fn element(c: *Cascade, node: *Node, parent: *const Style, force: Force, is_root
         return;
     }
     if (all or descend or node.dirty.child) {
+        // What was hidden along with this element has no earlier style to change from.
+        const was_revealing = c.is_revealing;
+        defer c.is_revealing = was_revealing;
+        if (old) |o| if (o.style.display == .none) {
+            c.is_revealing = true;
+        };
         var it = node.flatChildren();
         const inner = filter | filterOf(node);
         const child_force: Force = if (all) .all else if (descend) .inherited else .none;
@@ -781,7 +797,7 @@ fn sameOptionalText(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a.?, b.?);
 }
 
-fn previousStyle(c: *const Cascade, node: *const Node) ?*const Computed {
+pub fn previousStyle(c: *const Cascade, node: *const Node) ?*const Computed {
     if (node.style_generation != c.generation) return null;
     return @ptrCast(@alignCast(node.computed orelse return null));
 }

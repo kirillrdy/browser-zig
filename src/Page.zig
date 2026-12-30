@@ -28,6 +28,7 @@ const media = @import("web/media.zig");
 const range = @import("web/range.zig");
 const tabs = @import("web/tabs.zig");
 const threads = @import("web/threads/threads.zig");
+const transitions_mod = @import("web/transitions.zig");
 const tree_ops = @import("web/tree.zig");
 const url_parser = @import("web/url.zig");
 const workers = @import("web/workers.zig");
@@ -104,6 +105,7 @@ has_custom_controls: bool = false,
 players: std.ArrayList(*media.Media) = .empty,
 frame_callbacks: std.ArrayList(FrameCallback) = .empty,
 frame_id: i32 = 0,
+transitions: std.ArrayList(transitions_mod.Running) = .empty,
 geometry_observer: Value = .undefined,
 has_geometry_observers: bool = false,
 entries: std.ArrayList(Entry) = .empty,
@@ -231,6 +233,7 @@ pub fn deinit(page: *Page) void {
     page.loader.deinit(page);
     page.children.deinit(gpa);
     page.frame_callbacks.deinit(gpa);
+    page.transitions.deinit(gpa);
     page.entries.deinit(gpa);
     page.layout_arena.deinit();
     page.style_arena.deinit();
@@ -251,6 +254,7 @@ pub fn detach(page: *Page) void {
         };
     }
     page.frame_callbacks.clearRetainingCapacity();
+    page.transitions.clearRetainingCapacity();
     for (page.players.items) |m| m.stop();
     workers.left(page) catch {};
     threads.endOf(page.engine, page);
@@ -520,6 +524,7 @@ pub fn ensureStyle(page: *Page) Allocator.Error!void {
         page.needs_layout = true;
     }
     try page.cascade.restyle(page.document.root);
+    try transitions_mod.stylesChanged(page);
     if (page.cascade.changed) page.needs_layout = true;
     page.markPaint();
 }
@@ -537,6 +542,7 @@ pub fn ensureLayout(page: *Page) Allocator.Error!void {
         const root = page.tree.root orelse return;
         if (!updateContainers(root)) return;
         try page.cascade.restyle(page.document.root);
+        try transitions_mod.stylesChanged(page);
         if (!page.cascade.changed) return;
         try page.layOut();
     }

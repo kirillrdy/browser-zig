@@ -163,6 +163,7 @@ test {
     _ = @import("web/test.zig");
     _ = @import("web/columns_test.zig");
     _ = @import("web/text_test.zig");
+    _ = @import("web/transitions_test.zig");
     _ = @import("web/threads/threads_test.zig");
     _ = @import("Rasterizer.zig");
     _ = @import("Stroker.zig");

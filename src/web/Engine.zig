@@ -22,6 +22,7 @@ const Error = Vm.Error;
 const Code = js.bytecode.Code;
 const events = @import("events.zig");
 const media = @import("media.zig");
+const transitions = @import("transitions.zig");
 const Player = @import("../media/Player.zig");
 const tree = @import("tree.zig");
 const url_parser = @import("url.zig");
@@ -939,6 +940,7 @@ pub fn turn(e: *Engine) Error!void {
         try e.runTask(t);
     }
     try e.runTimers();
+    try transitions.update(e);
     try media.update(e);
     if (e.top) |page| if (e.stage.hasNews(e.now())) {
         page.has_new_frame = true;
@@ -1053,6 +1055,7 @@ pub fn timeout(e: *const Engine) ?f64 {
     if (e.earliest()) |x| at = x[1];
     if (e.wantsFrame()) at = @min(at orelse e.next_frame, e.next_frame);
     if (media.nextUpdate(e)) |t| at = @min(at orelse t, t);
+    if (transitions.next(e)) |t| at = @min(at orelse t, t);
     if (e.stage.next()) |t| at = @min(at orelse t, t);
     if (sockets.nextUpdate(e)) |t| at = @min(at orelse t, t);
     return @max(0, (at orelse return null) - e.now());
