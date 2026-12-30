@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("platform.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Url = @import("web/url.zig").Url;
@@ -316,7 +317,7 @@ pub fn save(c: *Cookies) !void {
         c.forgetTouched();
         c.write(&text.writer) catch return error.OutOfMemory;
     }
-    var file = try Io.Dir.cwd().createFileAtomic(c.io, path, .{ .permissions = .fromMode(0o600), .make_path = true, .replace = true });
+    var file = try Io.Dir.cwd().createFileAtomic(c.io, path, .{ .permissions = platform.private_file, .make_path = true, .replace = true });
     defer file.deinit(c.io);
     try file.file.writeStreamingAll(c.io, text.written());
     try file.replace(c.io);
@@ -332,7 +333,7 @@ fn lockFile(c: *Cookies, path: []const u8) !Io.File {
     if (std.fs.path.dirname(path)) |folder| try Io.Dir.cwd().createDirPath(c.io, folder);
     const name = try std.mem.concat(c.gpa, u8, &.{ path, ".lock" });
     defer c.gpa.free(name);
-    return Io.Dir.cwd().createFile(c.io, name, .{ .truncate = false, .lock = .exclusive, .permissions = .fromMode(0o600) });
+    return Io.Dir.cwd().createFile(c.io, name, .{ .truncate = false, .lock = .exclusive, .permissions = platform.private_file });
 }
 
 fn trim(text: []const u8) []const u8 {

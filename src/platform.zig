@@ -5,7 +5,11 @@ const builtin = @import("builtin");
 const posix = std.posix;
 
 pub const is_darwin = builtin.os.tag == .macos;
-const backend = if (is_darwin) @import("cocoa.zig") else @import("wayland.zig");
+pub const is_windows = builtin.os.tag == .windows;
+/// PulseAudio is the only sound server so far.
+pub const has_sound = !is_darwin and !is_windows;
+const win32 = @import("win32.zig");
+const backend = if (is_darwin) @import("cocoa.zig") else if (is_windows) win32 else @import("wayland.zig");
 pub const Window = backend.Window;
 pub const Buffer = backend.Buffer;
 
@@ -42,8 +46,14 @@ pub const Redraw = struct {
     call: *const fn (*anyopaque) anyerror!void,
 };
 
-/// A signal that any thread can give, and that `poll` can wait for.
-pub const Wake = struct {
+/// Only the user may read these. On Windows, the folder of the user already sees to that.
+pub const private_file: std.Io.File.Permissions = if (is_windows) .default_file else .fromMode(0o600);
+pub const private_dir: std.Io.Dir.Permissions = if (is_windows) .default_dir else .fromMode(0o700);
+
+/// A signal that any thread can give, and that others can wait for.
+pub const Wake = if (is_windows) win32.Wake else PosixWake;
+
+const PosixWake = struct {
     in: posix.fd_t,
     out: posix.fd_t,
 
@@ -82,17 +92,53 @@ pub const Wake = struct {
             if (posix.errno(n) != .SUCCESS or n < buffer.len) return;
         }
     }
+
+    /// Returns whether there is a signal. Without a limit it waits forever.
+    pub fn wait(w: Wake, limit_ms: ?u31) bool {
+        var fds = [_]posix.pollfd{.{ .fd = w.in, .events = posix.POLL.IN, .revents = 0 }};
+        return (posix.poll(&fds, limit_ms orelse -1) catch 0) > 0;
+    }
 };
+
+const Region = []align(std.heap.page_size_min) u8;
+
+/// Takes addresses without memory behind them.
+pub fn reserve(size: usize) std.mem.Allocator.Error!Region {
+    if (is_windows) return win32.reserve(size);
+    return posix.mmap(null, size, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0) catch error.OutOfMemory;
+}
+
+/// Makes a part of a reserved region usable. It starts out as zeros.
+pub fn commit(memory: Region) std.mem.Allocator.Error!void {
+    if (is_windows) return win32.commit(memory);
+    if (posix.errno(posix.system.mprotect(memory.ptr, memory.len, .{ .READ = true, .WRITE = true })) != .SUCCESS) return error.OutOfMemory;
+}
+
+pub fn release(region: Region) void {
+    if (is_windows) return win32.release(region);
+    posix.munmap(region);
+}
 
 test Wake {
     const wake: Wake = try .init();
     defer wake.deinit();
-    var fds = [_]posix.pollfd{.{ .fd = wake.in, .events = posix.POLL.IN }};
-    try std.testing.expectEqual(0, try posix.poll(&fds, 0));
+    try std.testing.expect(!wake.wait(0));
     for (0..100) |_| wake.ring();
-    try std.testing.expectEqual(1, try posix.poll(&fds, 0));
+    try std.testing.expect(wake.wait(0));
+    try std.testing.expect(wake.wait(null));
     wake.clear();
-    try std.testing.expectEqual(0, try posix.poll(&fds, 0));
+    try std.testing.expect(!wake.wait(0));
+}
+
+test reserve {
+    const size = 64 << 10;
+    const region = try reserve(4 * size);
+    defer release(region);
+    try commit(region[0..size]);
+    try commit(@alignCast(region[size..][0..size]));
+    region[2 * size - 1] = 7;
+    try std.testing.expectEqual(0, region[0]);
+    try std.testing.expectEqual(7, region[2 * size - 1]);
 }
 
 test {

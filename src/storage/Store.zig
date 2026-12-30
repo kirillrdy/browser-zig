@@ -1,5 +1,6 @@
 const std = @import("std");
-const Wake = @import("../platform.zig").Wake;
+const platform = @import("../platform.zig");
+const Wake = platform.Wake;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const journal = @import("journal.zig");
@@ -32,8 +33,8 @@ pub const Usage = struct { databases: u64 = 0, caches: u64 = 0, workers: u64 = 0
 pub const Status = union(enum) { saved, pending: u32 };
 
 const magic = "bzsite01";
-const private_file: Io.File.Permissions = .fromMode(0o600);
-const private_dir: Io.Dir.Permissions = .fromMode(0o700);
+const private_file = platform.private_file;
+const private_dir = platform.private_dir;
 const entry_cost = 32;
 const slack = 256 << 10;
 const max_padding = 14 << 20;

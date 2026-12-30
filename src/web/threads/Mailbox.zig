@@ -78,9 +78,8 @@ pub fn ring(m: *const Mailbox) void {
 }
 
 pub fn wait(m: *const Mailbox, ms: ?f64) void {
-    var fds = [_]std.posix.pollfd{.{ .fd = m.wake.?.in, .events = std.posix.POLL.IN, .revents = 0 }};
-    const limit: i32 = if (ms) |x| @ceil(std.math.clamp(x, 0, 1e6)) else -1;
-    _ = std.posix.poll(&fds, limit) catch {};
+    const limit: ?u31 = if (ms) |x| @ceil(std.math.clamp(x, 0, 1e6)) else null;
+    _ = m.wake.?.wait(limit);
     m.wake.?.clear();
 }
 

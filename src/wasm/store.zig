@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const posix = std.posix;
+const platform = @import("../platform.zig");
 const Budget = @import("../js/Budget.zig");
 const Heap = @import("../js/Heap.zig");
 const Value = @import("../js/value.zig").Value;
@@ -99,8 +99,8 @@ pub const Memory = struct {
 
     pub fn create(h: *Heap, limits: Module.Limits) Allocator.Error!*Memory {
         const most = @max(1, @min(limits.max orelse Module.max_pages, Module.max_pages));
-        const region = std.posix.mmap(null, @as(usize, most) * page_size, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0) catch return error.OutOfMemory;
-        errdefer std.posix.munmap(region);
+        const region = try platform.reserve(@as(usize, most) * page_size);
+        errdefer platform.release(region);
         const m = try h.create(Memory);
         m.* = .{ .region = region, .max = limits.max, .budget = h.budget };
         errdefer m.region.len = 0;
@@ -117,7 +117,7 @@ pub const Memory = struct {
     pub fn finalize(m: *Memory, _: Allocator) void {
         if (m.region.len == 0) return;
         if (m.budget) |b| b.give(m.bytes().len);
-        std.posix.munmap(m.region);
+        platform.release(m.region);
     }
 
     pub fn bytes(m: *const Memory) []align(std.heap.page_size_min) u8 {
@@ -130,7 +130,7 @@ pub const Memory = struct {
         if (after > (m.max orelse Module.max_pages) or after > Module.max_pages) return null;
         if (more > 0) {
             const added = m.region[@as(usize, before) * page_size ..][0 .. @as(usize, more) * page_size];
-            if (posix.errno(posix.system.mprotect(@ptrCast(@alignCast(added.ptr)), added.len, .{ .READ = true, .WRITE = true })) != .SUCCESS) return null;
+            platform.commit(@alignCast(added)) catch return null;
             if (m.budget) |b| if (!b.take(added.len)) return null;
             h.external(added.len);
         }

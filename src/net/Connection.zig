@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Header = std.http.Header;
@@ -67,7 +68,8 @@ pub fn over(p: *Pool, stream: Io.net.Stream) Allocator.Error!*Connection {
     const c = try p.gpa.create(Connection);
     errdefer p.gpa.destroy(c);
     const buffer = try p.gpa.alloc(u8, socket_read_size + tls_read_size + write_size + socket_write_size);
-    std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+    // On Windows, sockets of the standard library are not ones of Winsock, which has this option.
+    if (!platform.is_windows) std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
     c.* = .{
         .gpa = p.gpa,
         .io = p.io,

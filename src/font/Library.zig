@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform.zig");
 const Path = @import("../Path.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -121,6 +122,11 @@ fn scan(lib: *Library, environ: *const std.process.Environ.Map) !void {
     const tmp = scratch.allocator();
 
     var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
+    if (platform.is_windows) {
+        for ([_][2][]const u8{ .{ "SystemRoot", "Fonts" }, .{ "LOCALAPPDATA", "Microsoft\\Windows\\Fonts" } }) |d| {
+            if (environ.get(d[0])) |base| try dirs.put(tmp, try std.fs.path.join(tmp, &.{ base, d[1] }), {});
+        }
+    }
     try lib.readFontconfig(tmp, "/etc/fonts/fonts.conf", &dirs);
     if (Io.Dir.openDirAbsolute(lib.io, "/etc/fonts/conf.d", .{ .iterate = true })) |dir| {
         defer dir.close(lib.io);

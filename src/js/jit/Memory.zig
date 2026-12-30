@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../../platform.zig");
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
 const page = std.heap.page_size_min;
@@ -21,7 +22,7 @@ pub fn init(seed: u64) !Memory {
 }
 
 pub fn deinit(m: *Memory, gpa: Allocator) void {
-    if (m.region.len > 0) std.posix.munmap(m.region);
+    if (m.region.len > 0) platform.release(m.region);
     m.free.deinit(gpa);
 }
 

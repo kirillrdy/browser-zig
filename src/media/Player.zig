@@ -20,8 +20,7 @@ pub const Sound = struct {
     cookie: [256]u8 = @splat(0),
 
     pub fn find(io: Io, environ: *const std.process.Environ.Map, buffer: *[Io.net.UnixAddress.max_len]u8) ?Sound {
-        // PulseAudio is the only sound server so far.
-        if (platform.is_darwin) return null;
+        if (!platform.has_sound) return null;
         const path = if (environ.get("PULSE_SERVER")) |server|
             std.fmt.bufPrint(buffer, "{s}", .{std.mem.cutPrefix(u8, server, "unix:") orelse return null}) catch return null
         else
@@ -453,7 +452,7 @@ fn playAudio(p: *Player) void {
 }
 
 fn runAudio(p: *Player) PulseAudio.Error!void {
-    if (platform.is_darwin) return error.SoundServerFailed;
+    if (!platform.has_sound) return error.SoundServerFailed;
     const io = p.io;
     var output: ?PulseAudio = null;
     defer if (output) |*o| o.close();

@@ -4,6 +4,7 @@ const Io = std.Io;
 const Header = std.http.Header;
 const Pool = @import("Pool.zig");
 const Cookies = @import("../Cookies.zig");
+const platform = @import("../platform.zig");
 
 const Cache = @This();
 
@@ -12,8 +13,8 @@ pub const Mode = enum { default, no_store, reload, no_cache, force_cache, only_i
 const magic = "BZHTTP01";
 const head_size = 32;
 const max_file = 40 << 20;
-const private_dir: Io.Dir.Permissions = .fromMode(0o700);
-const private_file: Io.File.Permissions = .fromMode(0o600);
+const private_dir = platform.private_dir;
+const private_file = platform.private_file;
 const touch_after = 10 * std.time.ms_per_min;
 const leftover_after = 10 * std.time.ms_per_min;
 const forever = std.math.maxInt(i64);

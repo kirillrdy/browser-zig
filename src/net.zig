@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("platform.zig");
 const base64 = @import("base64.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -76,11 +77,17 @@ fn decodeData(arena: Allocator, url: []const u8) !Response {
     return .{ .url = url, .body = body, .content_type = kind[0 .. kind.len - ";base64".len], .fresh_until = std.math.maxInt(i64) };
 }
 
+/// The path of file:///C:/a.html is /C:/a.html, which Windows does not understand.
+fn withoutSlashBeforeDrive(path: []const u8) []const u8 {
+    const has_drive = path.len >= 3 and path[0] == '/' and std.ascii.isAlphabetic(path[1]) and path[2] == ':';
+    return if (platform.is_windows and has_drive) path[1..] else path;
+}
+
 pub fn send(arena: Allocator, client: *Pool, cookies: ?*Cookies, options: Request) !Response {
     if (std.ascii.startsWithIgnoreCase(options.url, "data:")) return decodeData(arena, options.url);
     if (std.ascii.startsWithIgnoreCase(options.url, "file:")) {
         const uri = std.Uri.parse(options.url) catch return error.InvalidUrl;
-        const path = try uri.path.toRawMaybeAlloc(arena);
+        const path = withoutSlashBeforeDrive(try uri.path.toRawMaybeAlloc(arena));
         const name = if (std.mem.endsWith(u8, path, "/")) try std.mem.concat(arena, u8, &.{ path, "index.html" }) else path;
         const body = try Io.Dir.cwd().readFileAlloc(client.io, name, arena, .limited(max_body));
         return .{ .url = options.url, .body = body, .content_type = contentTypeOf(name) };
@@ -344,9 +351,10 @@ pub fn fromUserInput(gpa: Allocator, io: Io, text: []const u8) ![]const u8 {
     if (std.mem.find(u8, input, "://") != null or std.mem.startsWith(u8, input, "about:")) return escapeUnsafe(gpa, input);
     if (Io.Dir.cwd().realPathFileAlloc(io, input, gpa)) |path| {
         defer gpa.free(path);
+        if (platform.is_windows) std.mem.replaceScalar(u8, path, '\\', '/');
         const escaped = try escapeUnsafe(gpa, path);
         defer gpa.free(escaped);
-        return std.fmt.allocPrint(gpa, "file://{s}", .{escaped});
+        return std.fmt.allocPrint(gpa, "file://{s}{s}", .{ if (platform.is_windows) "/" else "", escaped });
     } else |_| {}
     const local = std.mem.startsWith(u8, input, "localhost") or std.mem.startsWith(u8, input, "127.0.0.1");
     const escaped = try escapeUnsafe(gpa, input);

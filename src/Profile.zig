@@ -5,6 +5,8 @@ const Engine = @import("web/Engine.zig");
 
 const Cache = @import("net/Cache.zig");
 
+const platform = @import("platform.zig");
+
 const Profile = @This();
 
 data: ?[]const u8 = null,
@@ -20,6 +22,7 @@ pub fn at(a: Allocator, folder: []const u8) Allocator.Error!Profile {
 }
 
 pub fn ofUser(a: Allocator, environ: *const Environ.Map) Allocator.Error!Profile {
+    if (platform.is_windows) return .at(a, try std.fs.path.join(a, &.{ environ.get("LOCALAPPDATA") orelse return .{}, "browser-zig" }));
     const data = try folderOf(a, environ, "XDG_DATA_HOME", ".local/share") orelse return .{};
     return .{
         .data = data,

@@ -24,7 +24,8 @@ pub fn main(init: std.process.Init) !void {
     defer inputs.deinit(gpa);
     var screenshot_path: ?[]const u8 = null;
     var profile_path: ?[]const u8 = null;
-    var args = init.minimal.args.iterate();
+    var args = try init.minimal.args.iterateAllocator(gpa);
+    defer args.deinit();
     _ = args.skip();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--screenshot")) {
@@ -60,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     if (screenshot_path) |path| return screenshot(gpa, io, &client, lib, profile, urls[urls.len - 1], path);
 
     const window = platform.Window.open(gpa, io, init.environ_map, width, height) catch |err| switch (err) {
-        error.NoDisplay => std.process.fatal("cannot connect to {s}; use --screenshot to render without one", .{if (platform.is_darwin) "the screen" else "a Wayland compositor"}),
+        error.NoDisplay => if (platform.is_windows) std.process.fatal("there is no window on Windows yet; use --screenshot", .{}) else std.process.fatal("cannot connect to {s}; use --screenshot to render without one", .{if (platform.is_darwin) "the screen" else "a Wayland compositor"}),
         else => |e| return e,
     };
     defer window.close();
@@ -196,7 +197,7 @@ test {
     _ = @import("Browser.zig");
     _ = platform;
     // It plays the part of a Wayland compositor.
-    if (!platform.is_darwin) _ = @import("browser_test.zig");
+    if (!platform.is_darwin and !platform.is_windows) _ = @import("browser_test.zig");
     _ = @import("Tab.zig");
     _ = @import("TabStrip.zig");
     _ = @import("TextField.zig");
