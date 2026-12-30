@@ -419,12 +419,12 @@ fn readSequence(d: *Decoder, bits: *Bits) Error!void {
         66, 77, 88 => {},
         else => return error.UnsupportedH264,
     }
-    const number_bits = bits.ue() + 4;
+    const number_bits = bits.ue() +| 4;
     if (number_bits > 16) return error.InvalidH264;
     s.number_bits = @intCast(number_bits);
     s.poc_type = bits.ue();
     if (s.poc_type == 0) {
-        const poc_bits = bits.ue() + 4;
+        const poc_bits = bits.ue() +| 4;
         if (poc_bits > 16) return error.InvalidH264;
         s.poc_bits = @intCast(poc_bits);
     } else if (s.poc_type == 1) {
@@ -449,7 +449,7 @@ fn readSequence(d: *Decoder, bits: *Bits) Error!void {
     if (s.columns > max_blocks or s.rows > max_blocks) return error.UnsupportedH264;
     s.direct_large = bits.bit();
     if (bits.bit()) {
-        for (&s.crop) |*c| c.* = @min(bits.ue(), 1 << 16) * 2;
+        for (&s.crop) |*c| c.* = @as(u32, @min(bits.ue(), 1 << 16)) * 2;
         if (!s.frames_only) {
             s.crop[2] *= 2;
             s.crop[3] *= 2;
@@ -1101,5 +1101,23 @@ test "frames match those of FFmpeg, and damaged ones do no harm" {
             for (o.frame.planes) |plane| for (0..plane.height) |y| crc.update(plane.data[y * plane.stride ..][0..plane.width]);
         }
         if (round == 0) try std.testing.expectEqual(0x92528de7, crc.final());
+    }
+}
+
+test "sequences with huge numbers are refused" {
+    const long = @as([31]u8, @splat('0')) ++ @as([32]u8, @splat('1'));
+    const start = "0100001000000000000111101";
+    for ([_][]const u8{
+        start ++ long,
+        start ++ "1" ++ "1" ++ long,
+        start ++ "1" ++ "011" ++ "1" ++ "0" ++ "1" ++ "1" ++ "1" ++ "1" ++ "1" ++ long ++ long ++ long ++ long,
+    }) |bits| {
+        var config = [_]u8{ 1, 66, 0, 30, 0xFF, 0xE1, 0, 60, 0x67 } ++ @as([60]u8, @splat(0));
+        for (bits, 0..) |c, i| if (c == '1') {
+            config[9 + i / 8] |= @as(u8, 0x80) >> @intCast(i % 8);
+        };
+        var d: Decoder = .init(std.testing.allocator, std.testing.io);
+        defer d.deinit();
+        try std.testing.expectError(error.InvalidH264, d.decode(&config, &.{}, 0, 0));
     }
 }
