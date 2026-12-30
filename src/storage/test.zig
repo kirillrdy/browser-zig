@@ -83,7 +83,7 @@ test "site data survives a restart, privately and by origin" {
     defer gpa.free(path);
     const cwd = std.Io.Dir.cwd();
     if (!platform.is_windows) try std.testing.expectEqual(0o600, (try cwd.statFile(io, path, .{})).permissions.toMode() & 0o777);
-    try std.testing.expectEqual(0o700, (try cwd.statFile(io, std.fs.path.dirname(path).?, .{})).permissions.toMode() & 0o777);
+    if (!platform.is_windows) try std.testing.expectEqual(0o700, (try cwd.statFile(io, std.fs.path.dirname(path).?, .{})).permissions.toMode() & 0o777);
 }
 
 test "a second browser reads a site's data but leaves it alone" {
