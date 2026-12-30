@@ -122,7 +122,7 @@ pub fn mayTouch(viewer: *const Page, page: *const Page) Allocator.Error!bool {
     const other = page.ownUrl();
     const origin = try site_data.originOf(arena.allocator(), own);
     if (!std.mem.eql(u8, origin, "null") and !std.mem.eql(u8, origin, "file:")) return std.mem.eql(u8, origin, try site_data.originOf(arena.allocator(), other));
-    const inherits = viewer.origin_url != null or page.origin_url != null;
+    const inherits = creatorOf(viewer).origin_url != null or creatorOf(page).origin_url != null;
     return inherits and !std.mem.startsWith(u8, own, "about:") and std.mem.eql(u8, own, other);
 }
 

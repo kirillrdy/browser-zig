@@ -330,10 +330,8 @@ pub fn readyState(page: *const Page) []const u8 {
 }
 
 pub fn ownUrl(page: *const Page) []const u8 {
-    if (page.origin_url) |u| return u;
-    var p = page;
-    while (std.mem.startsWith(u8, p.url, "about:")) p = p.parent orelse break;
-    return p.url;
+    const p = links.creatorOf(page);
+    return p.origin_url orelse p.url;
 }
 
 pub fn isThirdParty(page: *const Page) Allocator.Error!bool {

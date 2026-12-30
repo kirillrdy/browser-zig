@@ -1817,3 +1817,15 @@ test "a frame from another site cannot reach into the page, nor the page into it
     defer gpa.free(wanted);
     try h.expect("log.join('\\n')", std.mem.trimEnd(u8, wanted, "\n"));
 }
+
+test "frames without an address take the origin of the page that made them" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const page = try h.open("<iframe></iframe><iframe srcdoc='<iframe></iframe>'></iframe>", 100, 100);
+    page.origin_url = "https://example.com/";
+    try std.testing.expectEqual(2, page.children.items.len);
+    for (page.children.items) |frame| {
+        try std.testing.expectEqualStrings("https://example.com/", frame.ownUrl());
+        for (frame.children.items) |inner| try std.testing.expectEqualStrings("https://example.com/", inner.ownUrl());
+    }
+}
