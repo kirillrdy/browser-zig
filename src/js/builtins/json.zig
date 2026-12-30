@@ -292,6 +292,8 @@ fn revive(vm: *Vm, holder: *Object, key: Value, f: Value) Error!Value {
         } else {
             var all: std.ArrayList(Value) = .empty;
             defer all.deinit(vm.gpa);
+            try vm.guard(&all);
+            defer vm.unguard();
             try vm.ownKeys(o, &all);
             for (all.items) |k| {
                 if (k.isSymbol()) continue;

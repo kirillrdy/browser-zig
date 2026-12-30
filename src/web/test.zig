@@ -1829,3 +1829,24 @@ test "frames without an address take the origin of the page that made them" {
         for (frame.children.items) |inner| try std.testing.expectEqualStrings("https://example.com/", inner.ownUrl());
     }
 }
+
+test "names of properties live on while proxies and revivers run" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("", 100, 100);
+    _ = try h.eval(
+        \\const waste = () => { for (let i = 0; i < 40; i++) new Array(20000).fill(0).map((_, j) => "waste" + i + "/" + j); };
+        \\let seen = [];
+        \\const names = { ownKeys: () => Array.from({ length: 30 }, (_, i) => "name " + i), getOwnPropertyDescriptor(_, k) { if (seen.length % 10 === 0) waste(); seen.push(k); return { value: 1, configurable: true, enumerable: true }; } };
+        \\const wanted = names.ownKeys().join();
+    );
+    try h.expect("Reflect.ownKeys(new Proxy(new Proxy({}, names), { ownKeys: () => [] })).length + '' + (seen.join() === wanted)", "0true");
+    try h.expect("seen = []; JSON.parse('[0,0]', function (k, v) { if (k === '0') this[1] = new Proxy({}, names); return v; }); String(seen.slice(0, 30).join() === wanted)", "true");
+}
+
+test "eval that sees many variables gives back its memory" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open("", 100, 100);
+    try h.expect("new Function(Array.from({ length: 300 }, (_, i) => `let v${i} = ${i};`).join('') + 'return eval(\"v299 + v1\")')()", "300");
+}

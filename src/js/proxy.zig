@@ -164,6 +164,8 @@ pub fn ownKeys(vm: *Vm, o: *Object, list: *std.ArrayList(Value)) Error!void {
     const f = t.function orelse return vm.ownKeys(t.target, list);
     const r = try vm.call(f, t.handler, &.{.object(t.target)});
     if (!r.isObject()) return vm.throwType("CreateListFromArrayLike called on non-object", .{});
+    try vm.guard(list);
+    defer vm.unguard();
     const start = list.items.len;
     for (0..try vm.lengthOf(r.asObject())) |i| {
         const v = try vm.get(r, .int(@intCast(i)));
@@ -174,6 +176,8 @@ pub fn ownKeys(vm: *Vm, o: *Object, list: *std.ArrayList(Value)) Error!void {
     }
     var actual: std.ArrayList(Value) = .empty;
     defer actual.deinit(vm.gpa);
+    try vm.guard(&actual);
+    defer vm.unguard();
     try vm.ownKeys(t.target, &actual);
     const extensible = try vm.isExtensible(t.target);
     for (actual.items) |key| {

@@ -1833,6 +1833,7 @@ pub fn directEval(vm: *Vm, frame: *Frame, env_id: u16, arg: Value) Error!Value {
     if (large) {
         cl.owned = try vm.gpa.alloc(*Upvalue, env.len);
         cl.external = cl.owned.?.ptr;
+        vm.heap.registerFinalizer(cl);
     }
     const own = frame.closure.upvalues();
     const tail = cl.upvalues().ptr;
