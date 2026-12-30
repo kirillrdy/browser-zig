@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Budget = @import("Budget.zig");
+const platform = @import("../platform.zig");
 const Value = @import("value.zig").Value;
 const cell_types = @import("cells.zig").types;
 const Pool = @import("Pool.zig");
@@ -102,9 +103,9 @@ pub fn deinit(h: *Heap) void {
             const header = block.cell(i);
             if (header.needs_finalize) h.finalize(header);
         }
-        h.gpa.free(block.memory());
+        platform.freeAligned(h.gpa, block_size, block.memory());
     }
-    for (h.spare.items) |block| h.gpa.free(block.memory());
+    for (h.spare.items) |block| platform.freeAligned(h.gpa, block_size, block.memory());
     h.spare.deinit(h.gpa);
     h.blocks.deinit(h.gpa);
     h.gray.deinit(h.marking);
@@ -160,7 +161,7 @@ fn allocFromNewBlock(h: *Heap, T: type, size: usize, class: usize) Allocator.Err
 
 fn addBlock(h: *Heap, class: usize) Allocator.Error!*Block {
     try h.blocks.ensureUnusedCapacity(h.gpa, 1);
-    const block = h.spare.pop() orelse @as(*Block, @ptrCast(try h.gpa.alignedAlloc(u8, .fromByteUnits(block_size), block_size)));
+    const block = h.spare.pop() orelse @as(*Block, @ptrCast(try platform.allocAligned(h.gpa, block_size)));
     block.init(class);
     const address = @intFromPtr(block);
     h.blocks.putAssumeCapacity(address, {});
@@ -293,7 +294,7 @@ pub fn sweep(h: *Heap) void {
             if (h.spare.items.len < h.least_threshold / block_size) {
                 if (h.spare.append(h.gpa, block)) continue else |_| {}
             }
-            h.gpa.free(block.memory());
+            platform.freeAligned(h.gpa, block_size, block.memory());
             continue;
         }
         live += used * block.cell_size;

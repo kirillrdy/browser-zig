@@ -9,6 +9,7 @@ pub const is_windows = builtin.os.tag == .windows;
 /// PulseAudio is the only sound server so far.
 pub const has_sound = !is_darwin and !is_windows;
 const win32 = @import("win32.zig");
+const winsock = @import("winsock.zig");
 const backend = if (is_darwin) @import("cocoa.zig") else if (is_windows) win32 else @import("wayland.zig");
 pub const Window = backend.Window;
 pub const Buffer = backend.Buffer;
@@ -49,6 +50,23 @@ pub const Redraw = struct {
 /// Only the user may read these. On Windows, the folder of the user already sees to that.
 pub const private_file: std.Io.File.Permissions = if (is_windows) .default_file else .fromMode(0o600);
 pub const private_dir: std.Io.Dir.Permissions = if (is_windows) .default_dir else .fromMode(0o700);
+
+/// Makes a folder that may be from before private. Zig cannot change permissions on Windows yet.
+pub fn makePrivate(io: std.Io, dir: std.Io.Dir) void {
+    if (!is_windows) dir.setPermissions(io, private_dir) catch {};
+}
+
+/// Where the stack of this thread ends, if that is known. Nothing beyond it can be read.
+pub fn stackTop() usize {
+    return if (is_windows) @intFromPtr(std.os.windows.teb().NtTib.StackBase) else std.math.maxInt(usize);
+}
+
+/// What the browser should use instead of `io` for files and the network.
+pub fn ioOver(io: std.Io) std.Io {
+    return if (is_windows) winsock.wrap(io) else io;
+}
+
+pub const testing_io = ioOver(std.testing.io);
 
 /// A signal that any thread can give, and that others can wait for.
 pub const Wake = if (is_windows) win32.Wake else PosixWake;
@@ -119,6 +137,17 @@ pub fn release(region: Region) void {
     posix.munmap(region);
 }
 
+/// Memory at a multiple of its own size. The allocators of Zig cannot do that on Windows.
+pub fn allocAligned(gpa: std.mem.Allocator, comptime size: usize) std.mem.Allocator.Error![]align(size) u8 {
+    if (is_windows) return @alignCast(try win32.allocAligned(size));
+    return gpa.alignedAlloc(u8, .fromByteUnits(size), size);
+}
+
+pub fn freeAligned(gpa: std.mem.Allocator, comptime size: usize, memory: []align(size) u8) void {
+    if (is_windows) return win32.release(memory);
+    gpa.free(memory);
+}
+
 test Wake {
     const wake: Wake = try .init();
     defer wake.deinit();
@@ -143,4 +172,15 @@ test reserve {
 
 test {
     _ = backend;
+}
+
+test allocAligned {
+    const size = 256 << 10;
+    var blocks: [8][]align(size) u8 = undefined;
+    for (&blocks) |*b| b.* = try allocAligned(std.testing.allocator, size);
+    for (blocks) |b| {
+        b[0] = 1;
+        b[size - 1] = 2;
+    }
+    for (blocks) |b| freeAligned(std.testing.allocator, size, b);
 }

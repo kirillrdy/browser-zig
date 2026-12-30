@@ -431,7 +431,7 @@ test parseDate {
 
 const Test = struct {
     arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
-    cookies: Cookies = .{ .gpa = std.testing.allocator, .io = std.testing.io },
+    cookies: Cookies = .{ .gpa = std.testing.allocator, .io = platform.testing_io },
 
     fn deinit(t: *Test) void {
         t.arena.deinit();
@@ -452,7 +452,7 @@ test "two browsers keep each other's cookies" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
-    const n = try tmp.dir.realPath(std.testing.io, &buffer);
+    const n = try tmp.dir.realPath(platform.testing_io, &buffer);
     const path = try std.fmt.bufPrint(buffer[n..], "{s}/cookies", .{buffer[0..n]});
     var one: Test = .{};
     defer one.deinit();
@@ -551,7 +551,7 @@ test "only cookies that outlive the browser are written" {
 }
 
 test "cookies are saved to a file that only the user may read" {
-    const io = std.testing.io;
+    const io = platform.testing_io;
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
     const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/new/cookies", .{&dir.sub_path});
@@ -563,7 +563,7 @@ test "cookies are saved to a file that only the user may read" {
     try t.set("https://e.com/", "kept=1; Max-Age=1000", .{});
     try t.cookies.save();
     const stat = try Io.Dir.cwd().statFile(io, path, .{});
-    try std.testing.expectEqual(0o600, @backingInt(stat.permissions) & 0o777);
+    if (!platform.is_windows) try std.testing.expectEqual(0o600, @backingInt(stat.permissions) & 0o777);
     var other: Test = .{};
     defer other.deinit();
     other.cookies.path = path;

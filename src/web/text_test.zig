@@ -1,11 +1,12 @@
 const std = @import("std");
+const platform = @import("../platform.zig");
 const Library = @import("../font/Library.zig");
 const keys = @import("../keys.zig");
 const geometry = @import("geometry.zig");
 const Harness = @import("test.zig").Harness;
 
 const gpa = std.testing.allocator;
-const io = std.testing.io;
+const io = platform.testing_io;
 
 fn openWith(h: *Harness, file: []const u8, html: []const u8) !void {
     const data = try std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(1 << 20));

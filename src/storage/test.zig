@@ -3,7 +3,7 @@ const platform = @import("../platform.zig");
 const Store = @import("Store.zig");
 const journal = @import("journal.zig");
 const gpa = std.testing.allocator;
-const io = std.testing.io;
+const io = platform.testing_io;
 
 const Fixture = struct {
     tmp: std.testing.TmpDir,

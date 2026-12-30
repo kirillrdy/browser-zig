@@ -93,7 +93,7 @@ pub fn start(s: *Store, path: []const u8) !void {
     const io = s.io;
     var parent = try Io.Dir.cwd().createDirPathOpen(io, path, .{ .permissions = private_dir, .open_options = .{ .iterate = true } });
     defer parent.close(io);
-    parent.setPermissions(io, private_dir) catch {};
+    platform.makePrivate(io, parent);
     var root = try parent.createDirPathOpen(io, "sites", .{ .permissions = private_dir, .open_options = .{ .iterate = true } });
     errdefer root.close(io);
     io.random(std.mem.asBytes(&s.secret));

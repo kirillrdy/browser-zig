@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
 const Arena = @import("../Arena.zig");
 const Budget = @import("Budget.zig");
@@ -223,7 +224,7 @@ pub inline fn poll(vm: *const Vm) error{Terminated}!void {
 
 pub fn enterNative(vm: *Vm) void {
     const here = @frameAddress();
-    vm.native_base = here + 4096;
+    vm.native_base = @min(here + 4096, platform.stackTop());
     vm.native_limit = here -| (6 << 20);
 }
 

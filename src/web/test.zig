@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform.zig");
 const Canvas = @import("../Canvas.zig");
 const Library = @import("../font/Library.zig");
 const Page = @import("../Page.zig");
@@ -11,7 +12,7 @@ const Engine = @import("Engine.zig");
 const Input = @import("input.zig");
 
 const gpa = std.testing.allocator;
-const io = std.testing.io;
+const io = platform.testing_io;
 
 pub const Harness = struct {
     environ: std.process.Environ.Map,

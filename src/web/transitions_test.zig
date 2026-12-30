@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform.zig");
 const Harness = @import("test.zig").Harness;
 
 const log =
@@ -41,7 +42,7 @@ test "no transition without a style to change from, or without values in between
     try h.expect("getComputedStyle(x).opacity;p.style.display='block';x.style.opacity=0;y.style.width='10px';y.style.float='left';z.style.opacity=0;y.offsetWidth", "10");
     for (0..5) |_| {
         try h.settle();
-        try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+        try platform.testing_io.sleep(.fromMilliseconds(2), .awake);
     }
     try h.expect("log.join()", "");
     try h.expect("y.style.width='20px';y.offsetWidth", "20");

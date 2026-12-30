@@ -17,7 +17,7 @@ const width = 1000;
 const height = 800;
 
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
+    const io = platform.ioOver(init.io);
     const gpa = init.gpa;
 
     var inputs: std.ArrayList([]const u8) = .empty;
@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     if (screenshot_path) |path| return screenshot(gpa, io, &client, lib, profile, urls[urls.len - 1], path);
 
     const window = platform.Window.open(gpa, io, init.environ_map, width, height) catch |err| switch (err) {
-        error.NoDisplay => if (platform.is_windows) std.process.fatal("there is no window on Windows yet; use --screenshot", .{}) else std.process.fatal("cannot connect to {s}; use --screenshot to render without one", .{if (platform.is_darwin) "the screen" else "a Wayland compositor"}),
+        error.NoDisplay => std.process.fatal("cannot connect to {s}; use --screenshot to render without one", .{if (platform.is_darwin or platform.is_windows) "the screen" else "a Wayland compositor"}),
         else => |e| return e,
     };
     defer window.close();

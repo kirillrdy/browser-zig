@@ -1,4 +1,5 @@
 const std = @import("std");
+const platform = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Header = std.http.Header;
@@ -516,7 +517,7 @@ const Peer = struct {
     }
 
     fn accept(server: *Io.net.Server, canceled: *std.atomic.Value(u32)) void {
-        const io = std.testing.io;
+        const io = platform.testing_io;
         while (true) {
             var stream = server.accept(io) catch return;
             defer stream.close(io);
@@ -544,7 +545,7 @@ const TestLink = struct {
     http2: Http2,
 
     fn open() !*TestLink {
-        const io = std.testing.io;
+        const io = platform.testing_io;
         const l = try std.testing.allocator.create(TestLink);
         l.canceled = .init(0);
         l.server = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
@@ -558,7 +559,7 @@ const TestLink = struct {
     }
 
     fn close(l: *TestLink) void {
-        const io = std.testing.io;
+        const io = platform.testing_io;
         l.http2.deinit();
         l.stream.close(io);
         l.accepting.cancel(io);
@@ -572,7 +573,7 @@ const TestLink = struct {
 };
 
 test "requests share a connection, whatever order their answers arrive in" {
-    const io = std.testing.io;
+    const io = platform.testing_io;
     const l = try TestLink.open();
     defer l.close();
     var arenas: [2]std.heap.ArenaAllocator = @splat(.init(std.testing.allocator));
@@ -603,7 +604,7 @@ test "a body waits for the peer to make room" {
 }
 
 test "refused, reset, malformed and abandoned requests leave the connection working" {
-    const io = std.testing.io;
+    const io = platform.testing_io;
     const l = try TestLink.open();
     defer l.close();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

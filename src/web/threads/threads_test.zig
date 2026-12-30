@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
-const io = testing.io;
+const io = @import("../../platform.zig").testing_io;
 const gpa = testing.allocator;
 const web = @import("../test.zig");
 const Harness = web.Harness;

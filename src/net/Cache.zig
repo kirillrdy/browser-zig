@@ -33,7 +33,7 @@ pub fn open(gpa: Allocator, io: Io, path: []const u8) !*Cache {
     defer parent.close(io);
     var dir = try parent.createDirPathOpen(io, "http", .{ .permissions = private_dir, .open_options = .{ .iterate = true } });
     errdefer dir.close(io);
-    dir.setPermissions(io, private_dir) catch {};
+    platform.makePrivate(io, dir);
     const c = try gpa.create(Cache);
     c.* = .{ .gpa = gpa, .io = io, .dir = dir };
     c.startSweep();
@@ -576,7 +576,7 @@ test "damaged cache files are never believed" {
 
 test "the least recently used files go first" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
+    const io = platform.testing_io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
