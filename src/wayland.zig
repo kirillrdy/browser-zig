@@ -265,7 +265,10 @@ pub const Window = struct {
             break :blk try posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         };
         errdefer posix.munmap(memory);
-        try w.out_fds.append(w.gpa, fd);
+        w.out_fds.append(w.gpa, fd) catch |err| {
+            _ = linux.close(fd);
+            return err;
+        };
 
         const pool = try w.newId();
         try w.request(w.shm, 0, .{ pool, @as(u32, @intCast(size)) });
