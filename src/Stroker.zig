@@ -1,10 +1,9 @@
-//! Copyright 2008 The Android Open Source Project, used under Skia's BSD-style
-//! license, https://skia.org/license.
+//! Copyright 2008 The Android Open Source Project, and (c) 2009 for unitRoots,
+//! used under Skia's BSD-style license, https://skia.org/license.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Path = @import("Path.zig");
-const EdgeClipper = @import("EdgeClipper.zig");
 const Point = Path.Point;
 
 const Stroker = @This();
@@ -274,7 +273,7 @@ const Offset = struct {
         var r: [3]f32 = undefined;
         for (&r, quad) |*v, q| v.* = cross(across, sub(q, exact));
         var roots: [2]f32 = undefined;
-        if (EdgeClipper.unitRoots(r[2] + (r[0] - 2 * r[1]), 2 * (r[1] - r[0]), r[0], &roots) != 1) return false;
+        if (unitRoots(r[2] + (r[0] - 2 * r[1]), 2 * (r[1] - r[0]), r[0], &roots) != 1) return false;
         const allowed = tolerance * (1 - @abs(roots[0] - 0.5) * 2);
         return distance2(exact, evaluate(&quad, roots[0])) <= allowed * allowed and !sharp(quad);
     }
@@ -354,9 +353,9 @@ fn turnsOf(p: []const Point, out: *[2]f32) []const f32 {
     const v = sub(p[p.len - 1], p[0]);
     const axis: usize = if (@abs(v[0]) > @abs(v[1])) 0 else 1;
     const n = if (p.len == 3)
-        EdgeClipper.unitRoots(0, p[2][axis] - 2 * p[1][axis] + p[0][axis], p[1][axis] - p[0][axis], out)
+        unitRoots(0, p[2][axis] - 2 * p[1][axis] + p[0][axis], p[1][axis] - p[0][axis], out)
     else
-        EdgeClipper.unitRoots(
+        unitRoots(
             p[3][axis] - p[0][axis] + 3 * (p[1][axis] - p[2][axis]),
             2 * (p[0][axis] - 2 * p[1][axis] + p[2][axis]),
             p[1][axis] - p[0][axis],
@@ -373,7 +372,7 @@ fn inflectionsOf(p: []const Point, out: *[2]f32) usize {
         b[i] = p[2][i] - 2 * p[1][i] + p[0][i];
         c[i] = p[3][i] + 3 * (p[1][i] - p[2][i]) - p[0][i];
     }
-    return EdgeClipper.unitRoots(cross(b, c), cross(a, c), cross(a, b), out);
+    return unitRoots(cross(b, c), cross(a, c), cross(a, b), out);
 }
 
 fn evaluate(p: []const Point, t: f32) Point {
@@ -409,6 +408,34 @@ fn tangent(p: []const Point, t: f32) Point {
         }
     }
     return out;
+}
+
+fn unitDivide(n: f64, d: f64) ?f32 {
+    const num, const den = if (n < 0) .{ -n, -d } else .{ n, d };
+    if (den == 0 or num == 0 or num >= den) return null;
+    const v: f32 = @floatCast(num / den);
+    return if (v > 0 and v < 1) v else null;
+}
+
+fn unitRoots(a: f32, b: f32, c: f32, roots: *[2]f32) usize {
+    if (a == 0) {
+        roots[0] = unitDivide(-c, b) orelse return 0;
+        return 1;
+    }
+    const discriminant = @as(f64, b) * b - 4 * @as(f64, a) * c;
+    if (!(discriminant >= 0)) return 0;
+    const root = @sqrt(discriminant);
+    const q = if (b < 0) -(b - root) / 2 else -(b + root) / 2;
+    var count: usize = 0;
+    for ([_]?f32{ unitDivide(q, a), unitDivide(c, q) }) |maybe| if (maybe) |t| {
+        roots[count] = t;
+        count += 1;
+    };
+    if (count == 2) {
+        if (roots[0] > roots[1]) std.mem.swap(f32, &roots[0], &roots[1]);
+        if (roots[0] == roots[1]) count = 1;
+    }
+    return count;
 }
 
 test "strokes" {

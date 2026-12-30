@@ -165,7 +165,6 @@ test {
     _ = @import("web/text_test.zig");
     _ = @import("web/threads/threads_test.zig");
     _ = @import("Rasterizer.zig");
-    _ = @import("EdgeClipper.zig");
     _ = @import("Stroker.zig");
     _ = @import("image/svg.zig");
     _ = @import("font/TrueType.zig");

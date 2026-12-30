@@ -57,7 +57,7 @@ pixels wide, and check it against one from Chromium:
 
 `brotli_dictionary.bin` is the standard dictionary from Google's Brotli (MIT license).
 The WebP decoder in `image/webp` is a port of libwebp (BSD license), and `font/AutoHinter.zig` of FreeType's auto-hinter.
-`Rasterizer.zig`, `EdgeClipper.zig` and `Stroker.zig` are ports of code in Skia. The tables in `media/h264` come from
+`Rasterizer.zig` and `Stroker.zig` are ports of code in Skia. The tables in `media/h264` come from
 OpenH264, and those in `media/aac` from VisualOn's AAC encoder. Most of `media/av1` is ported from dav1d, and
 `image/avif_color.zig` follows libyuv. `net/Tls.zig` is the TLS client of Zig's standard
 library, changed to negotiate HTTP/2. Their licenses are noted in those files.
