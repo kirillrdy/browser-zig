@@ -338,7 +338,7 @@ fn getField(vm: *Vm, c: *const Call) Error!Value {
     const t = try thisTime(vm, c);
     if (t != t) return .number(nan);
     if (field == .time) return .number(t);
-    if (field == .offset) return .number(-offsetAt(vm, t) / 60000);
+    if (field == .offset) return .number(0 - offsetAt(vm, t) / 60000);
     const f = split(if (m & 16 != 0) t else toLocal(vm, t));
     return switch (field) {
         .full_year => .from(f.year),

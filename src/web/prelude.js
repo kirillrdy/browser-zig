@@ -2785,8 +2785,8 @@
   const makeGl = (c, state) => { mayMakeGl = true; const o = new c(); mayMakeGl = false; Object.defineProperty(o, glKey, { value: state }); return o; };
   const glClass = (name, parent = Object) => { const c = { [name]: class extends parent { constructor() { if (!mayMakeGl) throw new TypeError("Illegal constructor"); super(); } } }[name]; tag(c); return c; };
   const WebGLObject = glClass("WebGLObject"), WebGLBuffer = glClass("WebGLBuffer", WebGLObject), WebGLFramebuffer = glClass("WebGLFramebuffer", WebGLObject), WebGLProgram = glClass("WebGLProgram", WebGLObject), WebGLRenderbuffer = glClass("WebGLRenderbuffer", WebGLObject), WebGLShader = glClass("WebGLShader", WebGLObject), WebGLTexture = glClass("WebGLTexture", WebGLObject), WebGLVertexArrayObjectOES = glClass("WebGLVertexArrayObjectOES", WebGLObject), WebGLUniformLocation = glClass("WebGLUniformLocation");
-  tag(class WebGLActiveInfo { #v; constructor(...v) { if (!mayMakeGl) throw new TypeError("Illegal constructor"); this.#v = v; } get name() { return this.#v[0]; } get size() { return this.#v[1]; } get type() { return this.#v[2]; } });
-  tag(class WebGLShaderPrecisionFormat { #v; constructor(...v) { if (!mayMakeGl) throw new TypeError("Illegal constructor"); this.#v = v; } get rangeMin() { return this.#v[0]; } get rangeMax() { return this.#v[1]; } get precision() { return this.#v[2]; } });
+  const WebGLActiveInfo = tag(class WebGLActiveInfo { #v; constructor(...v) { if (!mayMakeGl) throw new TypeError("Illegal constructor"); this.#v = v; } get name() { return this.#v[0]; } get size() { return this.#v[1]; } get type() { return this.#v[2]; } });
+  const WebGLShaderPrecisionFormat = tag(class WebGLShaderPrecisionFormat { #v; constructor(...v) { if (!mayMakeGl) throw new TypeError("Illegal constructor"); this.#v = v; } get rangeMin() { return this.#v[0]; } get rangeMax() { return this.#v[1]; } get precision() { return this.#v[2]; } });
   const makeInfo = (c, ...v) => { mayMakeGl = true; const o = new c(...v); mayMakeGl = false; return o; };
   const WebGLContextEvent = tag(class WebGLContextEvent extends Event { constructor(type, init) { super(type, init); this.statusMessage = init?.statusMessage ?? ""; } });
 
@@ -3177,7 +3177,7 @@
           createVertexArrayOES: () => makeGl(WebGLVertexArrayObjectOES, { context: g, attributes: newAttributes(), elements: null }),
           bindVertexArrayOES: (v) => bindVertices(g, v || null, WebGLVertexArrayObjectOES),
           deleteVertexArrayOES: (v) => deleteVertices(g, v, WebGLVertexArrayObjectOES),
-          isVertexArrayOES: (v) => !!v?.[glKey]?.bound && !v[glKey].deleted,
+          isVertexArrayOES: (v) => isLive(g, v, WebGLVertexArrayObjectOES) && !!v[glKey].bound,
         }),
         WEBGL_lose_context: () => ({
           loseContext: () => { if (g.lost) return g.fail(GL.INVALID_OPERATION); g.lost = true; host.task(() => (g.restorable = !g.canvas.dispatchEvent(new WebGLContextEvent("webglcontextlost", { cancelable: true })))); },
@@ -3196,7 +3196,7 @@
     getShaderInfoLog(o) { return own(this, o, WebGLShader) && o[glKey].log; },
     deleteShader(o) { if (own(this, o, WebGLShader)) o[glKey].deleted = true; },
     isShader(o) { return o instanceof WebGLShader && o[glKey].context === this && !(o[glKey].deleted && !o[glKey].users); },
-    getShaderPrecisionFormat(shader, kind) { return (shader !== GL.VERTEX_SHADER && shader !== GL.FRAGMENT_SHADER) || !(kind >= GL.LOW_FLOAT && kind <= GL.HIGH_INT) ? this.fail(GL.INVALID_ENUM) : kind <= GL.HIGH_FLOAT ? makeInfo(window.WebGLShaderPrecisionFormat, 127, 127, 23) : makeInfo(window.WebGLShaderPrecisionFormat, ...(this.two ? [31, 30, 0] : [24, 24, 0])); },
+    getShaderPrecisionFormat(shader, kind) { return (shader !== GL.VERTEX_SHADER && shader !== GL.FRAGMENT_SHADER) || !(kind >= GL.LOW_FLOAT && kind <= GL.HIGH_INT) ? this.fail(GL.INVALID_ENUM) : kind <= GL.HIGH_FLOAT ? makeInfo(WebGLShaderPrecisionFormat, 127, 127, 23) : makeInfo(WebGLShaderPrecisionFormat, ...(this.two ? [31, 30, 0] : [24, 24, 0])); },
 
     attachShader(p, o) { if (!own(this, p, WebGLProgram) || !own(this, o, WebGLShader)) return; const list = p[glKey].shaders; if (list.some((x) => x[glKey].type === o[glKey].type)) return this.fail(GL.INVALID_OPERATION); list.push(o); o[glKey].users++; },
     detachShader(p, o) { if (!own(this, p, WebGLProgram) || !own(this, o, WebGLShader)) return; const i = p[glKey].shaders.indexOf(o); if (i < 0) return this.fail(GL.INVALID_OPERATION); p[glKey].shaders.splice(i, 1); o[glKey].users--; },
@@ -3206,7 +3206,7 @@
     validateProgram(o) { if (own(this, o, WebGLProgram)) o[glKey].valid = o[glKey].linked; },
     deleteProgram(o) { if (own(this, o, WebGLProgram)) o[glKey].deleted = true; },
     isProgram(o) { return o instanceof WebGLProgram && o[glKey].context === this && (!o[glKey].deleted || this.program === o); },
-    getActiveAttrib(o, i) { if (!own(this, o, WebGLProgram)) return null; const a = o[glKey].actives[i]; return a ? makeInfo(window.WebGLActiveInfo, a.name, 1, a.type) : this.fail(GL.INVALID_VALUE); },
+    getActiveAttrib(o, i) { if (!own(this, o, WebGLProgram)) return null; const a = o[glKey].actives[i]; return a ? makeInfo(WebGLActiveInfo, a.name, 1, a.type) : this.fail(GL.INVALID_VALUE); },
     getAttribLocation(o, name) { if (!own(this, o, WebGLProgram)) return -1; if (!o[glKey].linked) { this.fail(GL.INVALID_OPERATION); return -1; } return o[glKey].actives.find((a) => a.name === String(name))?.at ?? -1; },
     getUniformLocation(o, name) {
       if (!own(this, o, WebGLProgram)) return null;
@@ -3375,7 +3375,7 @@
       return this.fail(GL.INVALID_ENUM);
     },
     useProgram(o) { if (o && !own(this, o, WebGLProgram)) return; const f = this.feedback[glKey]; if ((o && !o[glKey].linked) || (f.active && !f.paused)) return this.fail(GL.INVALID_OPERATION); this.program = o ?? null; },
-    getActiveUniform(o, i) { if (!own(this, o, WebGLProgram)) return null; const p = o[glKey], u = p.uniforms[i] ?? p.members[i - p.uniforms.length]; return u ? makeInfo(window.WebGLActiveInfo, u.len ? u.name + "[0]" : u.name, Math.max(1, u.len), u.type) : this.fail(GL.INVALID_VALUE); },
+    getActiveUniform(o, i) { if (!own(this, o, WebGLProgram)) return null; const p = o[glKey], u = p.uniforms[i] ?? p.members[i - p.uniforms.length]; return u ? makeInfo(WebGLActiveInfo, u.len ? u.name + "[0]" : u.name, Math.max(1, u.len), u.type) : this.fail(GL.INVALID_VALUE); },
     getUniform(o, l) {
       if (!own(this, o, WebGLProgram)) return null;
       const s = l[glKey], p = o[glKey];
@@ -3838,7 +3838,7 @@
       if (mode === 0x8c8d && list.length > 4) return this.fail(GL.INVALID_VALUE);
       o[glKey].captureNext = [list, mode];
     },
-    getTransformFeedbackVarying(o, i) { if (!own(this, o, WebGLProgram)) return null; const x = o[glKey].captured[i]; return x ? makeInfo(window.WebGLActiveInfo, x.name, Math.max(1, x.len), x.type) : this.fail(GL.INVALID_VALUE); },
+    getTransformFeedbackVarying(o, i) { if (!own(this, o, WebGLProgram)) return null; const x = o[glKey].captured[i]; return x ? makeInfo(WebGLActiveInfo, x.name, Math.max(1, x.len), x.type) : this.fail(GL.INVALID_VALUE); },
     getUniformIndices(o, names) { if (!own(this, o, WebGLProgram)) return null; const p = o[glKey], all = [...p.uniforms, ...p.members]; return [...names].map((n) => { const i = all.findIndex((u) => u.name === n || (u.len && u.name + "[0]" === n)); return i < 0 ? 0xffffffff : i; }); },
     getActiveUniforms(o, list, name) {
       if (!own(this, o, WebGLProgram)) return null;
@@ -3859,7 +3859,7 @@
     getActiveUniformBlockName(o, i) { return !own(this, o, WebGLProgram) ? null : o[glKey].blocks[i]?.name ?? this.fail(GL.INVALID_VALUE); },
     uniformBlockBinding(o, i, binding) { if (!own(this, o, WebGLProgram)) return; const x = o[glKey].blocks[i]; if (!x || binding < 0 || binding >= 24) return this.fail(GL.INVALID_VALUE); x.binding = binding; },
     getParameter(name) {
-      if (name in this.bound && name !== 0x8a11 && name !== 0x8c8e) return this.fail(GL.INVALID_ENUM);
+      if (name === 0x88eb || name === 0x88ec) return this.fail(GL.INVALID_ENUM);
       const f = this.feedback[glKey];
       switch (name) {
         case GL.VERSION: return "WebGL 2.0 (BrowserZig)"; case GL.SHADING_LANGUAGE_VERSION: return "WebGL GLSL ES 3.00 (BrowserZig)";

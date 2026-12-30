@@ -93,10 +93,12 @@ pub const Observer = struct {
 
 const observer_class: js.object.HostClass = .{ .name = "MutationObserver", .trace = Observer.trace, .finalize = Observer.finalize };
 
-pub fn enter(node: *Node) *Page {
+/// Holds back reactions until `leave`. Also returns the depth to go back to after an error.
+pub fn enter(node: *Node) struct { *Page, u32 } {
     const page = b.pageOfNode(node);
+    const depth = page.engine.tree_depth;
     page.engine.tree_depth += 1;
-    return page;
+    return .{ page, depth };
 }
 
 pub fn leave(page: *Page) Error!void {
@@ -308,7 +310,8 @@ pub fn getDefinition(vm: *Vm, c: *const Call) Error!Value {
 
 pub fn upgradeTree(vm: *Vm, c: *const Call) Error!Value {
     const node = try b.argNode(vm, c, 0);
-    const page = enter(node);
+    const page, const depth = enter(node);
+    errdefer page.engine.tree_depth = depth;
     try queueUpgrades(page, node);
     try leave(page);
     return .undefined;
@@ -332,7 +335,8 @@ pub fn insert(vm: *Vm, parent: *Node, child: *Node, before: ?*Node) Error!void {
     }
     if (child.contains(parent) or child.data == .document or child.isShadowRoot()) return b.throwDom(vm, "HierarchyRequestError", "The new child element contains the parent.", .{});
     if (before) |r| if (r.parent != parent) return b.throwDom(vm, "NotFoundError", "The node before which the new node is to be inserted is not a child of this node.", .{});
-    const page = enter(parent);
+    const page, const depth = enter(parent);
+    errdefer page.engine.tree_depth = depth;
     var reference = before;
     if (reference == child) reference = child.next;
     if (child.data == .fragment) {
@@ -372,12 +376,10 @@ pub fn insert(vm: *Vm, parent: *Node, child: *Node, before: ?*Node) Error!void {
 }
 
 pub fn insertParsed(vm: *Vm, parent: *Node, fragment: *Node, before: ?*Node) Error!void {
-    const page = enter(parent);
-    {
-        errdefer page.engine.tree_depth -= 1;
-        try queueUpgrades(page, fragment);
-        try insert(vm, parent, fragment, before);
-    }
+    const page, const depth = enter(parent);
+    errdefer page.engine.tree_depth = depth;
+    try queueUpgrades(page, fragment);
+    try insert(vm, parent, fragment, before);
     try leave(page);
 }
 
@@ -499,14 +501,16 @@ fn detach(node: *Node) Error!void {
 
 pub fn remove(node: *Node) Error!void {
     if (node.parent == null) return;
-    const page = enter(node);
+    const page, const depth = enter(node);
+    errdefer page.engine.tree_depth = depth;
     try detach(node);
     try leave(page);
 }
 
 pub fn removeAll(parent: *Node) Error!void {
     if (parent.first_child == null) return;
-    const page = enter(parent);
+    const page, const depth = enter(parent);
+    errdefer page.engine.tree_depth = depth;
     if (page.observers.items.len == 0 and page.ranges.items.len == 0 and parent.shadow == null) {
         const doc = parent.document;
         const was_connected = parent.isConnected() and doc.has_view;
@@ -540,7 +544,8 @@ pub fn removeAll(parent: *Node) Error!void {
 }
 
 pub fn setAttribute(node: *Node, name: []const u8, value: ?[]const u8) Error!void {
-    const page = enter(node);
+    const page, const depth = enter(node);
+    errdefer page.engine.tree_depth = depth;
     const old = node.attr(name);
     if (value == null and old == null) return leave(page);
     const stored: ?[]const u8 = if (value) |v| try page.keep(v) else null;
@@ -578,7 +583,8 @@ fn affectsLayout(node: *const Node) bool {
 }
 
 pub fn setData(node: *Node, data: []const u8) Error!void {
-    const page = enter(node);
+    const page, const depth = enter(node);
+    errdefer page.engine.tree_depth = depth;
     const a = page.arena.allocator();
     const old = textOf(node);
     if (page.observers.items.len > 0) try record(node, .{ .data = true, .old = try b.scratch(page.engine.vm).dupe(u8, old) });

@@ -752,8 +752,6 @@ pub fn install(vm: *Vm) Error!void {
     const has_instance = try vm.newNative(try vm.keyFrom("[Symbol.hasInstance]"), hasInstance, .{ .length = 1, .magic = Vm.ordinary_has_instance });
     try vm.define(fp, vm.wellKnown(.hasInstance), .object(has_instance), .constant);
     const thrower = r.get(.throw_type_error);
-    try vm.defineAccessor(fp, vm.name(.callee), null, null, .{ .configurable = true });
-    _ = try vm.deleteOwn(fp, vm.name(.callee));
     try vm.defineAccessor(fp, try vm.keyFrom("caller"), thrower, thrower, .{ .configurable = true });
     try vm.defineAccessor(fp, try vm.keyFrom("arguments"), thrower, thrower, .{ .configurable = true });
     inline for (.{

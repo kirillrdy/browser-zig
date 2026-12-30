@@ -350,6 +350,16 @@ fn argsToNode(vm: *Vm, doc: *dom.Document, args: []const Value) Error!*Node {
     return fragment;
 }
 
+/// The first of `from` and the nodes after it that is not among `args`.
+fn firstOutside(from: ?*Node, args: []const Value) ?*Node {
+    var it = from;
+    return while (it) |n| : (it = n.next) {
+        for (args) |a| {
+            if (b.nodeFrom(a) == n) break;
+        } else break n;
+    } else null;
+}
+
 const Edit = enum(u32) { append, prepend, before, after, replace_with, replace_children };
 
 fn edit(vm: *Vm, c: *const Call) Error!Value {
@@ -370,23 +380,19 @@ fn edit(vm: *Vm, c: *const Call) Error!Value {
         },
         .before, .after => {
             const parent = n.parent orelse return .undefined;
-            var reference: ?*Node = if (kind == .before) n else n.next;
-            while (reference) |r| : (reference = r.next) {
-                for (c.args) |a| {
-                    if (b.nodeFrom(a) == r) break;
-                } else break;
-            }
+            const reference = firstOutside(if (kind == .before) n else n.next, c.args);
             const new = try argsToNode(vm, n.document, c.args);
             try tree.insert(vm, parent, new, reference);
         },
         .replace_with => {
-            if (n.parent == null) return .undefined;
+            const parent = n.parent orelse return .undefined;
             if (c.args.len == 0) {
                 try tree.remove(n);
             } else {
+                const next = firstOutside(n.next, c.args);
                 const new = try argsToNode(vm, n.document, c.args);
                 if (new == n) return .undefined;
-                if (n.parent != null) try replaceWithNode(vm, n, new);
+                if (n.parent == parent) try replaceWithNode(vm, n, new) else try tree.insert(vm, parent, new, next);
             }
         },
         .replace_children => unreachable,

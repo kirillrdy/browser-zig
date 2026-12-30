@@ -163,7 +163,8 @@ fn attributeOf(form: *const Node, submitter: ?*const Node, name: []const u8, own
 pub fn reset(form: *Node) Error!void {
     const page = b.pageOfNode(form);
     if (!try events.fire(page, try b.wrap(form), "Event", "reset", .{ .bubbles = true, .cancelable = true })) return;
-    _ = tree.enter(form);
+    _, const depth = tree.enter(form);
+    errdefer page.engine.tree_depth = depth;
     const top = form.topmost();
     var it: ?*Node = top;
     while (it) |n| : (it = n.following(top)) if (n.state) |s| {

@@ -569,6 +569,15 @@ pub fn hitTest(page: *Page, x: f32, y: f32) Allocator.Error!?*Node {
     return (try h.stack(root, x + page.scroll[0] - root.x, y + page.scroll[1] - root.y, false, true)) orelse root.node;
 }
 
+/// Whether there is only space before the next newline.
+fn endsLine(text: []const u8) bool {
+    for (text) |c| {
+        if (c == '\n') return true;
+        if (!dom.isSpace(c)) return false;
+    }
+    return false;
+}
+
 pub fn processedOffset(node: *const Node, style: *const css.Style, raw: usize, to_processed: bool) usize {
     const text = switch (node.data) {
         .text => |t| t.items,
@@ -579,16 +588,11 @@ pub fn processedOffset(node: *const Node, style: *const css.Style, raw: usize, t
     var after_space = node.dirty.lead;
     var out: usize = 0;
     for (text, 0..) |c, i| {
-        if (to_processed) {
-            if (i >= raw) return out;
-        } else if (out >= raw and !(after_space and std.ascii.isWhitespace(c))) return i;
-        if (std.ascii.isWhitespace(c)) {
-            if (!after_space or (c == '\n' and ws.keepsNewlines())) out += 1;
-            after_space = true;
-        } else {
-            out += 1;
-            after_space = false;
-        }
+        const is_space = dom.isSpace(c);
+        const is_kept = !is_space or (c == '\n' and ws.keepsNewlines()) or (!after_space and !(ws.keepsNewlines() and endsLine(text[i + 1 ..])));
+        if (if (to_processed) i >= raw else out >= raw and is_kept) return if (to_processed) out else i;
+        if (is_kept) out += 1;
+        after_space = is_space;
     }
     return if (to_processed) out else text.len;
 }

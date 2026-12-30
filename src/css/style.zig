@@ -1023,7 +1023,7 @@ pub const Applier = struct {
             },
             .background_position => {
                 const x, const y = positionWords(value) orelse return;
-                s.background_position = .{ parsePosition(x, a.units) orelse return, parsePosition(y, a.units) orelse return };
+                s.background_position = parsePositions(x, y, a.units) orelse return;
             },
             .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius => {
                 const i = @backingInt(property) - @backingInt(Property.border_top_left_radius);
@@ -1078,7 +1078,7 @@ pub const Applier = struct {
             },
             .transform_origin => {
                 const x, const y = positionWords(value) orelse return;
-                s.transform_origin = .{ parsePosition(x, a.units) orelse return, parsePosition(y, a.units) orelse return };
+                s.transform_origin = parsePositions(x, y, a.units) orelse return;
             },
             .text_overflow => s.ellipsis = std.ascii.eqlIgnoreCase(value, "ellipsis"),
             .cursor => {
@@ -1106,7 +1106,8 @@ pub const Applier = struct {
             .border_spacing => {
                 var it: parser.ValueIterator = .{ .text = value };
                 const x = plainPx(it.next() orelse return, a.units) orelse return;
-                s.border_spacing = .{ x, if (it.next()) |v| plainPx(v, a.units) orelse return else x };
+                const y = if (it.next()) |v| plainPx(v, a.units) orelse return else x;
+                s.border_spacing = .{ x, y };
             },
             .overflow_wrap => s.break_words = !std.ascii.eqlIgnoreCase(value, "normal"),
             .word_break => {
@@ -1348,6 +1349,12 @@ fn parsePosition(word: []const u8, units: values.Units) ?Length {
     return .{ .value = .{ .percent = percent } };
 }
 
+fn parsePositions(x: []const u8, y: []const u8, units: values.Units) ?[2]Length {
+    const left = parsePosition(x, units) orelse return null;
+    const top = parsePosition(y, units) orelse return null;
+    return .{ left, top };
+}
+
 fn parseInvert(value: []const u8) bool {
     if (!std.ascii.startsWithIgnoreCase(value, "invert(")) return false;
     const amount = parser.trim(std.mem.trimEnd(u8, value["invert(".len..], ")"));
@@ -1474,7 +1481,7 @@ fn parseTrack(value: []const u8, units: values.Units) ?Track {
 
 fn keyword(comptime T: type, value: []const u8) ?T {
     var buf: [24]u8 = undefined;
-    if (value.len > buf.len) return null;
+    if (value.len > buf.len or std.mem.findScalar(u8, value, '_') != null) return null;
     for (value, 0..) |c, i| buf[i] = if (c == '-') '_' else std.ascii.toLower(c);
     return std.meta.stringToEnum(T, buf[0..value.len]);
 }
@@ -1868,4 +1875,19 @@ test "important inline styles and custom properties" {
     try std.testing.expectEqual(Color.rgb(0xff0000), p.color);
     try std.testing.expectEqual(4, p.margin[0].value.px);
     try std.testing.expectEqual(6, p.height.value.px);
+}
+
+test "invalid values leave the style alone" {
+    const page = try TestPage.init("<div id=d>",
+        \\div { background-position: 5px 6px; transform-origin: 5px 6px; border-spacing: 5px 6px; justify-content: center }
+        \\div { background-position: 1px solid; transform-origin: 1px solid; border-spacing: 1px solid; justify-content: space_between }
+    );
+    defer page.deinit();
+    const d = page.get("d");
+    for ([_][2]Length{ d.background_position, d.transform_origin }) |p| {
+        try std.testing.expectEqual(5, p[0].value.px);
+        try std.testing.expectEqual(6, p[1].value.px);
+    }
+    try std.testing.expectEqual([2]f32{ 5, 6 }, d.border_spacing);
+    try std.testing.expectEqual(.center, d.justify_content);
 }

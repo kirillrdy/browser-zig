@@ -436,7 +436,7 @@ fn bodyEndTag(b: *TreeBuilder, name: []const u8) Allocator.Error!void {
         .template => if (b.stackHas(.template)) b.popThrough(.template),
         .br => {
             try b.reconstructFormatting();
-            try b.insertVoid(.{ .name = "br", .attributes = .empty, .self_closing = false });
+            try b.insertVoid(.{ .name = "br", .tag = .br, .attributes = .empty, .self_closing = false });
         },
         .p => {
             if (!b.inScope(.p, &.{.button})) _ = try b.insertNamed("p");

@@ -95,6 +95,10 @@ const State = struct {
     composite: []const u8 = "source-over",
     dash: []const f32 = &.{},
     dash_offset: f32 = 0,
+
+    fn pen(s: *const State) Sketch.Stroke {
+        return .{ .width = s.line_width, .dash = s.dash, .dash_offset = s.dash_offset, .transform = s.transform };
+    }
 };
 
 pub const Context = struct {
@@ -180,7 +184,7 @@ pub const Context = struct {
 
     fn strokePath(c: *Context, path: *const Path) Allocator.Error!void {
         const s = &c.state;
-        return c.drawShape(path, .nonzero, .{ .width = s.line_width, .dash = s.dash, .dash_offset = s.dash_offset, .transform = s.transform }, s.stroke);
+        return c.drawShape(path, .nonzero, s.pen(), s.stroke);
     }
 
     fn isRightToLeft(c: *Context) Allocator.Error!bool {
@@ -990,7 +994,11 @@ fn isPointInPath(vm: *Vm, c: *const Call) Error!Value {
     var own: Path = .{ .gpa = vm.gpa };
     defer own.deinit();
     if (given) |g| try append(&own, x.state.transform, g);
-    return .boolean(try (if (given != null) &own else &x.path).contains(.{ px, py }));
+    const path = if (given != null) &own else &x.path;
+    if (c.native().magic == 0) return .boolean(try path.contains(.{ px, py }));
+    var outline = try outlineOf(vm.gpa, path, x.state.pen()) orelse return .false;
+    defer outline.deinit();
+    return .boolean(try outline.contains(.{ px, py }));
 }
 
 fn getCanvas(vm: *Vm, c: *const Call) Error!Value {
@@ -1029,7 +1037,7 @@ pub fn install(vm: *Vm, page: *Page) Error!void {
     try nodes.method(vm, page, .CanvasRenderingContext2D, "createImageData", getImageData, 2, 1);
     try nodes.method(vm, page, .CanvasRenderingContext2D, "putImageData", putImageData, 3, 0);
     try nodes.method(vm, page, .CanvasRenderingContext2D, "isPointInPath", isPointInPath, 2, 0);
-    try nodes.method(vm, page, .CanvasRenderingContext2D, "isPointInStroke", isPointInPath, 2, 0);
+    try nodes.method(vm, page, .CanvasRenderingContext2D, "isPointInStroke", isPointInPath, 2, 1);
 }
 
 fn closeOwn(_: *Vm, c: *const Call) Error!Value {

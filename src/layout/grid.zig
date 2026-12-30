@@ -266,11 +266,7 @@ pub fn layout(l: *Layout, box: *Box, x: f32, y: f32, width: f32, height: ?f32) A
     const base = l.base;
     l.base = null;
     defer l.base = base;
-    for (box.children) |c| if (c.isOut()) {
-        c.static = null;
-        c.x = x;
-        c.y = y;
-    };
+    for (box.children) |c| if (c.isOut()) c.leaveAt(x, y);
     const p = try place(l, box);
     const column_gap = snap(s.gap[1].resolve(width));
     const row_gap = snap(s.gap[0].resolve(height orelse 0));

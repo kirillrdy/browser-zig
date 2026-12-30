@@ -1850,3 +1850,33 @@ test "eval that sees many variables gives back its memory" {
     _ = try h.open("", 100, 100);
     try h.expect("new Function(Array.from({ length: 300 }, (_, i) => `let v${i} = ${i};`).join('') + 'return eval(\"v299 + v1\")')()", "300");
 }
+
+test "small differences to other browsers" {
+    const h = try Harness.init();
+    defer h.deinit();
+    _ = try h.open(
+        \\<!doctype html><style>body{margin:0;font:16px/20px sans-serif}</style>
+        \\<div id=a>a</br>b</div>
+        \\<p id=c><i></i><b></b></p><div id=d style="white-space:pre-line"></div><canvas id=e></canvas>
+    , 400, 300);
+    try h.expect("a.offsetHeight + a.innerHTML", "40a<br>b");
+    try h.expect("c.firstChild.replaceWith(c.firstChild, 'x'); c.innerHTML", "<i></i>x<b></b>");
+    try h.expect("c.firstChild.replaceWith(c.lastChild, 'y'); c.innerHTML", "<b></b>yx");
+    try h.expect(
+        \\["a \nb", "a\n\nb", "a \n \n b", " \n b", "a  c b"].map((t) => {
+        \\  d.textContent = t; const r = document.createRange(), i = t.indexOf("b"); r.setStart(d.firstChild, i); r.setEnd(d.firstChild, i + 1);
+        \\  const x = r.getBoundingClientRect(); return [x.left === 0, x.width > 5, Math.floor((x.top - d.getBoundingClientRect().top) / 20)].join(" ");
+        \\}).join()
+    , "true true 1,true true 2,true true 2,true true 1,false true 0");
+    try h.expect(
+        \\const x = e.getContext("2d"), p = new Path2D(); x.lineWidth = 4; x.rect(10, 10, 50, 50); p.rect(10, 10, 50, 50); x.scale(2, 1);
+        \\[x.isPointInPath(30, 30), x.isPointInStroke(30, 30), x.isPointInStroke(11, 30), x.isPointInStroke(p, 20, 30), x.isPointInStroke(p, 10, 30)].join()
+    , "true,false,true,true,false");
+    try h.expect("Object.is(new Date(0).getTimezoneOffset(), -0) + '' + Object.hasOwn(Function.prototype, 'callee')", "falsefalse");
+    try h.expect(
+        \\const g = document.createElement("canvas").getContext("webgl"), g2 = document.createElement("canvas").getContext("webgl2");
+        \\const vao = g.getExtension("OES_vertex_array_object"), v = vao.createVertexArrayOES(), u = g.createBuffer(), w = g2.createBuffer();
+        \\vao.bindVertexArrayOES(v); g.bindBuffer(g.ARRAY_BUFFER, u); g2.bindBuffer(g2.COPY_READ_BUFFER, w); window.WebGLShaderPrecisionFormat = null;
+        \\[vao.isVertexArrayOES(v), vao.isVertexArrayOES(u), g2.getParameter(g2.COPY_READ_BUFFER_BINDING) === w, g2.getParameter(g2.COPY_WRITE_BUFFER_BINDING), g2.getError(), g.getShaderPrecisionFormat(g.VERTEX_SHADER, g.HIGH_FLOAT).precision].join()
+    , "true,false,true,,0,23");
+}
